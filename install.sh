@@ -11,11 +11,16 @@ case "${1:-}" in
 esac
 name="轻屿.app"
 source_app="$PWD/$name"
-target="$HOME/Applications/$name"
+target="$HOME/Applications/Islet.app"
+old_brand="$HOME/Applications/$name"
 legacy="$HOME/Applications/万能拖拽岛.app"
 previous="$target"
-if [[ ! -e "$target" && ! -L "$target" && -d "$legacy" && ! -L "$legacy" ]]; then
-  previous="$legacy"
+if [[ ! -e "$target" && ! -L "$target" ]]; then
+  if [[ -e "$old_brand" || -L "$old_brand" ]]; then
+    previous="$old_brand"
+  elif [[ -e "$legacy" || -L "$legacy" ]]; then
+    previous="$legacy"
+  fi
 fi
 
 island_build_number() {
@@ -32,7 +37,7 @@ island_check_idle() {
   # Fail closed if process enumeration is unavailable.
   local processes
   processes="$(/bin/ps -ax -o comm=)"
-  if grep -Fxq -e "$target/Contents/MacOS/DropIsland" -e "$legacy/Contents/MacOS/DropIsland" <<< "$processes"; then
+  if grep -Fxq -e "$target/Contents/MacOS/DropIsland" -e "$old_brand/Contents/MacOS/DropIsland" -e "$legacy/Contents/MacOS/DropIsland" <<< "$processes"; then
     echo "请先保存草稿并退出轻屿。已安装版本保持不变。" >&2
     exit 1
   fi
@@ -55,7 +60,9 @@ island_check_idle
 mkdir -p "$HOME/Applications" .build
 stage="$(mktemp -d "$HOME/Applications/.DropIsland.XXXXXXXX")"
 island_cleanup_stage() {
-  if [[ -d "$stage/previous" && ! -e "$previous" && ! -L "$previous" ]]; then mv "$stage/previous" "$previous"; fi
+  if [[ -d "$stage/previous" && ! -e "$target" && ! -L "$target" && ! -e "$previous" && ! -L "$previous" ]]; then
+    mv "$stage/previous" "$previous"
+  fi
   # Only discard the temporary candidate. Never delete a retained previous build.
   if [[ -d "$stage" ]]; then
     rm -rf "$stage/$name"

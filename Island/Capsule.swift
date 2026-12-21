@@ -169,7 +169,7 @@ struct ShelfBadge: View {
       DragSource(
         urls: draggable ? model.files : [], onClick: activate, onSuccess: model.finishDrag)
     )
-    .help(page != nil ? "打开提醒网页" : draggable ? "点击展开，拖动胶囊可取出全部项目" : "点击展开轻屿")
+    .help(page != nil ? "打开提醒网页" : draggable ? "点击展开，拖动胶囊可取出全部项目" : "点击展开Islet")
     .accessibilityElement(children: .combine)
     .accessibilityAction { activate() }
   }
@@ -190,7 +190,7 @@ extension Desktop {
     badge.hasShadow = true
     badge.hidesOnDeactivate = false
     badge.isReleasedWhenClosed = false
-    badge.title = "轻屿 · 暂存"
+    badge.title = "Islet · 暂存"
     let area = DropArea(model: model, sensor: true)
     area.compact = true
     area.frame = frame

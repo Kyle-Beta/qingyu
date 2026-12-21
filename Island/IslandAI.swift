@@ -70,7 +70,7 @@ struct IslandAIMenu: View {
     let url = URL(fileURLWithPath: path, isDirectory: true).appendingPathComponent("hooks.json")
     let alert = NSAlert()
     alert.messageText = "为 Codex 新建提醒配置？"
-    alert.informativeText = "将在 " + url.path + " 新建配置，不覆盖已有文件。Codex 将调用轻屿的本地脚本发送审批、继续和结束提醒。脚本不作审批决定。重启 Codex 后请用 /hooks 审核。"
+    alert.informativeText = "将在 " + url.path + " 新建配置，不覆盖已有文件。Codex 将调用Islet的本地脚本发送审批、继续和结束提醒。脚本不作审批决定。重启 Codex 后请用 /hooks 审核。"
     alert.addButton(withTitle: "新建配置")
     alert.addButton(withTitle: "取消")
     guard alert.runModal() == .alertFirstButtonReturn else { return }

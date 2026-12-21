@@ -19,7 +19,7 @@ final class IslandCapture: ObservableObject {
       model.archiveScreen == nil else { return }
     guard CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess() else {
       model.present()
-      model.error = "请在系统设置 → 隐私与安全性 → 屏幕录制中允许轻屿，重新打开后再试。"
+      model.error = "请在系统设置 → 隐私与安全性 → 屏幕录制中允许Islet，重新打开后再试。"
       return
     }
     selecting = true
@@ -61,7 +61,7 @@ final class IslandCapture: ObservableObject {
         guard status == 0, let source = CGImageSourceCreateWithURL(target as CFURL, nil),
           CGImageSourceGetCount(source) > 0 else {
           try? FileManager.default.removeItem(at: target)
-          if !CGPreflightScreenCaptureAccess() { model.error = "请允许轻屿录制屏幕后再试。" }
+          if !CGPreflightScreenCaptureAccess() { model.error = "请允许Islet录制屏幕后再试。" }
           else if status != 1 { model.error = "未能保存截图，请检查磁盘空间并松开 Control 键重试。" }
           return
         }

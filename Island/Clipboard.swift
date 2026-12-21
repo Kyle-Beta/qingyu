@@ -640,7 +640,7 @@ final class ClipboardController: NSObject, NSWindowDelegate {
       if accepted { completed += 1 }
     }
     guard completed > 0 else {
-      state.feedback = "未能加入轻屿。"
+      state.feedback = "未能加入Islet。"
       return
     }
     dismiss()
@@ -653,7 +653,7 @@ final class ClipboardController: NSObject, NSWindowDelegate {
     let recipient = origin
     let editor = localEditor
     guard state.history.write(items, plain: plain) else {
-      state.feedback = "这些内容无法一起粘贴，按 ⌘↩ 可一起送到轻屿。"
+      state.feedback = "这些内容无法一起粘贴，按 ⌘↩ 可一起送到Islet。"
       return
     }
     let change = board.changeCount

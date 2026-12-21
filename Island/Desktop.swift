@@ -216,7 +216,7 @@ final class DropArea: NSView {
     compact = true
     let badge = NSHostingView(
       rootView: VStack(spacing: 7) {
-        Label("松手放入轻屿", systemImage: "tray.and.arrow.down.fill")
+        Label("松手放入Islet", systemImage: "tray.and.arrow.down.fill")
           .font(.system(size: 17, weight: .semibold)).foregroundStyle(.primary)
         Image(systemName: "chevron.compact.down").font(.system(size: 28, weight: .semibold))
           .foregroundStyle(Mono.ink)
@@ -395,7 +395,7 @@ final class Desktop: NSObject, NSApplicationDelegate {
     let area = DropArea(model: model)
     area.didDrop = { [weak self] in self?.dropCommitted = true }
     panel.contentView = area
-    panel.title = "轻屿"
+    panel.title = "Islet"
     model.hide = { [weak self] in self?.hide() }
     model.present = { [weak self] in self?.show() }
     model.openHistory = { [weak self] in
@@ -538,7 +538,7 @@ final class Desktop: NSObject, NSApplicationDelegate {
     status = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     if let b = status.button {
       b.image = IslandMark.template
-      b.toolTip = "轻屿 · 点击展开，右键查看选项"
+      b.toolTip = "Islet · 点击展开，右键查看选项"
       b.target = self
       b.action = #selector(toggle)
       b.sendAction(on: [.leftMouseUp, .rightMouseUp])
@@ -812,7 +812,7 @@ final class Desktop: NSObject, NSApplicationDelegate {
     if NSApp.currentEvent?.type == .rightMouseUp {
       let menu = NSMenu()
       for (title, action) in [
-        ("打开轻屿", #selector(openPanel)), ("剪贴板历史", #selector(openClips)),
+        ("打开Islet", #selector(openPanel)), ("剪贴板历史", #selector(openClips)),
         ("截图上岛", #selector(takeScreenshot)), ("选择文件…", #selector(pickFiles)),
         ("设置…", #selector(settings)), ("退出", #selector(quit)),
       ] {
@@ -861,7 +861,7 @@ final class Desktop: NSObject, NSApplicationDelegate {
   private var updateBlocker: String? {
     if model.busy || model.renaming || model.sharing || model.isChoosing || model.translating
       || model.capture.selecting || model.organizer.working || model.live.active || model.pomodoro.active {
-      return "轻屿正忙，请结束当前操作或计时后再更新。"
+      return "Islet正忙，请结束当前操作或计时后再更新。"
     }
     if !model.restoreShelf && (!model.entries.isEmpty || !model.draft.isEmpty) {
       return "暂存恢复已关闭。请先保存草稿和暂存项目，或开启暂存恢复。"
