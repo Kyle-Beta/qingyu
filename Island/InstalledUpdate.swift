@@ -1,0 +1,328 @@
+import AppKit
+import Darwin
+import Foundation
+import Security
+
+enum InstalledUpdate {
+  static let helperFlag = "--qingyu-install-update"
+  static let readyFlag = "--qingyu-update-ready"
+  static let bundleName = "轻屿.app"
+  static let identifier = "local.kyle.DropIsland"
+  private static let prefix = ".qingyu-update-"
+  private static let maxArchive = 32 << 20
+  private static let executables = [
+    "Contents/MacOS/DropIsland", "Contents/Resources/island-run", "Contents/Resources/island-ai-hook",
+  ]
+
+  struct Failure: LocalizedError {
+    let message: String
+    init(_ message: String) { self.message = message }
+    var errorDescription: String? { message }
+  }
+
+  struct Prepared {
+    let target: URL
+    let stage: URL
+    let version: String
+    var candidate: URL { stage.appendingPathComponent(bundleName) }
+    var ready: URL { stage.appendingPathComponent("ready") }
+    func discard() { try? FileManager.default.removeItem(at: stage) }
+    func startHelper() throws {
+      try InstalledUpdate.validate(stage: stage, beside: target)
+      let process = Process()
+      process.executableURL = target.appendingPathComponent("Contents/MacOS/DropIsland")
+      process.arguments = [helperFlag, String(getpid()), stage.path, version]
+      process.standardInput = FileHandle.nullDevice
+      try process.run()
+    }
+  }
+
+  private final class DownloadRedirect: NSObject, URLSessionTaskDelegate {
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
+                    completionHandler: @escaping (URLRequest?) -> Void) {
+      completionHandler(request.url.map(InstalledUpdate.allowedDownload) == true ? request : nil)
+    }
+  }
+
+  static func allowedDownload(_ url: URL) -> Bool {
+    url.scheme == "https" && url.port == nil && url.user == nil && url.password == nil
+      && ["github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com"].contains(url.host ?? "")
+  }
+
+  static func downloadURL(version: String, releaseURL: URL) throws -> URL {
+    guard ReleaseUpdates.Version(version)?.label == version,
+      let tag = [version, "v" + version].first(where: {
+        ReleaseUpdates.releases.appendingPathComponent("tag").appendingPathComponent($0) == releaseURL
+      })
+    else { throw Failure("更新链接无效。") }
+    #if arch(arm64)
+    let arch = "arm64"
+    #else
+    let arch = "x86_64"
+    #endif
+    return ReleaseUpdates.releases.appendingPathComponent("download").appendingPathComponent(tag)
+      .appendingPathComponent("qingyu-\(version)-macOS-\(arch).zip")
+  }
+
+  static func prepare(version: String, releaseURL: URL, current: URL) async throws -> Prepared {
+    let target = try targetURL(current)
+    let asset = try downloadURL(version: version, releaseURL: releaseURL)
+    let stage = target.deletingLastPathComponent().appendingPathComponent(prefix + UUID().uuidString)
+    guard mkdir(stage.path, 0o700) == 0 else {
+      throw Failure("应用所在文件夹不可写，请移到「应用程序」或手动安装。")
+    }
+    let item = Prepared(target: target, stage: stage, version: version)
+    do {
+      let archive = stage.appendingPathComponent("update.zip")
+      try await fetch(asset, into: archive)
+      try await unpack(archive, into: stage, target: target, version: version)
+      return item
+    } catch {
+      item.discard()
+      throw error
+    }
+  }
+
+  private static func targetURL(_ input: URL) throws -> URL {
+    let target = input.standardizedFileURL
+    guard target.isFileURL, target.lastPathComponent == bundleName,
+      target.resolvingSymlinksInPath().path == target.path,
+      ["/Applications", FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications").path]
+        .contains(target.deletingLastPathComponent().path)
+    else { throw Failure("请在「应用程序」文件夹中运行轻屿，再试一次。") }
+    return target
+  }
+
+  static func validate(stage: URL, beside target: URL) throws {
+    let path = stage.standardizedFileURL
+    var info = stat()
+    guard path.deletingLastPathComponent().path == target.deletingLastPathComponent().path,
+      path.lastPathComponent.hasPrefix(prefix),
+      UUID(uuidString: String(path.lastPathComponent.dropFirst(prefix.count))) != nil,
+      path.resolvingSymlinksInPath().path == path.path,
+      lstat(path.path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR,
+      info.st_uid == getuid(), info.st_mode & 0o777 == 0o700
+    else { throw Failure("更新暂存目录无效。") }
+  }
+
+  private static func fetch(_ url: URL, into archive: URL) async throws {
+    let config = URLSessionConfiguration.ephemeral
+    config.timeoutIntervalForRequest = 20
+    config.timeoutIntervalForResource = 100
+    config.httpShouldSetCookies = false
+    config.urlCredentialStorage = nil
+    let session = URLSession(configuration: config, delegate: DownloadRedirect(), delegateQueue: nil)
+    defer { session.invalidateAndCancel() }
+    let (bytes, raw) = try await session.bytes(from: url)
+    guard let response = raw as? HTTPURLResponse, response.statusCode == 200,
+      let origin = response.url, allowedDownload(origin),
+      response.expectedContentLength <= maxArchive
+    else { throw Failure("下载失败，请检查网络或使用 GitHub 发布页。") }
+    guard FileManager.default.createFile(atPath: archive.path, contents: nil,
+                                        attributes: [.posixPermissions: 0o600])
+    else { throw Failure("无法写入更新包。") }
+    let file = try FileHandle(forWritingTo: archive)
+    defer { try? file.close() }
+    var filled = 0
+    var buffer = Data()
+    buffer.reserveCapacity(64 << 10)
+    for try await byte in bytes {
+      filled += 1
+      guard filled <= maxArchive else { throw Failure("更新包超出大小限制。") }
+      buffer.append(byte)
+      if buffer.count == 64 << 10 {
+        try file.write(contentsOf: buffer)
+        buffer.removeAll(keepingCapacity: true)
+      }
+    }
+    try file.write(contentsOf: buffer)
+    guard filled > 0, response.expectedContentLength < 0 || response.expectedContentLength == filled
+    else { throw Failure("更新包下载不完整。") }
+  }
+
+  static func unpack(_ archive: URL, into stage: URL, target: URL, version: String) async throws {
+    let listing = try await ArchiveTool.list(archive, password: nil)
+    // A release contains exactly one bundle, with bounded extraction.
+    guard listing.count <= 512, listing.reduce(Int64(0), { $0 + $1.size }) <= 64 << 20,
+      listing.allSatisfy({ $0.path == bundleName || $0.path.hasPrefix(bundleName + "/") })
+    else { throw Failure("更新包结构不符合预期。") }
+    let extraction = stage.appendingPathComponent("extract")
+    try FileManager.default.createDirectory(at: extraction, withIntermediateDirectories: false,
+                                            attributes: [.posixPermissions: 0o700])
+    _ = try await ArchiveTool.extract(archive, into: extraction, selected: nil, password: nil,
+                                      expected: listing) { _ in }
+    let candidate = stage.appendingPathComponent(bundleName)
+    try FileManager.default.moveItem(at: extraction.appendingPathComponent(bundleName), to: candidate)
+    for name in executables {
+      let file = candidate.appendingPathComponent(name)
+      guard chmod(file.path, 0o755) == 0 else { throw Failure("更新包缺少可执行文件。") }
+    }
+    try verify(target: target, candidate: candidate, version: version)
+  }
+
+  private static func manifest(_ bundle: URL) throws -> (ReleaseUpdates.Version, UInt64) {
+    let info = bundle.appendingPathComponent("Contents/Info.plist")
+    let data = try Data(contentsOf: info)
+    guard let p = try PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+      p["CFBundleIdentifier"] as? String == identifier,
+      p["CFBundleExecutable"] as? String == "DropIsland",
+      let name = p["CFBundleShortVersionString"] as? String,
+      let version = ReleaseUpdates.Version(name), version.label == name,
+      let build = p["CFBundleVersion"] as? String, let number = UInt64(build), number > 0,
+      String(number) == build
+    else { throw Failure("应用标识或版本不正确。") }
+    return (version, number)
+  }
+
+  private static func signedCode(_ path: URL) throws -> (SecStaticCode, SecRequirement) {
+    let flags = SecCSFlags(rawValue: kSecCSStrictValidate | kSecCSCheckAllArchitectures | kSecCSCheckNestedCode)
+    var code: SecStaticCode?
+    var designated: SecRequirement?
+    var anchor: SecRequirement?
+    guard SecRequirementCreateWithString(
+        "identifier \"local.kyle.DropIsland\" and anchor apple generic and certificate leaf[subject.OU] = \"52VML775QX\"" as CFString, [], &anchor
+      ) == errSecSuccess, let anchor,
+      SecStaticCodeCreateWithPath(path as CFURL, [], &code) == errSecSuccess, let code,
+      SecStaticCodeCheckValidity(code, flags, anchor) == errSecSuccess,
+      SecCodeCopyDesignatedRequirement(code, [], &designated) == errSecSuccess, let designated
+    else { throw Failure("代码签名验证失败。原版本保持不变。") }
+    return (code, designated)
+  }
+
+  static func verify(target: URL, candidate: URL, version: String) throws {
+    let (installed, installedBuild) = try manifest(target)
+    let (next, nextBuild) = try manifest(candidate)
+    guard next.label == version, installed < next, nextBuild > installedBuild
+    else { throw Failure("更新版本或构建号不匹配，已取消替换。") }
+    let (oldCode, oldRule) = try signedCode(target)
+    let (newCode, newRule) = try signedCode(candidate)
+    let flags = SecCSFlags(rawValue: kSecCSStrictValidate | kSecCSCheckAllArchitectures | kSecCSCheckNestedCode)
+    guard SecStaticCodeCheckValidity(newCode, flags, oldRule) == errSecSuccess,
+      SecStaticCodeCheckValidity(oldCode, flags, newRule) == errSecSuccess
+    else { throw Failure("新旧签名不同，已取消替换。") }
+  }
+
+  static func swap(_ a: URL, _ b: URL) -> Bool {
+    renameatx_np(AT_FDCWD, a.path, AT_FDCWD, b.path, UInt32(RENAME_SWAP)) == 0
+  }
+
+  @MainActor
+  static func runHelper(pid: pid_t, stage: URL, version: String, current: URL) async {
+    guard pid > 1, pid == getppid() || getppid() == 1,
+      let target = try? targetURL(current), (try? validate(stage: stage, beside: target)) != nil
+    else { return }
+    let prepared = Prepared(target: target, stage: stage, version: version)
+    // Do not replace a running app, including after a cancelled quit.
+    for _ in 0..<120 {
+      if kill(pid, 0) != 0 && errno == ESRCH { break }
+      try? await Task.sleep(for: .milliseconds(250))
+    }
+    guard kill(pid, 0) != 0 && errno == ESRCH else { prepared.discard(); return }
+    // A concurrent second launch can happen while the original is closing.
+    guard !NSRunningApplication.runningApplications(withBundleIdentifier: identifier).contains(where: {
+      $0.processIdentifier != getpid() && !$0.isTerminated && $0.bundleURL?.path == target.path
+    }) else {
+      prepared.discard()
+      showFailure("已有一个轻屿窗口重新打开，已取消替换。")
+      return
+    }
+    switch await transact(prepared, checkLaunch: { await launchAndCheck(prepared) }) {
+    case .installed:
+      break
+    case .untouched:
+      _ = try? await launch(target)
+      showFailure("更新未能替换应用，已保留原版本。")
+    case .restored:
+      _ = try? await launch(target)
+      showFailure("新版未成功启动，已恢复原版本。")
+    case .retainedBackup:
+      showFailure("没有完成重启。原版本保留在：\n\(prepared.candidate.path)")
+    }
+  }
+
+  enum LaunchHealth { case ready, stopped, stillRunning }
+  enum Installation: Equatable { case installed, untouched, restored, retainedBackup }
+
+  @MainActor
+  static func transact(_ update: Prepared, checkLaunch: () async -> LaunchHealth) async -> Installation {
+    guard (try? verify(target: update.target, candidate: update.candidate, version: update.version)) != nil,
+      swap(update.target, update.candidate)
+    else {
+      update.discard()
+      return .untouched
+    }
+    switch await checkLaunch() {
+    case .ready:
+      update.discard()
+      return .installed
+    case .stopped:
+      if swap(update.target, update.candidate) {
+        update.discard()
+        return .restored
+      }
+      return .retainedBackup
+    case .stillRunning:
+      return .retainedBackup
+    }
+  }
+
+  #if UPDATE_QA
+  @MainActor
+  static func testLaunch(_ update: Prepared) async -> LaunchHealth {
+    await launchAndCheck(update)
+  }
+  #endif
+
+  @MainActor
+  private static func launchAndCheck(_ prepared: Prepared) async -> LaunchHealth {
+    guard let launched = try? await launch(prepared.target, arguments: [readyFlag, prepared.stage.path])
+    else { return .stopped }
+    // Allow initial restoration and wait for the app's finished-launching acknowledgement.
+    for _ in 0..<100 {
+      if launched.isTerminated { return .stopped }
+      if FileManager.default.fileExists(atPath: prepared.ready.path) {
+        try? await Task.sleep(for: .seconds(1))
+        return launched.isTerminated ? .stopped : .ready
+      }
+      try? await Task.sleep(for: .milliseconds(200))
+    }
+    if !launched.isTerminated {
+      _ = launched.terminate()
+      for _ in 0..<40 {
+        if launched.isTerminated { break }
+        try? await Task.sleep(for: .milliseconds(250))
+      }
+    }
+    return launched.isTerminated ? .stopped : .stillRunning
+  }
+
+  @MainActor
+  private static func launch(_ url: URL, arguments: [String] = []) async throws -> NSRunningApplication {
+    let config = NSWorkspace.OpenConfiguration()
+    config.createsNewApplicationInstance = true
+    config.arguments = arguments
+    return try await NSWorkspace.shared.openApplication(at: url, configuration: config)
+  }
+
+  @MainActor
+  private static func showFailure(_ message: String) {
+    let alert = NSAlert()
+    alert.alertStyle = .warning
+    alert.messageText = "轻屿更新未完成"
+    alert.informativeText = message
+    alert.addButton(withTitle: "好")
+    NSApp.activate(ignoringOtherApps: true)
+    alert.runModal()
+  }
+
+  static func acknowledgeLaunch(_ args: [String], current: URL) {
+    guard args.count == 3, args[1] == readyFlag,
+      let target = try? targetURL(current)
+    else { return }
+    let stage = URL(fileURLWithPath: args[2])
+    guard (try? validate(stage: stage, beside: target)) != nil else { return }
+    let marker = stage.appendingPathComponent("ready")
+    try? Data().write(to: marker, options: .withoutOverwriting)
+  }
+}

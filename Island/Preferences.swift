@@ -122,6 +122,8 @@ struct PreferencesView: View {
   @ObservedObject var state: PreferencesState
   @State private var updateResult: ReleaseUpdates.Result?
   @State private var checkingUpdate = false
+  @State private var applyingUpdate = false
+  @State private var updateMessage = ""
   let chooseFolder: () -> Void
 
   private static let name =
@@ -190,6 +192,7 @@ struct PreferencesView: View {
         Button(checkingUpdate ? "正在检查…" : "检查更新") {
           checkingUpdate = true
           updateResult = nil
+          updateMessage = ""
           let installed = Self.version
           Task {
             let result = await ReleaseUpdates.check(installed: installed)
@@ -197,13 +200,29 @@ struct PreferencesView: View {
             checkingUpdate = false
           }
         }
-        .disabled(checkingUpdate || Self.version.isEmpty)
+        .disabled(checkingUpdate || applyingUpdate || Self.version.isEmpty)
         Spacer()
         Link("GitHub 发布页 ↗", destination: ReleaseUpdates.releases)
       }
       switch updateResult {
       case .available(let version, let url):
-        Link("发现新版 \(version)，查看并下载 ↗", destination: url)
+        HStack {
+          Text("发现新版 \(version)")
+          Spacer()
+          Button(applyingUpdate ? "正在下载和验证…" : "下载并重启") {
+            applyingUpdate = true
+            updateMessage = ""
+            Task {
+              updateMessage = await model.installUpdate(version, url)
+              applyingUpdate = false
+            }
+          }
+          .disabled(applyingUpdate)
+        }
+        Text("重启会清空仅存在内存中的剪贴板历史。").foregroundStyle(.secondary)
+        if !updateMessage.isEmpty {
+          Text(updateMessage).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        }
       case .current:
         Text("当前已是最新版。").foregroundStyle(.secondary)
       case .rateLimited:

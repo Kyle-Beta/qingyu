@@ -94,7 +94,7 @@ final class ShelfRecovery {
 
   /// Keep observing edits if the user needs to cancel quitting and retry the save.
   @discardableResult
-  func stop() -> Bool {
+  func stop(keepObserving: Bool = false) -> Bool {
     guard model?.renaming != true else { return false }
     pending?.cancel()
     pending = nil
@@ -112,8 +112,10 @@ final class ShelfRecovery {
         return false
       }
     }
-    subscription = nil
-    model = nil
+    if !keepObserving {
+      subscription = nil
+      model = nil
+    }
     return true
   }
 

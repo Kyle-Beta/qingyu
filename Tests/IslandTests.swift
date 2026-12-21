@@ -439,8 +439,8 @@ struct IslandTests {
     for screenWidth: CGFloat in [1024, 1512, 1920, 3440] {
       let bounds = NSRect(x: -screenWidth, y: -840, width: screenWidth, height: 1080)
       let strip = ClipboardController.stripFrame(in: bounds)
-      precondition(strip.width == screenWidth - 16 && strip.minX == bounds.minX + 8)
-      precondition(strip.minY == bounds.minY + 8 && strip.height == 324)
+      precondition(strip.width == screenWidth && strip.minX == bounds.minX)
+      precondition(strip.minY == bounds.minY && strip.height == 324)
     }
     print("PASS · physical display \(display.frame), full-width strip \(frame)")
     precondition(clips.containsClick(at: NSPoint(x: frame.minX + 120, y: frame.midY)))

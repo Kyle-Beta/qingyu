@@ -462,7 +462,7 @@ final class ClipboardController: NSObject, NSWindowDelegate {
 
   // Anchor to the physical display, including its Dock area, even on offset displays.
   static func stripFrame(in display: NSRect) -> NSRect {
-    NSRect(x: display.minX + 8, y: display.minY + 8, width: display.width - 16, height: 324)
+    NSRect(x: display.minX, y: display.minY, width: display.width, height: 324)
   }
 
   func toggle() {

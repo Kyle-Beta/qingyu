@@ -307,6 +307,9 @@ final class Desktop: NSObject, NSApplicationDelegate {
   var localInput: Any?
   let quickLook = IslandPreview()
   lazy var preferences = IslandPreferences(model: model)
+  private var checkingInstall = false
+  private var pendingUpdate: InstalledUpdate.Prepared?
+  private var updateFailure: String?
   let hotkey = IslandHotkey()
   let captureHotkey = IslandHotkey(capture: true)
   private var expiry: Task<Void, Never>?
@@ -345,6 +348,17 @@ final class Desktop: NSObject, NSApplicationDelegate {
   }
   static func main() {
     let args = CommandLine.arguments
+    if args.count == 5 && args[1] == InstalledUpdate.helperFlag, let parent = pid_t(args[2]) {
+      let app = NSApplication.shared
+      app.setActivationPolicy(.accessory)
+      Task {
+        await InstalledUpdate.runHelper(pid: parent, stage: URL(fileURLWithPath: args[3]),
+          version: args[4], current: Bundle.main.bundleURL)
+        exit(EXIT_SUCCESS)
+      }
+      app.run()
+      return
+    }
     if args.count == 3 && ["--island-event", "--island-ai"].contains(args[1]) {
       var payload = args[2]
       if args[1] == "--island-ai" {
@@ -399,6 +413,10 @@ final class Desktop: NSObject, NSApplicationDelegate {
       self.clips.dismiss()
       self.hide()
       self.preferences.show()
+    }
+    model.installUpdate = { [weak self] version, url in
+      guard let self else { return "当前不能自动更新。" }
+      return await self.downloadAndInstall(version: version, url: url)
     }
     model.failureReady = { [weak self] in
       guard let self else { return }
@@ -561,6 +579,9 @@ final class Desktop: NSObject, NSApplicationDelegate {
     }
     setInteractionRate(fast: false)
     show()
+    #if !INTEGRATION
+    InstalledUpdate.acknowledgeLaunch(CommandLine.arguments, current: Bundle.main.bundleURL)
+    #endif
   }
 
   private var fastInteraction = false
@@ -837,7 +858,54 @@ final class Desktop: NSObject, NSApplicationDelegate {
     show()
     return true
   }
+  private var updateBlocker: String? {
+    if model.busy || model.renaming || model.sharing || model.isChoosing || model.translating
+      || model.capture.selecting || model.organizer.working || model.live.active || model.pomodoro.active {
+      return "轻屿正忙，请结束当前操作或计时后再更新。"
+    }
+    if !model.restoreShelf && (!model.entries.isEmpty || !model.draft.isEmpty) {
+      return "暂存恢复已关闭。请先保存草稿和暂存项目，或开启暂存恢复。"
+    }
+    return nil
+  }
+
+  private func downloadAndInstall(version: String, url: URL) async -> String {
+    if let issue = updateBlocker { return issue }
+    guard !checkingInstall else { return "已在下载更新。" }
+    checkingInstall = true
+    defer { checkingInstall = false }
+    do {
+      let staged = try await InstalledUpdate.prepare(version: version, releaseURL: url,
+                                                      current: Bundle.main.bundleURL)
+      if let issue = updateBlocker { staged.discard(); return issue }
+      pendingUpdate = staged
+      updateFailure = nil
+      NSApp.terminate(nil)
+      // terminate() returns only when AppKit did not end the process.
+      return updateFailure ?? "更新重启已取消。"
+    } catch {
+      return "更新未完成：\(error.localizedDescription)"
+    }
+  }
+
   func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+    if let update = pendingUpdate {
+      pendingUpdate = nil
+      if let issue = updateBlocker {
+        updateFailure = issue
+      } else if !recovery.stop(keepObserving: true) {
+        updateFailure = "暂存未能保存，已取消更新。原版本仍在运行。"
+      } else {
+        do {
+          try update.startHelper()
+          return .terminateNow
+        } catch {
+          updateFailure = "无法启动更新程序，原版本仍在运行。"
+        }
+      }
+      update.discard()
+      return .terminateCancel
+    }
     // The worker may have already moved a file while the shelf still has its old path.
     guard !model.renaming else { return .terminateCancel }
     while !recovery.stop() {

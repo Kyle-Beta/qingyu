@@ -141,6 +141,7 @@ final class Model: NSObject, ObservableObject, NSSharingServiceDelegate {
   @Published var selectedID: UUID?
   var hoveredID: UUID?
   var openSettings = {}
+  var installUpdate: (String, URL) async -> String = { _, _ in "当前不能自动更新。" }
   var togglePreview: (Int) -> Void = { _ in }
   var closePreview = {}
   var refreshCapsule = {}

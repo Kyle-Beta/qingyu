@@ -7,6 +7,8 @@ export CLANG_MODULE_CACHE_PATH="${TMPDIR:-/tmp}/DropIsland-modules"
 compile=(swiftc -swift-version 5 -target "$(uname -m)-apple-macos15")
 "${compile[@]}" Island/ReleaseUpdates.swift Tests/ReleaseUpdateTests.swift -o "$work/release-update"
 "$work/release-update"
+"${compile[@]}" Island/ArchiveTool.swift Island/ReleaseUpdates.swift Island/InstalledUpdate.swift Tests/InstalledUpdateTests.swift -o "$work/install-update"
+"$work/install-update"
 "${compile[@]}" Island/Shake.swift Tests/ShakeTests.swift -o "$work/shake"
 "$work/shake"
 "${compile[@]}" Island/WebAlerts.swift Tests/WebAlertTests.swift -o "$work/web-alerts"
