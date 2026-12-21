@@ -1,0 +1,395 @@
+import AppKit
+import ImageIO
+
+@main @MainActor
+struct ClipTests {
+  static func main() async throws {
+    let board = NSPasteboard.withUniqueName()
+    defer { board.releaseGlobally() }
+    let staging = NSPasteboard.withUniqueName()
+    defer { staging.releaseGlobally() }
+    board.setString("before launch", forType: .string)
+    let history = ClipHistory(board: board)
+    let finderTypes = [NSPasteboard.PasteboardType("com.apple.finder.noderef")]
+    let fileEntry = NSPasteboardItem()
+    fileEntry.setString("file:///tmp/sample.png", forType: .fileURL)
+    precondition(ClipHistory.sourceIdentifier(for: fileEntry, boardTypes: []) == nil)
+    precondition(ClipHistory.sourceIdentifier(for: fileEntry, boardTypes: finderTypes) == "com.apple.finder")
+    fileEntry.setString("example.other", forType: .init("org.nspasteboard.source"))
+    precondition(ClipHistory.sourceIdentifier(for: fileEntry, boardTypes: finderTypes) == "example.other")
+    let nameEntry = NSPasteboardItem()
+    nameEntry.setString("sample.png", forType: .string)
+    precondition(ClipHistory.sourceIdentifier(for: nameEntry, boardTypes: finderTypes) == nil)
+    history.poll()
+    precondition(history.items.isEmpty)
+    func put(_ objects: [NSPasteboardWriting]) {
+      board.clearContents()
+      precondition(board.writeObjects(objects))
+      history.poll()
+    }
+    func text(_ value: String) {
+      put([value as NSString])
+    }
+    history.excludedApps = ["example.private"]
+    let secret = NSPasteboardItem()
+    secret.setString("skip", forType: .string)
+    secret.setString("Example.Private", forType: .init("org.nspasteboard.source"))
+    put([secret])
+    precondition(history.items.isEmpty)
+    history.excludedApps = []
+    text("keep")
+    history.togglePin(history.items[0].id)
+    text("expire")
+    let copiedAt = history.items[1].date
+    board.clearContents()
+    precondition(board.setString("not recorded while paused", forType: .string))
+    let pausedGeneration = board.changeCount
+    history.prepareForDisplay(recording: false, lifetime: 0, now: .distantFuture)
+    precondition(history.items.count == 2)
+    history.prepareForDisplay(recording: false, lifetime: 600, now: copiedAt.addingTimeInterval(599))
+    precondition(history.items.count == 2 && history.items[1].title == "expire")
+    history.prepareForDisplay(recording: false, lifetime: 600, now: copiedAt.addingTimeInterval(600))
+    precondition(history.items.count == 1 && history.items[0].pinned)
+    precondition(board.changeCount == pausedGeneration)
+    board.clearContents()
+    precondition(board.setString("new copy", forType: .string))
+    history.prepareForDisplay(recording: true, lifetime: 600)
+    precondition(history.items.count == 2 && history.items[1].title == "new copy")
+    history.clear()
+    print("PASS · excluded source, expiration on display while paused, pinned and new copies")
+    let sample = "  你好\nnew line\t🙂  "
+    let formatted = NSPasteboardItem()
+    let html = Data("<b>hello</b>".utf8)
+    let rtf = Data("{\\rtf1 hello}".utf8)
+    formatted.setString(sample, forType: .string)
+    formatted.setData(html, forType: .html)
+    formatted.setData(rtf, forType: .rtf)
+    put([formatted])
+    let first = history.items[0]
+    precondition(first.kind == .text && first.searchable == sample)
+    text("https://example.org/notes?q=1")
+    let second = history.items[0]
+    precondition(second.kind == .link && second.detail == "example.org")
+    precondition(history.write(first))
+    precondition(board.string(forType: .string) == sample)
+    precondition(board.data(forType: .html) == html && board.data(forType: .rtf) == rtf)
+    history.poll()
+    precondition(history.items.map(\.id) == [second.id, first.id])
+    precondition(history.write(first, plain: true))
+    precondition(board.string(forType: .string) == sample)
+    precondition(board.data(forType: .html) == nil && board.data(forType: .rtf) == nil)
+    text(sample)
+    precondition(history.items.map(\.id) == [first.id, second.id])
+    let website = "https://example.org"
+    text(website)
+    let websiteID = history.items[0].id
+    let link = NSPasteboardItem()
+    link.setString(website, forType: .URL)
+    put([link])
+    let savedLink = history.items[0]
+    precondition(savedLink.kind == .link && savedLink.title == website && savedLink.id == websiteID)
+    precondition(history.write(savedLink))
+    precondition(
+      board.string(forType: .URL) == website && board.string(forType: .string) == website)
+    let originalChange = board.changeCount
+    precondition(history.stage(first, on: staging))
+    precondition(staging.string(forType: .string) == sample && staging.data(forType: .rtf) == rtf)
+    precondition(history.stage(savedLink, on: staging))
+    precondition(staging.string(forType: .URL) == website)
+    precondition(board.changeCount == originalChange)
+    precondition(history.write([first]) && board.data(forType: .rtf) == rtf)
+    precondition(history.write([first], plain: true) && board.data(forType: .rtf) == nil)
+    let beforeMerge = history.items.map(\.id)
+    precondition(history.write([savedLink, first, second]))
+    precondition(
+      board.string(forType: .string) == [website, sample, second.title].joined(separator: "\n"))
+    precondition(board.data(forType: .rtf) == nil)
+    history.poll()
+    precondition(history.items.map(\.id) == beforeMerge)
+    precondition(history.write([savedLink]))
+    history.clear()
+    precondition(board.string(forType: .URL) == website)
+    history.poll()
+    precondition(history.items.isEmpty)
+
+    for marker in [
+      "org.nspasteboard.ConcealedType", "org.nspasteboard.TransientType",
+      "org.nspasteboard.AutoGeneratedType", "com.agilebits.onepassword",
+      "org.nspasteboard.source",
+    ] {
+      let privateEntry = NSPasteboardItem()
+      privateEntry.setString("excluded", forType: .string)
+      privateEntry.setString("com.bitwarden.desktop", forType: .init(marker))
+      put([privateEntry])
+      precondition(history.items.isEmpty)
+    }
+    let visible = NSPasteboardItem()
+    visible.setString("first", forType: .string)
+    let hidden = NSPasteboardItem()
+    hidden.setString("second", forType: .string)
+    hidden.setData(Data(), forType: .init("org.nspasteboard.ConcealedType"))
+    put([visible, hidden])
+    precondition(history.items.isEmpty)
+    text(String(repeating: "a", count: 2_097_153))
+    precondition(history.items.isEmpty)
+    board.clearContents()
+    board.setString("paused", forType: .string)
+    history.ignoreCurrent()
+    history.poll()
+    precondition(history.items.isEmpty)
+
+    let scratch = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: false)
+    defer { try? FileManager.default.removeItem(at: scratch) }
+    let urls = [
+      scratch.appendingPathComponent("A.png"), scratch.appendingPathComponent("资料 待办.txt"),
+    ]
+    put(urls as [NSURL])
+    let files = history.items[0]
+    precondition(files.kind == .files && files.searchable.contains("资料 待办"))
+    precondition(files.thumbnail != nil && history.write(files))
+    let result =
+      board.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true])
+      as? [URL]
+    precondition(result == urls)
+    put(urls as [NSURL])
+    precondition(history.items.map(\.id) == [files.id])
+    let extra = scratch.appendingPathComponent("B.pdf")
+    put([urls[1], extra] as [NSURL])
+    let moreFiles = history.items[0]
+    precondition(history.write([moreFiles, files]))
+    precondition(
+      board.readObjects(forClasses: [NSURL.self]) as? [URL] == [urls[1], extra, urls[0]])
+    precondition(history.stage(files, on: staging))
+    precondition(staging.readObjects(forClasses: [NSURL.self]) as? [URL] == urls)
+
+    let context = CGContext(
+      data: nil, width: 80, height: 40, bitsPerComponent: 8, bytesPerRow: 0,
+      space: CGColorSpaceCreateDeviceRGB(),
+      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+    let bitmap = NSBitmapImageRep(cgImage: context.makeImage()!)
+    var images: [ClipItem] = []
+    var pixels: [Data] = []
+    for (format, type) in [
+      (NSBitmapImageRep.FileType.png, NSPasteboard.PasteboardType.png), (.tiff, .tiff),
+    ] {
+      let data = bitmap.representation(using: format, properties: [:])!
+      board.clearContents()
+      board.setData(data, forType: type)
+      history.poll()
+      let image = history.items[0]
+      precondition(image.kind == .image && image.detail.contains("80 × 40"))
+      for _ in 0..<100 where history.items[0].thumbnail == nil {
+        try await Task.sleep(nanoseconds: 10_000_000)
+      }
+      precondition(
+        history.items[0].isImagePreview && history.items[0].thumbnail != nil && history.write(image)
+      )
+      let larger = await image.enlargedImage()
+      precondition(larger?.size.width == 80)
+      precondition(board.data(forType: type) == data)
+      images.append(image)
+      pixels.append(data)
+      precondition(history.stage(image, on: staging))
+      precondition(staging.data(forType: type) == data)
+    }
+    precondition(history.write(images))
+    let written = board.pasteboardItems!
+    precondition(written.count == 2 && written[0].data(forType: .png) == pixels[0])
+    precondition(written[1].data(forType: .tiff) == pixels[1])
+    let unchanged = board.changeCount
+    precondition(!history.write([]))
+    precondition(!history.write([first, files]))
+    precondition(!history.write([files, images[0]]))
+    precondition(!history.write([images[0], first]))
+    precondition(board.changeCount == unchanged && board.pasteboardItems?.count == 2)
+    precondition(history.items.allSatisfy { $0.sourceIcon == nil })
+    print(
+      "PASS · multi-selection order, file deduplication, multiple images, mixed rejection and isolated staging"
+    )
+
+    func awaitImage(_ source: ClipHistory = history, line: UInt = #line) async throws -> ClipItem {
+      for _ in 0..<200 where source.items.first?.isImagePreview != true {
+        try await Task.sleep(nanoseconds: 10_000_000)
+      }
+      guard let image = source.items.first, image.isImagePreview else {
+        fatalError("Missing thumbnail after a single clipboard copy", line: line)
+      }
+      return image
+    }
+
+    do {
+      let repeated = ClipHistory(board: staging)
+      func copyPNG() {
+        staging.clearContents()
+        precondition(staging.setData(pixels[0], forType: .png))
+        repeated.poll()
+      }
+      copyPNG()
+      let id = repeated.items[0].id
+      for _ in 0..<20 { copyPNG() }
+      let ready = try await awaitImage(repeated)
+      precondition(repeated.items.count == 1 && ready.id == id)
+      copyPNG()
+      let same = repeated.items[0]
+      let full = await same.enlargedImage()
+      precondition(!same.isPreviewPending && full != nil && full === ready.thumbnail)
+      print("PASS · repeated image copy keeps one card and reuses a full-resolution thumbnail")
+    }
+
+    // A writer may clear the board before publishing data under the same changeCount.
+    // Only the first, empty read is polled explicitly. A retry must not undo a pause or clear.
+    do {
+      let waiting = ClipHistory(board: staging)
+      let paused = ClipHistory(board: staging)
+      let cleared = ClipHistory(board: staging)
+      let generation = staging.clearContents()
+      for observer in [waiting, paused, cleared] {
+        observer.poll()
+        precondition(observer.items.isEmpty)
+      }
+      paused.ignoreCurrent()
+      cleared.clear()
+      precondition(staging.setData(pixels[0], forType: .png))
+      precondition(staging.changeCount == generation)
+      let preview = try await awaitImage(waiting)
+      precondition(waiting.items.count == 1 && preview.kind == .image)
+      precondition(preview.thumbnail?.size == NSSize(width: 80, height: 40))
+      precondition(paused.items.isEmpty && cleared.items.isEmpty)
+      precondition(staging.changeCount == generation && staging.data(forType: .png) == pixels[0])
+      print("PASS · empty first read, PNG in same pasteboard change, pause and clear cancel retries")
+    }
+
+    // Finder can publish a URL before the writer has finished the image.
+    // Each fresh history observes the same single pasteboard change exactly once.
+    let latePNG = scratch.appendingPathComponent("首次复制.png")
+    try Data().write(to: latePNG)
+    let pending = ClipHistory(board: staging)
+    let removed = ClipHistory(board: staging)
+    let cleared = ClipHistory(board: staging)
+    staging.clearContents()
+    precondition(staging.writeObjects([latePNG as NSURL]))
+    let copyGeneration = staging.changeCount
+    for observer in [pending, removed, cleared] {
+      observer.poll()
+      precondition(observer.items.count == 1 && observer.items[0].kind == .files)
+    }
+    let originalID = pending.items[0].id
+    try await Task.sleep(for: .milliseconds(150))
+    precondition(!pending.items[0].isImagePreview)
+    removed.remove(removed.items[0].id)
+    cleared.clear()
+    try pixels[0].write(to: latePNG)
+    let recovered = try await awaitImage(pending)
+    precondition(pending.items.map(\.id) == [originalID])
+    precondition(
+      recovered.kind == .files && recovered.thumbnail?.size == NSSize(width: 80, height: 40))
+    precondition(recovered.detail.contains("80 × 40"))
+    precondition(removed.items.isEmpty && cleared.items.isEmpty)
+    precondition(staging.changeCount == copyGeneration)
+    precondition(staging.readObjects(forClasses: [NSURL.self]) as? [URL] == [latePNG])
+    print("PASS · first Finder copy, delayed PNG, stable ID, unchanged pasteboard and cancellation")
+
+    let canvas = CGContext(
+      data: nil, width: 2000, height: 1000, bitsPerComponent: 8, bytesPerRow: 0,
+      space: CGColorSpaceCreateDeviceRGB(),
+      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+    canvas.setFillColor(red: 0.8, green: 0.2, blue: 0.4, alpha: 1)
+    canvas.fill(CGRect(x: 0, y: 0, width: 2000, height: 1000))
+    let large = NSBitmapImageRep(cgImage: canvas.makeImage()!)
+    let jpeg = scratch.appendingPathComponent("preview.jpg")
+    let jpgBytes = large.representation(using: .jpeg, properties: [:])!
+    try jpgBytes.write(to: jpeg)
+    let largePNG = large.representation(using: .png, properties: [:])!
+    try largePNG.write(to: urls[0])
+    // A new copy of an updated file must keep its ID but refresh the image.
+    try largePNG.write(to: latePNG, options: .atomic)
+    let savedSmall = await recovered.enlargedImage()
+    precondition(savedSmall != nil && savedSmall === recovered.thumbnail)
+    staging.clearContents()
+    precondition(staging.writeObjects([latePNG as NSURL]))
+    pending.poll()
+    let replaced = try await awaitImage(pending)
+    precondition(replaced.id == originalID && replaced.thumbnail?.size.width == 512)
+
+    // Skip an oversized sparse file without reading its contents. Continue
+    // through a malformed candidate to the first displayable image.
+    let oversized = scratch.appendingPathComponent("oversized.png")
+    let malformed = scratch.appendingPathComponent("malformed.png")
+    try pixels[0].write(to: oversized)
+    let file = try FileHandle(forWritingTo: oversized)
+    try file.truncate(atOffset: 64 * 1_048_576 + 1)
+    try file.close()
+    try Data(repeating: 0, count: 8192).write(to: malformed)
+    put([oversized, malformed, jpeg] as [NSURL])
+    let valid = try await awaitImage()
+    precondition(valid.title == jpeg.lastPathComponent && valid.detail.contains("2000 × 1000"))
+    print("PASS · replaced file refresh and oversized/invalid candidates skipped")
+    put([jpeg as NSURL])
+    let savedJPEG = try await awaitImage()
+    precondition(savedJPEG.kind == .files && savedJPEG.detail.contains("2000 × 1000"))
+    precondition(savedJPEG.thumbnail?.size == NSSize(width: 512, height: 256))
+    let big = await savedJPEG.enlargedImage()
+    precondition(big?.size == NSSize(width: 1600, height: 800))
+    precondition(history.write(savedJPEG))
+    precondition(board.readObjects(forClasses: [NSURL.self]) as? [URL] == [jpeg])
+    let group = [urls[1], urls[0], jpeg]
+    put(group as [NSURL])
+    let mixed = try await awaitImage()
+    precondition(mixed.title == urls[0].lastPathComponent)
+    precondition(mixed.kind == .files && mixed.detail == "3 个项目 · 2000 × 1000")
+    precondition(history.write([savedJPEG, mixed]))
+    precondition(board.readObjects(forClasses: [NSURL.self]) as? [URL] == [jpeg, urls[1], urls[0]])
+    put(urls as [NSURL])
+    let refreshed = try await awaitImage()
+    precondition(refreshed.id == files.id && refreshed.thumbnail?.size.width == 512)
+    board.clearContents()
+    board.setData(jpgBytes, forType: .init("public.jpeg"))
+    history.poll()
+    let copiedJPEG = try await awaitImage()
+    precondition(copiedJPEG.kind == .image && copiedJPEG.thumbnail?.size.width == 512)
+    let symlink = scratch.appendingPathComponent("skip.jpg")
+    try FileManager.default.createSymbolicLink(at: symlink, withDestinationURL: jpeg)
+    put([symlink as NSURL])
+    let skipped = await history.items[0].enlargedImage()
+    precondition(!history.items[0].isImagePreview && skipped == nil)
+    put([jpeg as NSURL])
+    history.remove(savedJPEG.id)
+    put([urls[0] as NSURL])
+    history.clear()
+    try await Task.sleep(nanoseconds: 50_000_000)
+    precondition(history.items.isEmpty)
+    print(
+      "PASS · Finder URL previews, mixed file lists, 512/1600px rendering, symlink skip and cancellation"
+    )
+
+    history.clear()
+    text("pinned")
+    let pinned = history.items[0].id
+    history.togglePin(pinned)
+    for i in 0...55 { text("recent-\(i)") }
+    precondition(history.items.count == 50)
+    precondition(history.items[0].pinned && history.items[0].id == pinned)
+    precondition(history.items[1].title == "recent-55")
+    text("pinned")
+    precondition(history.items.count == 50 && history.items[0].pinned)
+    let older = history.items[2].id
+    history.togglePin(older)
+    precondition(history.items[0].id == older && history.items[1].id == pinned)
+    history.togglePin(older)
+    precondition(history.items[2].id == older && !history.items[2].pinned)
+    let reverseIDs = history.items.reversed().map(\.id)
+    let all = ClipItem.ordered(reverseIDs, in: history.items)!
+    precondition(all.map(\.id) == reverseIDs && history.write(all))
+    precondition(board.string(forType: .string) == all.map(\.title).joined(separator: "\n"))
+    history.remove(pinned)
+    precondition(history.items.count == 49)
+    precondition(ClipItem.ordered(reverseIDs, in: history.items) == nil)
+    print("PASS · 50 selections retain reverse order and a stale batch is rejected")
+    history.clear()
+    precondition(history.items.isEmpty)
+    print(
+      "PASS · private pasteboard text, rich and plain paste, links, files, image previews, filtering, pause, pin and limits"
+    )
+  }
+}

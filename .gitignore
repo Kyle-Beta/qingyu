@@ -1,0 +1,13 @@
+.build/
+.DS_Store
+
+/*.app/
+/dist/
+*.p12
+*.p8
+.env*
+
+/Docs/*.png
+/Docs/*.jpg
+/Docs/*.zip
+/Docs/*验证.md

@@ -1,0 +1,590 @@
+import AppKit
+import Combine
+import SwiftUI
+
+struct ClipGroup: Identifiable {
+  let id = UUID()
+  let name: String
+  var members: Set<UUID> = []
+}
+
+@MainActor
+final class ClipState: ObservableObject {
+  let history: ClipHistory
+  @Published private var entries: [ClipItem] = []
+  @Published var query = "" { didSet { clearSelection() } }
+  @Published var filter: ClipKind? { didSet { clearSelection() } }
+  @Published var groups: [ClipGroup] = []
+  @Published var group: UUID? { didSet { resetSelection() } }
+  @Published var pinnedOnly = false { didSet { resetSelection() } }
+  @Published var creating = false
+  @Published var groupName = ""
+  @Published var confirmingClear = false
+  @Published var focusToken = 0
+  @Published var selectedID: UUID? {
+    didSet { if selectedID != pendingPreview { pendingPreview = nil } }
+  }
+  @Published var enabled = true
+  @Published var canPaste = false
+  @Published var feedback = ""
+  @Published var marked: [UUID] = []
+  @Published var searchToken = 0
+  @Published var showNumbers = false
+  var commit: ([ClipItem], Bool, Bool) -> Void = { _, _, _ in }
+  var useSuggestion: (ClipItem) -> Void = { _ in }
+  var collect: ([ClipItem]) -> Void = { _ in }
+  var previewImage: (ClipItem) -> Void = { _ in }
+  var endImagePreview: () -> Bool = { false }
+  private var pendingPreview: UUID?
+
+  // A short press during the first decode should never type into the search field.
+  func requestPreview(_ selection: ClipItem) {
+    // The menu may have opened before the thumbnail finished.
+    guard let item = filtered.first(where: { $0.id == selection.id }) else { return }
+    if item.isImagePreview {
+      pendingPreview = nil
+      previewImage(item)
+    } else if item.isPreviewPending {
+      _ = endImagePreview()
+      selectedID = item.id
+      pendingPreview = pendingPreview == item.id ? nil : item.id
+    }
+  }
+
+  func cancelPreview() -> Bool {
+    let waiting = pendingPreview != nil
+    pendingPreview = nil
+    return endImagePreview() || waiting
+  }
+
+  private func clearSelection() {
+    pendingPreview = nil
+    marked.removeAll()
+    resetSelection()
+  }
+
+  // A card may leave the current group, pinned tab or image filter while
+  // remaining in history. Keep selection order for the cards still visible.
+  private func reconcileSelection() {
+    let visible = filtered
+    if !marked.isEmpty {
+      let ids = Set(visible.map(\.id))
+      marked.removeAll { !ids.contains($0) }
+    }
+    if !visible.contains(where: { $0.id == selectedID }) { selectedID = visible.first?.id }
+  }
+
+  var close = {}
+  var settings = {}
+  var toggleRecording = {}
+  private var updates: AnyCancellable?
+
+  init(_ history: ClipHistory) {
+    self.history = history
+    updates = history.$items.sink { [weak self] items in
+      guard let self else { return }
+      self.entries = items
+      let active = Set(items.map(\.id))
+      for i in self.groups.indices where !self.groups[i].members.isSubset(of: active) {
+        self.groups[i].members.formIntersection(active)
+      }
+      self.reconcileSelection()
+      if let id = self.pendingPreview,
+        let item = items.first(where: { $0.id == id }), !item.isPreviewPending
+      {
+        self.pendingPreview = nil
+        if item.isImagePreview && !self.creating && !self.confirmingClear {
+          self.previewImage(item)
+        }
+      }
+    }
+  }
+
+  var filtered: [ClipItem] {
+    let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
+    if term.isEmpty && group == nil && !pinnedOnly && filter == nil { return entries }
+    let members = groups.first { $0.id == group }?.members
+    return entries.filter {
+      (!pinnedOnly || $0.pinned) && (members?.contains($0.id) ?? true)
+        && (filter == nil || filter == $0.kind || (filter == .image && $0.hasImageCard))
+        && (term.isEmpty || $0.searchable.localizedStandardContains(term)
+          || $0.sourceName?.localizedStandardContains(term) == true)
+    }
+  }
+
+  func showGroup(_ id: UUID? = nil, pins: Bool = false) {
+    pinnedOnly = pins
+    group = id
+    filter = nil
+    query = ""
+    focusToken += 1
+  }
+  func addGroup() {
+    let name = String(groupName.trimmingCharacters(in: .whitespacesAndNewlines).prefix(20))
+    guard !name.isEmpty else { return }
+    let entry = ClipGroup(name: name)
+    groups.append(entry)
+    groupName = ""
+    creating = false
+    showGroup(entry.id)
+  }
+  func toggleMembership(_ item: ClipItem, in id: UUID) {
+    guard entries.contains(where: { $0.id == item.id }),
+      let index = groups.firstIndex(where: { $0.id == id }) else { return }
+    if groups[index].members.remove(item.id) == nil { groups[index].members.insert(item.id) }
+    if group == id { reconcileSelection() }
+  }
+  func deleteGroup(_ id: UUID) {
+    if group == id { showGroup() }
+    groups.removeAll { $0.id == id }
+  }
+  func resetSelection() { selectedID = filtered.first?.id }
+  func shift(_ delta: Int) {
+    let list = filtered
+    guard !list.isEmpty else { return }
+    let index = list.firstIndex { $0.id == selectedID } ?? 0
+    selectedID = list[min(list.count - 1, max(0, index + delta))].id
+  }
+  func select(_ index: Int? = nil, plain: Bool = false, copyOnly: Bool = false) {
+    let list = filtered
+    if index == nil && !marked.isEmpty {
+      if let selected = ClipItem.ordered(marked, in: list) { commit(selected, plain, copyOnly) }
+    } else {
+      let position = index ?? list.firstIndex { $0.id == selectedID } ?? 0
+      guard list.indices.contains(position) else { return }
+      commit([list[position]], plain, copyOnly)
+    }
+  }
+  func useSelection(copyOnly: Bool = false, plain: Bool = false) {
+    select(plain: plain, copyOnly: copyOnly)
+  }
+  func island(_ item: ClipItem? = nil) {
+    if let item, !marked.contains(item.id) {
+      collect([item])
+      return
+    }
+    let ids = marked.isEmpty ? (selectedID.map { [$0] } ?? []) : marked
+    if let items = ClipItem.ordered(ids, in: filtered) { collect(items) }
+  }
+  func choose(_ selection: ClipItem, modifiers: NSEvent.ModifierFlags = NSEvent.modifierFlags) {
+    let list = filtered
+    guard let end = list.firstIndex(where: { $0.id == selection.id }) else { return }
+    let item = list[end]
+    feedback = ""
+    if modifiers.contains(.command) {
+      if let index = marked.firstIndex(of: item.id) {
+        marked.remove(at: index)
+      } else {
+        marked.append(item.id)
+      }
+    } else if modifiers.contains(.shift), let start = list.firstIndex(where: { $0.id == selectedID })
+    {
+      let range = list[min(start, end)...max(start, end)].map(\.id)
+      marked = start < end ? range : Array(range.reversed())
+    } else {
+      commit([item], false, false)
+      return
+    }
+    selectedID = item.id
+  }
+  func pin(_ item: ClipItem) {
+    history.togglePin(item.id)
+    if filtered.contains(where: { $0.id == item.id }) { selectedID = item.id }
+  }
+  func remove(_ item: ClipItem) { history.remove(item.id) }
+  func clear() {
+    confirmingClear = false
+    history.clear()
+    groups.removeAll()
+    showGroup()
+  }
+}
+
+private final class ClipWindow: NSPanel {
+  override var canBecomeKey: Bool { true }
+  override var canBecomeMain: Bool { false }
+  var state: ClipState!
+  override func cancelOperation(_ sender: Any?) { state.close() }
+
+  private func handle(_ event: NSEvent) -> Bool {
+    let text = firstResponder as? NSTextView
+    if text?.hasMarkedText() == true || attachedSheet != nil { return false }
+    let mods = event.modifierFlags.intersection([.command, .control, .option, .shift])
+    if state.creating || state.confirmingClear {
+      if event.keyCode == 53 {
+        state.creating = false
+        state.confirmingClear = false
+        state.focusToken += 1
+        return true
+      }
+      if event.keyCode == 36 || event.keyCode == 76 {
+        if state.creating { state.addGroup() }
+        return true
+      }
+      return false
+    }
+    if mods == .command {
+      if event.keyCode == 36 || event.keyCode == 76 {
+        if !event.isARepeat { state.island() }
+        return true
+      }
+      let key = event.charactersIgnoringModifiers
+      if key == "f" {
+        state.searchToken += 1
+        return true
+      }
+      if key == "w" {
+        state.close()
+        return true
+      }
+      if key == "c", (text?.selectedRange().length ?? 0) == 0 {
+        state.select(copyOnly: true)
+        return true
+      }
+      if let key, let number = Int(key), (1...9).contains(number) {
+        state.select(number - 1)
+        return true
+      }
+    }
+    if mods.isEmpty || mods == .shift {
+      switch event.keyCode {
+      case 36, 76:
+        if !event.isARepeat { state.select(plain: mods == .shift) }
+        return true
+      case 49 where mods.isEmpty && state.query.isEmpty:
+        guard let item = state.filtered.first(where: { $0.id == state.selectedID }),
+          item.isImagePreview || item.isPreviewPending
+        else { return false }
+        if !event.isARepeat { state.requestPreview(item) }
+        return true
+      case 53:
+        if state.cancelPreview() { return true }
+        state.close()
+        return true
+      case 123, 124, 125, 126:
+        if !mods.isEmpty { return false }
+        // Keep horizontal cursor movement native while editing a search.
+        if text != nil, !state.query.isEmpty, event.keyCode == 123 || event.keyCode == 124 {
+          return false
+        }
+        state.shift(event.keyCode == 123 || event.keyCode == 126 ? -1 : 1)
+        return true
+      default: break
+      }
+    }
+    return false
+  }
+
+  override func performKeyEquivalent(with event: NSEvent) -> Bool {
+    handle(event) || super.performKeyEquivalent(with: event)
+  }
+  override func sendEvent(_ event: NSEvent) {
+    if event.type == .flagsChanged { state.showNumbers = event.modifierFlags.contains(.command) }
+    if event.type == .keyDown && handle(event) { return }
+    super.sendEvent(event)
+  }
+}
+
+@MainActor
+final class ClipboardController: NSObject, NSWindowDelegate {
+  private let model: Model
+  private let board: NSPasteboard
+  let state: ClipState
+  private let hotkey = IslandHotkey(clipboard: true)
+  private var subscriptions = Set<AnyCancellable>()
+  private var timer: Timer?
+  private var expiryTimer: Timer?
+  private var window: ClipWindow?
+  private let preview = ClipPicturePanel()
+  var previewID: UUID? { preview.currentID }
+  private var origin: NSRunningApplication?
+  private let relay = PasteRelay()
+  private weak var localEditor: NSTextView?
+  var isVisible: Bool { window?.isVisible == true }
+  var frame: NSRect? { window?.frame }
+
+  // A click in a SwiftUI card can also reach AppKit's global monitor while
+  // the button is tracking. Only an outside click should dismiss the strip.
+  func containsClick(at point: NSPoint) -> Bool {
+    guard let window, window.isVisible else { return false }
+    return window.frame.contains(point) || preview.contains(point)
+  }
+
+  init(model: Model, board: NSPasteboard = .general) {
+    self.model = model
+    self.board = board
+    state = ClipState(ClipHistory(board: board))
+    super.init()
+    state.close = { [weak self] in self?.cancel() }
+    state.endImagePreview = { [weak self] in self?.preview.close() ?? false }
+    state.previewImage = { [weak self] item in
+      guard let self, let window = self.window, window.isVisible else { return }
+      if self.preview.currentID == item.id {
+        self.preview.close()
+      } else {
+        self.state.selectedID = item.id
+        // Switching cards with an open preview also runs the selection observer.
+        if self.preview.currentID != item.id { self.preview.show(item, above: window) }
+      }
+    }
+    state.$selectedID.removeDuplicates().sink { [weak self] id in
+      guard let self, let previous = self.preview.currentID, previous != id else { return }
+      guard let window = self.window, let next = self.state.filtered.first(where: { $0.id == id }),
+        next.isImagePreview
+      else {
+        self.preview.close()
+        return
+      }
+      self.preview.show(next, above: window)
+    }.store(in: &subscriptions)
+    state.useSuggestion = { [weak self] selection in
+      guard let self, let item = self.currentItems([selection])?.first,
+        let suggestion = item.suggestion else { return }
+      if case let .web(url) = suggestion {
+        guard self.board.name == .general else { return }
+        if NSWorkspace.shared.open(url) { self.dismiss() }
+        else { self.state.feedback = "无法打开网页" }
+        return
+      }
+      guard let result = suggestion.output(item.searchable) else {
+        self.state.feedback = "无法转换这段内容"
+        return
+      }
+      self.board.clearContents()
+      self.state.feedback = self.board.setString(result, forType:.string) ? "已复制转换结果" : "复制失败"
+    }
+    state.collect = { [weak self] selection in
+      guard let self, let items = self.currentItems(selection) else { return }
+      self.sendToIsland(items)
+    }
+    state.settings = { [weak self] in self?.model.openClipSettings() }
+    state.toggleRecording = { [weak self] in
+      guard let self else { return }
+      self.model.recordClips.toggle()
+    }
+    state.commit = { [weak self] selection, plain, copy in
+      guard let self, let items = self.currentItems(selection) else { return }
+      self.choose(items, plain: plain, copyOnly: copy)
+    }
+  }
+
+  // A context menu can outlive its card. Re-read the whole selection by ID
+  // before copying, opening a link or transferring data to the persistent shelf.
+  private func currentItems(_ selection: [ClipItem]) -> [ClipItem]? {
+    let history = state.history
+    history.expire(after: model.clipLifetime)
+    guard let items = ClipItem.ordered(selection.map(\.id), in: history.items) else {
+      state.feedback = "记录已过期或已移除，请重新选择。"
+      return nil
+    }
+    return items
+  }
+
+  func start() {
+    hotkey.pressed = { [weak self] in self?.model.openHistory() }
+    model.$clipHotkey.sink { [weak self] enabled in
+      guard let self else { return }
+      self.model.clipKeyFailed = !self.hotkey.register(enabled)
+    }.store(in: &subscriptions)
+    model.$excludedApps.sink { [weak self] apps in
+      self?.state.history.excludedApps = Set(apps.keys.map { $0.lowercased() })
+    }.store(in: &subscriptions)
+    model.$clipLifetime.sink { [weak self] seconds in
+      guard let self else { return }
+      self.expiryTimer?.invalidate()
+      self.expiryTimer = nil
+      guard seconds > 0 else { return }
+      self.state.history.expire(after: seconds)
+      let timer = Timer(timeInterval: 30, repeats: true) { [weak self] _ in
+        MainActor.assumeIsolated {
+          self?.state.history.expire(after: seconds)
+        }
+      }
+      timer.tolerance = 3
+      self.expiryTimer = timer
+      RunLoop.main.add(timer, forMode: .common)
+    }.store(in: &subscriptions)
+    model.$recordClips.sink { [weak self] enabled in
+      guard let self else { return }
+      self.state.enabled = enabled
+      self.timer?.invalidate()
+      self.timer = nil
+      self.state.history.ignoreCurrent()
+      if enabled {
+        let timer = Timer(timeInterval: 0.3, repeats: true) { [weak self] _ in
+          MainActor.assumeIsolated { self?.state.history.poll() }
+        }
+        timer.tolerance = 0.045
+        self.timer = timer
+        RunLoop.main.add(timer, forMode: .common)
+      }
+    }.store(in: &subscriptions)
+    NSWorkspace.shared.notificationCenter.addObserver(
+      self, selector: #selector(sleep), name: NSWorkspace.screensDidSleepNotification, object: nil)
+  }
+
+  @objc private func sleep() { dismiss() }
+  func stop() {
+    dismiss()
+    timer?.invalidate()
+    expiryTimer?.invalidate()
+    subscriptions.removeAll()
+    hotkey.stop()
+    NSWorkspace.shared.notificationCenter.removeObserver(self)
+    state.history.clear()
+  }
+
+  private func makeWindow(size: NSSize) -> ClipWindow {
+    let frame = NSRect(origin: .zero, size: size)
+    let panel = ClipWindow(
+      contentRect: frame, styleMask: [.borderless],
+      backing: .buffered, defer: false)
+    panel.title = "剪贴板历史"
+    panel.state = state
+    panel.level = .popUpMenu
+    panel.collectionBehavior = [
+      .canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle, .stationary,
+    ]
+    panel.isOpaque = false
+    panel.backgroundColor = .clear
+    panel.hasShadow = true
+    panel.hidesOnDeactivate = false
+    panel.isReleasedWhenClosed = false
+    panel.isRestorable = false
+    panel.delegate = self
+    let container = NSView(frame: frame)
+    let host = NSHostingView(rootView: ClipStrip(state: state))
+    host.sizingOptions = []
+    container.embed(host, frame: frame, radius: 30)
+    panel.contentView = container
+    return panel
+  }
+
+  // Anchor to the physical display, including its Dock area, even on offset displays.
+  static func stripFrame(in display: NSRect) -> NSRect {
+    NSRect(x: display.minX + 8, y: display.minY + 8, width: display.width - 16, height: 324)
+  }
+
+  func toggle() {
+    if isVisible {
+      cancel()
+      return
+    }
+    guard
+      let screen = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) })
+        ?? NSScreen.main
+    else { return }
+    relay.reset()
+    origin = NSWorkspace.shared.frontmostApplication
+    localEditor = NSApp.keyWindow?.firstResponder as? NSTextView
+    state.showNumbers = false
+    state.enabled = model.recordClips
+    state.history.prepareForDisplay(recording: state.enabled, lifetime: model.clipLifetime)
+    state.feedback = ""
+    if #available(macOS 15.4, *), board.accessBehavior == .alwaysDeny {
+      state.feedback = "系统已阻止读取剪贴板，请在系统设置中允许从其他 App 粘贴。"
+    }
+    state.canPaste =
+      board.name == .general && model.autoPaste && origin != nil
+      && (origin == NSRunningApplication.current ? localEditor != nil : PasteRelay.allowed)
+    state.creating = false
+    state.confirmingClear = false
+    state.showGroup()
+    let destination = Self.stripFrame(in: screen.frame)
+    let size = destination.size
+    if window?.frame.size != size { window = makeWindow(size: size) }
+    guard let window else { return }
+    window.setFrame(destination, display: true)
+    NSApp.activate(ignoringOtherApps: true)
+    window.makeKeyAndOrderFront(nil)
+    state.focusToken += 1
+    if model.motion && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
+      let view = window.contentView
+    {
+      view.wantsLayer = true
+      let slide = CABasicAnimation(keyPath: "transform.translation.y")
+      slide.fromValue = view.isFlipped ? size.height : -size.height
+      slide.toValue = 0
+      slide.duration = 0.23
+      slide.timingFunction = CAMediaTimingFunction(controlPoints: 0.19, 0.82, 0.32, 1)
+      view.layer?.add(slide, forKey: "slideUp")
+    }
+  }
+
+  func dismissIfOutside(_ clicked: NSWindow?) {
+    if let clicked, clicked !== window, clicked.parent !== window,
+      clicked.level.rawValue < NSWindow.Level.popUpMenu.rawValue
+    {
+      dismiss()
+    }
+  }
+
+  func windowDidResignKey(_ notification: Notification) {
+    guard let window, window === notification.object as? NSWindow else { return }
+    DispatchQueue.main.async { [weak self] in
+      guard let self, self.window?.isKeyWindow == false else { return }
+      self.dismiss()
+    }
+  }
+
+  func dismiss() {
+    _ = state.cancelPreview()
+    guard isVisible else { return }
+    window?.orderOut(nil)
+    origin = nil
+    localEditor = nil
+    state.query = ""
+    state.feedback = ""
+  }
+
+  private func cancel() {
+    let target = origin
+    dismiss()
+    if board.name == .general { relay.restore(target) }
+  }
+
+  private func sendToIsland(_ items: [ClipItem]) {
+    guard !model.busy, !model.isChoosing, model.archiveScreen == nil, !model.sharing else {
+      state.feedback = "请先结束岛内的当前操作。"
+      return
+    }
+    let staging = NSPasteboard.withUniqueName()
+    defer { staging.releaseGlobally() }
+    var completed = 0
+    for item in items {
+      let accepted = autoreleasepool {
+        state.history.stage(item, on: staging) && model.accept(staging)
+      }
+      if accepted { completed += 1 }
+    }
+    guard completed > 0 else {
+      state.feedback = "未能加入轻屿。"
+      return
+    }
+    dismiss()
+    if completed < items.count { model.error = "已加入 \(completed) 项，部分项目未能加入。" }
+    model.present()
+  }
+
+  private func choose(_ items: [ClipItem], plain: Bool, copyOnly: Bool) {
+    guard isVisible, !items.isEmpty else { return }
+    let recipient = origin
+    let editor = localEditor
+    guard state.history.write(items, plain: plain) else {
+      state.feedback = "这些内容无法一起粘贴，按 ⌘↩ 可一起送到轻屿。"
+      return
+    }
+    let change = board.changeCount
+    dismiss()
+    guard board.name == .general else { return }
+    if recipient == NSRunningApplication.current, let editor, !copyOnly && model.autoPaste,
+      let owner = editor.window, owner.isVisible, editor.isEditable
+    {
+      owner.makeKeyAndOrderFront(nil)
+      owner.makeFirstResponder(editor)
+      editor.paste(nil)
+      return
+    }
+    relay.deliver(to: recipient, change: change, paste: model.autoPaste && !copyOnly)
+  }
+}

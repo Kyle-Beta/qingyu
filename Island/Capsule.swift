@@ -1,0 +1,310 @@
+import AppKit
+import Carbon.HIToolbox
+import SwiftUI
+
+@MainActor
+final class IslandHotkey {
+  private var key: EventHotKeyRef?
+  private var handler: EventHandlerRef?
+  private let signature: OSType = 0x4449_736c  // DIsl
+  private let code: UInt32
+  private let modifiers: UInt32
+  private let token: UInt32
+  var pressed: () -> Void = {}
+
+  init(clipboard: Bool = false, capture: Bool = false) {
+    precondition(!(clipboard && capture))
+    token = capture ? 3 : clipboard ? 2 : 1
+    code = UInt32(capture ? kVK_ANSI_S : clipboard ? kVK_ANSI_V : kVK_ANSI_D)
+    modifiers = UInt32(clipboard ? cmdKey | shiftKey : controlKey | optionKey)
+  }
+
+  func register(_ enabled: Bool) -> Bool {
+    if let key {
+      UnregisterEventHotKey(key)
+      self.key = nil
+    }
+    guard enabled else { return true }
+    if handler == nil {
+      var type = EventTypeSpec(
+        eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
+      let result = InstallEventHandler(
+        GetApplicationEventTarget(),
+        { _, event, context in
+          guard let event, let context else { return OSStatus(eventNotHandledErr) }
+          var id = EventHotKeyID()
+          guard
+            GetEventParameter(
+              event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID),
+              nil, MemoryLayout<EventHotKeyID>.size, nil, &id) == noErr
+          else { return OSStatus(eventNotHandledErr) }
+          let listener = Unmanaged<IslandHotkey>.fromOpaque(context).takeUnretainedValue()
+          return MainActor.assumeIsolated {
+            guard id.signature == listener.signature && id.id == listener.token else {
+              return OSStatus(eventNotHandledErr)
+            }
+            listener.pressed()
+            return noErr
+          }
+        }, 1, &type, Unmanaged.passUnretained(self).toOpaque(), &handler)
+      if result != noErr { return false }
+    }
+    let id = EventHotKeyID(signature: signature, id: token)
+    return RegisterEventHotKey(
+      code, modifiers, id, GetApplicationEventTarget(),
+      token == 2 ? UInt32(kEventHotKeyExclusive) : 0, &key)
+      == noErr
+  }
+
+  func stop() {
+    _ = register(false)
+    if let handler {
+      RemoveEventHandler(handler)
+      self.handler = nil
+    }
+  }
+}
+
+extension Model {
+  private var showShelfBadge: Bool {
+    guard !entries.isEmpty || !draft.isEmpty || outcome != nil else { return false }
+    return !minimalCapsule || (badgeUntil ?? .distantPast) > Date()
+  }
+
+  var showsClock: Bool {
+    pomodoro.active && !busy && error.isEmpty && live.attention == nil &&
+      live.failures.isEmpty && live.webFlash == nil && (pomodoro.state == .finished || !showShelfBadge)
+  }
+
+  var badgeShowsLive: Bool {
+    if showsClock { return true }
+    guard live.active, (!busy || live.attention != nil), error.isEmpty else { return false }
+    return live.attention != nil || live.webFlash != nil || !live.failures.isEmpty || !showShelfBadge
+  }
+
+  var hasBadgeContent: Bool {
+    busy || !error.isEmpty || live.active || pomodoro.active || showShelfBadge
+  }
+
+  fileprivate var badgeSize: NSSize {
+    minimalCapsule ? NSSize(width: 154, height: 34) : NSSize(width: 174, height: 40)
+  }
+}
+
+struct ShelfBadge: View {
+  @ObservedObject var live: IslandLive
+  @ObservedObject var clock: Pomodoro
+  init(model: Model) { self.model = model; self.live = model.live; self.clock = model.pomodoro }
+  @ObservedObject var model: Model
+  var body: some View {
+    let compact = model.minimalCapsule
+    let showsLive = model.badgeShowsLive
+    let page = showsLive && !model.showsClock ? live.badgePage : nil
+    let activate: () -> Void = {
+      if let page { model.openWebReminder(page) } else { model.present() }
+    }
+    let draggable = !model.busy && !showsLive && model.error.isEmpty && !model.files.isEmpty
+    HStack(spacing: compact ? 6 : 9) {
+      if model.busy && !showsLive {
+        ZStack {
+          Circle().stroke(Color.primary.opacity(0.12), lineWidth: 3)
+          Circle().trim(from: 0, to: model.progress).stroke(
+            .blue, style: StrokeStyle(lineWidth: 3, lineCap: .round)
+          ).rotationEffect(.degrees(-90))
+        }.frame(width: 20, height: 20)
+        Text(model.operation?.info.0 ?? "处理中")
+        Spacer()
+        Text("\(Int(model.progress*100))%").monospacedDigit().foregroundStyle(Mono.ink)
+      } else if !model.error.isEmpty {
+        Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+        Text("查看提示")
+        Spacer(minLength: 0)
+        Image(systemName: "chevron.down").foregroundStyle(.secondary)
+      } else if model.showsClock {
+        Image(systemName: clock.state == .paused ? "pause.fill" : clock.resting ? "cup.and.saucer.fill" : "timer")
+          .foregroundStyle(clock.resting ? Color.teal : .orange)
+        Text(clock.label)
+        Spacer(minLength: 0)
+        Text(clock.state == .finished ? "已结束" : clock.time).monospacedDigit()
+      } else if showsLive {
+        if let attention = live.attention {
+          Image(systemName: "bell.badge.fill").foregroundStyle(.orange)
+          Text(attention).minimumScaleFactor(0.82)
+          Spacer(minLength: 0)
+        } else {
+          LiveBadge(live: live)
+        }
+      } else if model.files.isEmpty {
+        Image(systemName: "note.text").foregroundStyle(Mono.ink)
+        Text("文字草稿")
+        Spacer()
+        Image(systemName: "chevron.down").foregroundStyle(.secondary)
+      } else {
+        ZStack {
+          if model.outcome != nil {
+            Image(systemName: "checkmark.circle.fill").font(.system(size: 22)).foregroundStyle(
+              .green)
+          } else {
+            let small = Array(model.entries.prefix(3))
+            ForEach(Array(small.enumerated()), id: \.element.id) { offset, entry in
+              Image(nsImage: model.previews[entry.id] ?? entry.icon).resizable().scaledToFit()
+                .frame(width: 23, height: 23).clipShape(RoundedRectangle(cornerRadius: 4))
+                .rotationEffect(.degrees(Double(offset - (small.count - 1) / 2) * 9))
+                .offset(x: CGFloat(offset) * 8 - CGFloat(small.count - 1) * 4)
+                .shadow(color: .black.opacity(0.14), radius: 1, y: 1)
+            }
+          }
+        }.frame(width: 37)
+        Text(model.outcome == nil ? "\(model.entries.count) 项" : "已完成").fontWeight(.medium)
+        Spacer(minLength: 1)
+        Label("拖出", systemImage: "arrow.up.right").font(.system(size: 11, weight: .medium))
+          .foregroundStyle(Mono.ink)
+      }
+    }
+    .lineLimit(1)
+    .font(.system(size: compact ? 12 : 13, weight: .medium)).padding(.horizontal, compact ? 11 : 14)
+    .frame(width: model.badgeSize.width, height: model.badgeSize.height)
+    .background(Mono.paper, in: Capsule())
+    .overlay(
+      DragSource(
+        urls: draggable ? model.files : [], onClick: activate, onSuccess: model.finishDrag)
+    )
+    .help(page != nil ? "打开提醒网页" : draggable ? "点击展开，拖动胶囊可取出全部项目" : "点击展开轻屿")
+    .accessibilityElement(children: .combine)
+    .accessibilityAction { activate() }
+  }
+}
+
+extension Desktop {
+  func installBadge() {
+    let frame = NSRect(origin: .zero, size: model.badgeSize)
+    let badge = NSPanel(
+      contentRect: frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered,
+      defer: false)
+    badge.level = .floating
+    badge.collectionBehavior = [
+      .canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle, .stationary,
+    ]
+    badge.isOpaque = false
+    badge.backgroundColor = .clear
+    badge.hasShadow = true
+    badge.hidesOnDeactivate = false
+    badge.isReleasedWhenClosed = false
+    badge.title = "轻屿 · 暂存"
+    let area = DropArea(model: model, sensor: true)
+    area.compact = true
+    area.frame = frame
+    area.didDrop = { [weak self] in self?.dropCommitted = true }
+    let host = NSHostingView(rootView: ShelfBadge(model: model))
+    host.sizingOptions = []
+    host.frame = area.bounds
+    host.autoresizingMask = [.width, .height]
+    area.addSubview(host)
+    badge.contentView = area
+    badge.setFrame(frame, display: true)
+    capsule = badge
+  }
+
+  func bounce(_ window: NSWindow, from scale: CGFloat) {
+    guard model.motion, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
+      let view = window.contentView
+    else { return }
+    view.wantsLayer = true
+    guard let layer = view.layer else { return }
+    let animation = CASpringAnimation(keyPath: "transform")
+    let delta = (1 - scale) * layer.bounds.width / 2
+    let offset = (1 - scale) * layer.bounds.height
+    animation.fromValue = CATransform3DScale(
+      CATransform3DMakeTranslation(delta, offset, 0), scale, scale, 1)
+    animation.toValue = CATransform3DIdentity
+    animation.mass = 0.55
+    animation.stiffness = 350
+    animation.damping = 26
+    animation.duration = min(0.38, animation.settlingDuration)
+    layer.add(animation, forKey: "islandSpring")
+  }
+
+  func refreshBadge() {
+    guard let capsule else { return }
+    defer { setInteractionRate(fast: panel.isVisible || capsule.isVisible) }
+    guard !panel.isVisible, model.capsuleEnabled, !model.sharing, !model.capture.selecting,
+      model.hasBadgeContent,
+      let display = lastScreen.flatMap({ screen in NSScreen.screens.first(where: { $0 == screen }) }
+      ) ?? NSScreen.main, !obscured(display)
+    else {
+      if capsule.isVisible { capsule.orderOut(nil) }
+      return
+    }
+    let top = display.frame.maxY
+    let gap = max(display.safeAreaInsets.top, top - display.visibleFrame.maxY) + 6
+    let size = model.badgeSize
+    let origin = NSPoint(x: floor(display.frame.midX - size.width / 2), y: top - gap - size.height)
+    if capsule.frame.size != size {
+      capsule.setFrame(NSRect(origin: origin, size: size), display: true)
+    } else {
+      capsule.setFrameOrigin(origin)
+    }
+    if !capsule.isVisible {
+      capsule.orderFrontRegardless()
+      bounce(capsule, from: model.minimalCapsule ? 0.93 : 0.83)
+    }
+  }
+
+  func updateHover() {
+    guard let capsule, !DragSource.Source.draggingOut, NSEvent.pressedMouseButtons == 0,
+      !model.isChoosing, !model.translating, !model.sharing, !preferences.isVisible,
+      !clips.isVisible,
+      !quickLook.isVisible
+    else {
+      hoverSince = nil
+      return
+    }
+    let point = NSEvent.mouseLocation
+    let now = ProcessInfo.processInfo.systemUptime
+    if capsule.isVisible && capsule.frame.contains(point) && model.hoverExpand && !(model.badgeShowsLive && model.live.badgePage != nil) {
+      if let since = hoverSince {
+        if now - since > 0.32 { show(on: capsule.screen, peek: true) }
+      } else {
+        hoverSince = now
+      }
+    } else {
+      hoverSince = nil
+    }
+    if let deadline = foldResultAt {
+      if model.outcome == nil || model.pinned || !model.capsuleEnabled || !model.error.isEmpty {
+        foldResultAt = nil
+      } else if panel.frame.insetBy(dx: -12, dy: -12).contains(point) {
+        foldResultAt = now + 4
+      } else if now >= deadline {
+        hide()
+        return
+      }
+    }
+    if foldAfterDrop && model.capsuleEnabled && !model.pinned && !model.busy && !model.files.isEmpty
+    {
+      if panel.frame.insetBy(dx: -16, dy: -16).contains(point) {
+        lastInsidePanel = now
+      } else if now - lastInsidePanel > 1.4 {
+        hide()
+        return
+      }
+    }
+    if peeking {
+      if panel.isKeyWindow || model.pinned {
+        peeking = false
+        return
+      }
+      if panel.frame.insetBy(dx: -10, dy: -10).contains(point) {
+        lastInsidePanel = now
+      } else if now - lastInsidePanel > 0.45 {
+        hide()
+      }
+    }
+  }
+
+  func preview(_ index: Int) {
+    guard !model.busy, model.archiveScreen == nil, !model.files.isEmpty else { return }
+    peeking = false
+    quickLook.toggle(urls: model.files, index: index, relativeTo: panel)
+  }
+}

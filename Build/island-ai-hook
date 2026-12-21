@@ -1,0 +1,12 @@
+#!/bin/bash
+# Read only the session identifier in the bundled helper. Do not log the payload.
+case "$1" in codex|claude) ;; *) exit 0 ;; esac
+case "$2" in approval|input|done|resume|failed) ;; *) exit 0 ;; esac
+helper="${BASH_SOURCE[0]%/*}/../MacOS/DropIsland"
+if [[ -t 0 ]]; then
+  "$helper" --island-event "ai|$1|$2" </dev/null >/dev/null 2>&1 || :
+else
+  "$helper" --island-ai "ai|$1|$2" >/dev/null 2>&1 || :
+fi
+# Empty JSON leaves approval and stop decisions to the originating tool.
+printf '{}\n'

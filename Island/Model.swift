@@ -1,0 +1,627 @@
+import AppKit
+import ImageIO
+import SwiftUI
+
+@MainActor
+final class Model: NSObject, ObservableObject, NSSharingServiceDelegate {
+  @Published var archiveScreen: Action?
+  @Published var settings = ArchiveSettings()
+  @Published var query = ""
+  @Published var sharing = false
+  var service: NSSharingService?
+  var shareItems: [Any] {
+    if let outcome { return outcome.files }
+    if editing { return draft.isEmpty ? [] : [draft] }
+    return shelfURLs
+  }
+  var hasShareItems: Bool {
+    if let outcome { return !outcome.files.isEmpty }
+    return editing ? !draft.isEmpty : !entries.isEmpty
+  }
+  func airDrop() {
+    let items = shareItems
+    guard !sharing, !items.isEmpty, let sender = NSSharingService(named: .sendViaAirDrop),
+      sender.canPerform(withItems: items)
+    else {
+      error = "当前无法使用隔空投送，请检查设备或先压缩文件夹。"
+      return
+    }
+    error = ""
+    service = sender
+    sender.delegate = self
+    sharing = true
+    hide()
+    sender.perform(withItems: items)
+  }
+
+  func sharingService(_ sharingService: NSSharingService, didShareItems items: [Any]) {
+    sharing = false
+    service = nil
+  }
+
+  func sharingService(
+    _ sharingService: NSSharingService, didFailToShareItems items: [Any], error: Error
+  ) {
+    sharing = false
+    service = nil
+    if (error as NSError).code != NSUserCancelledError { self.error = error.localizedDescription }
+    present()
+  }
+
+  func resetArchive() {
+    archiveScreen = nil
+    settings = ArchiveSettings()
+    query = ""
+    error = ""
+  }
+  func selectAction(_ action: Action) {
+    if action == .zip || action == .browse {
+      let typed = settings.password
+      resetArchive()
+      if action == .browse { settings.password = typed }
+      archiveScreen = action
+      if action == .zip {
+        settings.name = entries.count == 1 ? ArchiveSettings.basename(entries[0].url) : "文件合集"
+      } else {
+        start(.browse)
+      }
+    } else {
+      start(action)
+    }
+  }
+
+  func loaded(_ list: [ArchiveTool.Member]) {
+    settings.index = list
+    settings.selected = []
+    query = ""
+    showingLive = false
+    operation = nil
+    active = nil
+    cancelling = false
+  }
+
+  @Published var systemScreenshots = !UserDefaults.standard.bool(forKey:"disableSystemScreenshots") {
+    didSet { UserDefaults.standard.set(!systemScreenshots,forKey:"disableSystemScreenshots") }
+  }
+  @Published var avoidFullScreen = !UserDefaults.standard.bool(forKey:"showInFullScreen") {
+    didSet { UserDefaults.standard.set(!avoidFullScreen,forKey:"showInFullScreen") }
+  }
+  let capture = IslandCapture()
+  @Published var minimalCapsule = !UserDefaults.standard.bool(forKey: "alwaysShowShelf")
+  @Published var badgeUntil: Date?
+  @Published var captureKey = !UserDefaults.standard.bool(forKey: "disableCaptureKey")
+  @Published var captureKeyFailed = false
+  @Published var restoreShelf = !UserDefaults.standard.bool(forKey: "disableShelfRecovery")
+  @Published var capsuleEnabled =
+    (UserDefaults.standard.object(forKey: "capsuleEnabled") as? Bool) ?? true
+  {
+    didSet { UserDefaults.standard.set(capsuleEnabled, forKey: "capsuleEnabled") }
+  }
+  @Published var hoverExpand =
+    (UserDefaults.standard.object(forKey: "hoverExpand") as? Bool) ?? true
+  {
+    didSet { UserDefaults.standard.set(hoverExpand, forKey: "hoverExpand") }
+  }
+  @Published var motion = (UserDefaults.standard.object(forKey: "motion") as? Bool) ?? true {
+    didSet { UserDefaults.standard.set(motion, forKey: "motion") }
+  }
+  @Published var removeAfterDrop =
+    (UserDefaults.standard.object(forKey: "removeAfterDrop") as? Bool) ?? false
+  {
+    didSet { UserDefaults.standard.set(removeAfterDrop, forKey: "removeAfterDrop") }
+  }
+  @Published var hotkeyEnabled =
+    (UserDefaults.standard.object(forKey: "hotkeyEnabled") as? Bool) ?? true
+  {
+    didSet { UserDefaults.standard.set(hotkeyEnabled, forKey: "hotkeyEnabled") }
+  }
+  @Published var sensitivity = (UserDefaults.standard.object(forKey: "sensitivity") as? Int) ?? 1 {
+    didSet { UserDefaults.standard.set(sensitivity, forKey: "sensitivity") }
+  }
+
+  @Published var clipLifetime = UserDefaults.standard.integer(forKey: "clipLifetime") {
+    didSet { UserDefaults.standard.set(clipLifetime, forKey: "clipLifetime") }
+  }
+  @Published var excludedApps = UserDefaults.standard.dictionary(forKey: "excludedClipApps") as? [String: String] ?? [:] {
+    didSet { UserDefaults.standard.set(excludedApps, forKey: "excludedClipApps") }
+  }
+  @Published var recordClips = !UserDefaults.standard.bool(forKey: "pauseClipHistory") {
+    didSet { UserDefaults.standard.set(!recordClips, forKey: "pauseClipHistory") }
+  }
+  @Published var clipHotkey = !UserDefaults.standard.bool(forKey: "disableClipKey") {
+    didSet { UserDefaults.standard.set(!clipHotkey, forKey: "disableClipKey") }
+  }
+  @Published var autoPaste = !UserDefaults.standard.bool(forKey: "copyClipsOnly") {
+    didSet { UserDefaults.standard.set(!autoPaste, forKey: "copyClipsOnly") }
+  }
+  @Published var clipKeyFailed = false
+  @Published var hotkeyFailed = false
+  var openHistory = {}
+  var openClipSettings = {}
+  @Published var selectedID: UUID?
+  var hoveredID: UUID?
+  var openSettings = {}
+  var togglePreview: (Int) -> Void = { _ in }
+  var closePreview = {}
+  var refreshCapsule = {}
+  var receivedDrop = {}
+  var resultReady = {}
+  var failureReady = {}
+  var files: [URL] { outcome?.files ?? shelfURLs }
+  // A search locates a file without changing the order or the inputs to a batch operation.
+  @Published var fileSearch: String? { didSet { updateMatches() } }
+  @Published private(set) var searchFocusRequest = 0
+  private(set) var reorderCount = 0
+  private(set) var matches: [Entry] = []
+  var canFindFile: Bool {
+    !editing && !entries.isEmpty && !busy && !showingLive && !sharing
+      && outcome == nil && archiveScreen == nil && !isChoosing && !translating
+  }
+  func findFile() {
+    guard canFindFile else { return }
+    closePreview()
+    hoveredID = nil
+    if fileSearch == nil { fileSearch = "" }
+    searchFocusRequest &+= 1
+  }
+  private func updateMatches() {
+    guard let term = fileSearch?.trimmingCharacters(in: .whitespacesAndNewlines) else {
+      matches = []
+      return
+    }
+    matches = term.isEmpty ? entries : entries.filter { $0.url.lastPathComponent.localizedStandardContains(term) }
+    if let first = matches.first, !matches.contains(where: { $0.id == selectedID }) {
+      selectedID = first.id
+    }
+  }
+  func stepSelection(_ direction: Int) {
+    guard canFindFile, direction == -1 || direction == 1 else { return }
+    let list = fileSearch == nil ? entries : matches
+    guard !list.isEmpty else { return }
+    let index = list.firstIndex(where: { $0.id == selectedID }) ?? (direction > 0 ? -1 : list.count)
+    hoveredID = nil
+    selectedID = list[min(max(0, index + direction), list.count - 1)].id
+  }
+  func locateFile(_ id: UUID) {
+    guard fileSearch != nil, matches.contains(where: { $0.id == id }) else { return }
+    hoveredID = nil
+    selectedID = id
+    fileSearch = nil
+  }
+  var previewIndex: Int {
+    if outcome != nil { return 0 }
+    return entries.firstIndex(where: { $0.id == (hoveredID ?? selectedID) }) ?? 0
+  }
+  func remove(_ ids: Set<UUID>) {
+    guard !busy else { return }
+    closePreview()
+    entries.removeAll { ids.contains($0.id) }
+    if !previews.isEmpty { previews = previews.filter { !ids.contains($0.key) } }
+    if let selectedID, ids.contains(selectedID) { self.selectedID = nil }
+    if let hoveredID, ids.contains(hoveredID) { self.hoveredID = nil }
+    if entries.isEmpty && !draft.isEmpty { editing = true }
+    refreshCapsule()
+  }
+  func finishDrag(_ urls: [URL]) {
+    guard removeAfterDrop, !busy else { return }
+    if let result = outcome {
+      guard result.files == urls else { return }
+      outcome = nil
+      // Finished files live on disk. Dismissing the result returns to the originals.
+      refreshCapsule()
+    } else {
+      let sent = Set(urls)
+      remove(Set(entries.filter { sent.contains($0.url) }.map(\.id)))
+    }
+  }
+  func copyShelf() {
+    guard !busy, !files.isEmpty else { return }
+    NSPasteboard.general.clearContents()
+    NSPasteboard.general.writeObjects(files as [NSURL])
+    if !pinned { hide() }
+  }
+  private(set) var shelfURLs: [URL] = []
+  private(set) var repeatedNames = Set<String>()
+  private var fileActions: [Action] = []
+  private(set) var fileRecommendation = ActionRecommendation(kinds: [], draft: nil)
+  @Published var entries: [Entry] = [] {
+    didSet {
+      shelfURLs = entries.map(\.url)
+      var names = Set<String>()
+      var repeated = Set<String>()
+      for url in shelfURLs {
+        let name = url.lastPathComponent
+        if !names.insert(name).inserted { repeated.insert(name) }
+      }
+      repeatedNames = repeated
+      let kinds = entries.map(\.kind)
+      fileActions = Action.options(for: kinds)
+      fileRecommendation = ActionRecommendation(kinds: kinds, draft: nil)
+      if fileSearch != nil {
+        if entries.isEmpty { fileSearch = nil } else { updateMatches() }
+      }
+      if capture.image != nil { capture.prune(shelfURLs) }
+    }
+  }
+  func moveEntry(_ id: UUID, by step: Int) {
+    guard !busy, outcome == nil, step == -1 || step == 1,
+      let from = entries.firstIndex(where: { $0.id == id }),
+      entries.indices.contains(from + step) else { return }
+    hoveredID = nil
+    selectedID = id
+    reorderCount &+= 1
+    entries.swapAt(from, from + step)
+  }
+  @Published var previews = [UUID: NSImage]()
+  let pomodoro = Pomodoro()
+  let live = IslandLive()
+  let organizer = Organizer()
+  @Published var showingLive = false {
+    didSet { if showingLive && fileSearch != nil { fileSearch = nil } }
+  }
+  @Published var editing = false {
+    didSet {
+      if fileSearch != nil { fileSearch = nil }
+      showingLive = false
+    }
+  }
+  @Published var draft = ""
+  @Published var hover = false
+  @Published var translating = false
+  @Published var pinned = false
+  @Published var error = ""
+  @Published var limit = 1_000_000
+  @Published var outcome: Outcome?
+  @Published var operation: Action?
+  @Published var progress: Double = 0
+  @Published var cancelling = false
+  @Published var outputRoot: URL {
+    didSet { UserDefaults.standard.set(outputRoot.path, forKey: "outputRoot") }
+  }
+  @Published var shakeEnabled = !UserDefaults.standard.bool(forKey: "disableShake") {
+    didSet { UserDefaults.standard.set(!shakeEnabled, forKey: "disableShake") }
+  }
+  @Published var automatic = !UserDefaults.standard.bool(forKey: "manualOnly") {
+    didSet { UserDefaults.standard.set(!automatic, forKey: "manualOnly") }
+  }
+  var active: Task<Void, Never>?
+  var hide = {}
+  var present = {}
+  @Published var isChoosing = false
+  @Published var renaming = false
+  var busy: Bool { operation != nil }
+  var actions: [Action] {
+    editing ? [.translate, .qr, .note] : fileActions
+  }
+  var empty: Bool { entries.isEmpty && draft.isEmpty && !editing }
+  var scratch: URL = FileManager.default.temporaryDirectory.appendingPathComponent(
+    "DropIsland-" + UUID().uuidString)
+
+  override init() {
+    outputRoot =
+      UserDefaults.standard.string(forKey: "outputRoot").map { URL(fileURLWithPath: $0) }
+      ?? FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask)[0]
+      .appendingPathComponent("轻屿")
+  }
+
+  func choose(_ folder: Bool = false) {
+    guard !busy, !isChoosing else { return }
+    let panel = NSOpenPanel()
+    panel.canChooseFiles = !folder
+    panel.canChooseDirectories = true
+    panel.canCreateDirectories = folder
+    panel.allowsMultipleSelection = !folder
+    panel.prompt = folder ? "选为保存位置" : "添加"
+    panel.level = .popUpMenu
+    isChoosing = true
+    let accepted = panel.runModal() == .OK
+    isChoosing = false
+    present()
+    guard accepted, let url = panel.urls.first else { return }
+    if folder { outputRoot = url } else { add(panel.urls) }
+  }
+
+  private enum Cleared {
+    case text(String)
+    case files([Entry], UUID?, URL?)
+  }
+  private var cleared: Cleared?
+  var referencedFiles: [URL] {
+    var urls = shelfURLs + (outcome?.files ?? [])
+    if case .files(let old, _, _) = cleared { urls += old.map(\.url) }
+    return urls
+  }
+  private var expiry: Task<Void, Never>?
+  @Published private(set) var clearNotice = ""
+  private(set) var clearDeadline = Date.distantPast
+  var canClearPage: Bool {
+    !busy && cleared == nil && (editing ? !draft.isEmpty : !entries.isEmpty)
+  }
+
+  func finishClear() {
+    expiry?.cancel()
+    expiry = nil
+    if case let .files(old, _, _) = cleared {
+      let keep = Set(entries.map { $0.url.standardizedFileURL })
+      for entry in old where entry.url.deletingLastPathComponent().standardizedFileURL.path == scratch.standardizedFileURL.path
+        && !keep.contains(entry.url.standardizedFileURL) {
+        try? FileManager.default.removeItem(at: entry.url)
+      }
+    }
+    cleared = nil
+    clearNotice = ""
+  }
+
+  func clearPage() {
+    // The other page can move under the pointer after clearing. Ignore a second click.
+    guard canClearPage else { return }
+    closePreview()
+    resetArchive()
+    outcome = nil
+    badgeUntil = nil
+    clearDeadline = Date().addingTimeInterval(10)
+    if editing {
+      cleared = .text(draft)
+      clearNotice = "已清空草稿"
+      draft = ""
+      editing = false
+    } else {
+      cleared = .files(entries, selectedID, capture.image)
+      clearNotice = "已移出 \(entries.count) 个文件"
+      selectedID = nil
+      hoveredID = nil
+      entries = []
+      previews.removeAll()
+      editing = !draft.isEmpty
+    }
+    expiry = Task { [weak self] in
+      do { try await Task.sleep(for: .seconds(10)) } catch { return }
+      self?.finishClear()
+    }
+    refreshCapsule()
+  }
+
+  func undoClear() {
+    if cleared != nil && Date() >= clearDeadline { finishClear(); return }
+    guard !busy, archiveScreen == nil, outcome == nil, let saved = cleared else { return }
+    cleared = nil
+    finishClear()
+    closePreview()
+    switch saved {
+    case .text(let old):
+      draft = old + (draft.isEmpty || old.hasSuffix("\n") ? "" : "\n") + draft
+      editing = true
+    case .files(let old, let selected, let image):
+      let current = Set(entries.map { $0.url.standardizedFileURL })
+      entries.insert(contentsOf: old.filter { !current.contains($0.url.standardizedFileURL) }, at: 0)
+      editing = false
+      if let image, capture.image == nil { capture.receive(image, model: self, systemFile: true) }
+      if let selected, entries.contains(where: { $0.id == selected }) { selectedID = selected }
+    }
+    refreshCapsule()
+  }
+
+  func clear() {
+    guard !busy else { return }
+    finishClear()
+    closePreview()
+    selectedID = nil
+    hoveredID = nil
+    resetArchive()
+    entries = []
+    previews.removeAll()
+    editing = false
+    draft = ""
+    error = ""
+    outcome = nil
+    badgeUntil = nil
+    discardClipboardFiles()
+    refreshCapsule()
+  }
+  func discardClipboardFiles() {
+    try? FileManager.default.removeItem(at: scratch)
+  }
+
+  func add(_ urls: [URL]) {
+    guard !busy else { return }
+    closePreview()
+    resetArchive()
+    editing = false
+    error = ""
+    outcome = nil
+    var seen = Set(entries.map { $0.url.standardizedFileURL })
+    let additions = urls.filter { seen.insert($0.standardizedFileURL).inserted }.map(Entry.init)
+    entries.append(contentsOf: additions)
+    if let last = additions.last { selectedID = last.id }
+  }
+
+  func preview(_ entry: Entry) async {
+    guard entry.kind == .image, previews[entry.id] == nil else { return }
+    let url = entry.url
+    let thumbnail = await Task.detached(priority: .utility) { () -> CGImage? in
+      guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+      let opts: [CFString: Any] = [
+        kCGImageSourceCreateThumbnailFromImageIfAbsent: true,
+        kCGImageSourceCreateThumbnailWithTransform: true, kCGImageSourceThumbnailMaxPixelSize: 88,
+      ]
+      return CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary)
+    }.value
+    if let thumbnail, !Task.isCancelled, entries.contains(where: { $0.id == entry.id }) {
+      previews[entry.id] = NSImage(cgImage: thumbnail, size: .zero)
+    }
+  }
+
+  static let pasteImageFormats: [(NSPasteboard.PasteboardType, String)] = [
+    (.png, "png"), (.tiff, "tiff"), (.init("public.jpeg"), "jpg"),
+    (.init("public.heic"), "heic"), (.init("public.heif"), "heif"),
+    (.init("org.webmproject.webp"), "webp"), (.init("com.compuserve.gif"), "gif"),
+    (.init("public.avif"), "avif"), (.init("com.microsoft.bmp"), "bmp"),
+  ]
+
+  private enum PastePart {
+    case file(URL), image(URL), text(String)
+  }
+
+  private func savePastedImage(_ data: Data, extension ext: String) throws -> URL {
+    try FileManager.default.createDirectory(
+      at: scratch, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    let url = scratch.appendingPathComponent("粘贴图片-" + UUID().uuidString.prefix(8) + "." + ext)
+    // Only a file created here can be removed if a write fails partway.
+    let fd = Darwin.open(url.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
+    guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+    let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+    do {
+      try handle.write(contentsOf: data)
+      try handle.close()
+      return url
+    } catch {
+      try? handle.close()
+      try? FileManager.default.removeItem(at: url)
+      throw error
+    }
+  }
+
+  private func pastePart(_ item: NSPasteboardItem) throws -> PastePart {
+    let types = item.types
+    if types.contains(.fileURL) {
+      guard let raw = item.string(forType: .fileURL), let url = URL(string: raw), url.isFileURL
+      else { throw IslandError("无法读取文件地址。") }
+      return .file(url)
+    }
+    let link = types.contains(.URL) ? item.string(forType: .URL) : nil
+    if let link, let url = URL(string: link), url.isFileURL { return .file(url) }
+
+    var offersImage = false
+    for (type, ext) in Self.pasteImageFormats where types.contains(type) {
+      offersImage = true
+      guard let data = item.data(forType: type), !data.isEmpty,
+        let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
+        CGImageSourceGetCount(source) > 0, CGImageSourceGetStatus(source) == .statusComplete
+      else { continue }
+      return .image(try savePastedImage(data, extension: ext))
+    }
+    if offersImage { throw IslandError("图片数据不完整或格式无效。") }
+    if let text = item.string(forType: .string), !text.isEmpty { return .text(text) }
+    if let link, !link.isEmpty { return .text(link) }
+    throw IslandError("仅支持本地文件、图片、文字或网址。")
+  }
+
+  @discardableResult func accept(_ pb: NSPasteboard) -> Bool {
+    guard !busy else { return false }
+    let generation = pb.changeCount
+    guard let items = pb.pasteboardItems, !items.isEmpty else {
+      error = "请放入本地文件、图片、文字或网址"
+      return false
+    }
+    var files: [URL] = []
+    var created: [URL] = []
+    var text = ""
+    do {
+      // Preserve AppKit's file URL objects for a normal Finder drop. A
+      // partial read must not discard the non-file items in a mixed batch.
+      if items.allSatisfy({ $0.types.contains(.fileURL) }),
+        let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
+        urls.count == items.count {
+        files = urls
+      } else {
+        for item in items {
+          switch try autoreleasepool(invoking: { try pastePart(item) }) {
+          case .file(let url): files.append(url)
+          case .image(let url):
+            created.append(url)
+            files.append(url)
+          case .text(let value):
+            if !text.isEmpty && !text.hasSuffix("\n") { text += "\n" }
+            text += value
+          }
+        }
+      }
+      guard pb.changeCount == generation else { throw IslandError("内容已变化，请重新复制。") }
+    } catch {
+      for url in created { try? FileManager.default.removeItem(at: url) }
+      self.error = (items.count > 1 ? "整批未添加。" : "") + error.localizedDescription
+      return false
+    }
+    // Publish only after the entire batch has been read and written.
+    if files.isEmpty {
+      resetArchive()
+      editing = true
+      outcome = nil
+      error = ""
+    } else {
+      add(files)
+    }
+    if !text.isEmpty {
+      if !draft.isEmpty && !draft.hasSuffix("\n") { draft += "\n" }
+      draft += text
+    }
+    return true
+  }
+
+  func start(_ action: Action, inputs: [URL]? = nil) {
+    guard !busy else { return }
+    error = ""
+    if action == .read, let input = entries.first?.url {
+      do {
+        guard let size = try input.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+          size <= 1_000_000
+        else { throw IslandError("仅支持 1 MB 以内的文本。") }
+        let content = try String(contentsOf: input, encoding: .utf8)
+        draft += draft.isEmpty ? content : "\n" + content
+        editing = true
+      } catch { self.error = error.localizedDescription }
+      return
+    }
+    let urls = inputs ?? shelfURLs
+    operation = action
+    progress = 0
+    cancelling = false
+    let options = settings
+    if action != .browse { settings.password = "" }
+    active = Task.detached(priority: .userInitiated) { [self, outputRoot, draft, limit] in
+      do {
+        if action == .browse, let url = urls.first {
+          let list = try await ArchiveTool.list(url, password: options.secret)
+          try Task.checkCancellation()
+          await loaded(list)
+          return
+        }
+        let output = try await Worker.process(
+          action, urls: urls, text: draft, limit: limit, root: outputRoot, settings: options
+        ) { fraction in
+          Task { @MainActor in
+            let next = min(1, fraction)
+            if self.operation == action, next > self.progress,
+              next == 1 || next - self.progress >= 0.002 {
+              self.progress = next
+            }
+          }
+        }
+        await finish(output, message: "")
+      } catch {
+        await finish(nil, message: Task.isCancelled ? "操作已取消" : error.localizedDescription)
+      }
+    }
+  }
+
+  private func finish(_ result: Outcome?, message: String) {
+    if let result, let operation {
+      live.recordCompletion(operation.info.0 + "完成", result: result.files.first)
+      resetArchive()
+    }
+    if result == nil && !cancelling && message != "操作已取消" { live.soundReminder() }
+    outcome = result
+    error = message
+    showingLive = false
+    operation = nil
+    active = nil
+    cancelling = false
+    if result != nil { resultReady() } else { failureReady() }
+  }
+
+  func copyResults() {
+    guard let files = outcome?.files else { return }
+    NSPasteboard.general.clearContents()
+    NSPasteboard.general.writeObjects(files as [NSURL])
+  }
+}

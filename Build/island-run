@@ -1,0 +1,19 @@
+#!/bin/bash
+# Keep the actual command in the foreground so interactive CLIs retain their TTY.
+if [[ $# -eq 0 ]]; then
+  echo '用法  island codex  或  island brew update' >&2
+  exit 64
+fi
+
+helper="${BASH_SOURCE[0]%/*}/../MacOS/DropIsland"
+name="${1##*/}"
+case "$name" in
+  ''|*[!a-zA-Z0-9_.-]*) name=task ;;
+esac
+
+report() {
+  "$helper" --island-event "$$|${name:0:20}|$1" </dev/null >/dev/null 2>&1 || :
+}
+trap 'result=$?; report "$result"; exit "$result"' EXIT
+report start
+command -- "$@"
