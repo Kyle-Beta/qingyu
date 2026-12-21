@@ -455,7 +455,7 @@ final class ClipboardController: NSObject, NSWindowDelegate {
     let container = NSView(frame: frame)
     let host = NSHostingView(rootView: ClipStrip(state: state))
     host.sizingOptions = []
-    container.embed(host, frame: frame, radius: 30)
+    container.embed(host, frame: frame, radius: 0)
     panel.contentView = container
     return panel
   }
