@@ -442,9 +442,12 @@ final class ClipHistory: ObservableObject {
     return true
   }
 
-  func remove(_ id: UUID) {
-    previews.removeValue(forKey: id)?.cancel()
-    items.removeAll { $0.id == id }
+  func remove(_ id: UUID) { remove([id]) }
+
+  func remove(_ ids: Set<UUID>) {
+    guard !ids.isEmpty else { return }
+    for id in ids { previews.removeValue(forKey: id)?.cancel() }
+    items.removeAll { ids.contains($0.id) }
   }
 
   func clear() {

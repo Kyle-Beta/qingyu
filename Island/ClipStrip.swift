@@ -17,9 +17,10 @@ struct ClipStrip: View {
   @ObservedObject var state: ClipState
   @FocusState private var searching: Bool
   @FocusState private var naming: Bool
-  @ViewState private var expanded = false
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   private let groupColors: [Color] = [.red, .orange, .yellow, .teal, .indigo, .pink]
+  private var searchOpen: Bool { state.searchEditing || !state.query.isEmpty }
+  private var searchAnimation: Animation? { reduceMotion ? nil : .smooth(duration: 0.24) }
 
   var body: some View {
     let items = state.filtered
@@ -38,26 +39,26 @@ struct ClipStrip: View {
     }
     .foregroundStyle(Color(nsColor: .labelColor))
     .tint(Mono.ink)
-    .onChange(of: state.focusToken, initial: true) {
-      expanded = false
-      searching = true
-    }
-    .onChange(of: state.searchToken) {
-      expanded = true
-      searching = true
+    .onChange(of: state.focusToken, initial: true) { setSearch(open: false) }
+    .onChange(of: state.searchToken) { setSearch(open: true) }
+    .onChange(of: state.collapseSearchToken) { setSearch(open: false) }
+    .onChange(of: state.query) { _, query in
+      // Keep direct typing (including IME) working from the collapsed field.
+      if searching && !query.isEmpty { state.searchEditing = true }
     }
     .onChange(of: state.creating) { naming = state.creating }
+    .onChange(of: state.confirmingClear) {
+      if !state.confirmingClear && !state.creating { searching = true }
+    }
   }
 
   @ViewBuilder private func header(_ width: CGFloat) -> some View {
     if state.confirmingClear {
+      let count = state.pendingDeletionCount
       HStack(spacing: 12) {
-        Text("清空所有历史、固定项目和分组？")
-        Button("取消") {
-          state.confirmingClear = false
-          state.focusToken += 1
-        }
-        Button("确认清空", role: .destructive) { state.clear() }
+        Text(count > 0 ? "从剪贴板历史删除选中的 \(count) 条记录？" : "清空所有历史、固定项目和分组？")
+        Button("取消") { state.cancelRemoval() }
+        Button(count > 0 ? "删除 \(count) 条" : "确认清空", role: .destructive) { state.confirmRemoval() }
           .buttonStyle(.borderedProminent).tint(.red)
       }
     } else if state.creating {
@@ -78,7 +79,7 @@ struct ClipStrip: View {
       let left: CGFloat = !state.marked.isEmpty ? 256 : state.enabled ? 0 : 114
       let right: CGFloat = 0
       let side = max(left, right)
-      let reserved: CGFloat = (expanded || !state.query.isEmpty) ? 271 : 68
+      let reserved: CGFloat = searchOpen ? 271 : 68
       let centered = width - 32 - side * 2 > reserved + 360
       let available = width - 32 - (centered ? side * 2 : left + right) - reserved
       HStack(spacing: 0) {
@@ -134,6 +135,7 @@ struct ClipStrip: View {
         Spacer(minLength: 0)
         Color.clear.frame(width: centered ? side : 0, height: 1).accessibilityHidden(true)
       }
+      .animation(searchAnimation, value: searchOpen)
     }
   }
 
@@ -186,7 +188,7 @@ struct ClipStrip: View {
     }
     Button(state.enabled ? "暂停记录" : "恢复记录") { state.toggleRecording() }
     Button("剪贴板设置…") { state.settings() }
-    Button("清空全部历史…") { state.confirmingClear = true }
+    Button("清空全部历史…") { state.requestClear() }
     Button("关闭    Esc") { state.close() }
   }
 
@@ -208,30 +210,53 @@ struct ClipStrip: View {
       .accessibilityAddTraits(active ? .isSelected : [])
   }
 
+  private func setSearch(open: Bool) {
+    state.searchEditing = open
+    // Keep one field editor alive at all widths, so clicking search or typing
+    // directly never replaces the editor or interrupts text composition.
+    if !state.creating && !state.confirmingClear { searching = true }
+  }
+
   private var search: some View {
-    let open = expanded || !state.query.isEmpty
-    return HStack(spacing: open ? 7 : 0) {
+    let open = searchOpen
+    return HStack(spacing: 0) {
       Button {
-        expanded.toggle()
-        searching = true
+        setSearch(open: !open || !state.query.isEmpty)
       } label: {
         Image(systemName: "magnifyingglass").font(.system(size: 17, weight: .medium))
           .frame(width: 28, height: 28)
-      }.buttonStyle(.plain).accessibilityLabel("搜索剪贴板").help("搜索剪贴板  ⌘F")
-      TextField("搜索内容或来源应用", text: $state.query)
-        .textFieldStyle(.plain).focused($searching)
-        .frame(minWidth: open ? 56 : 1, maxWidth: open ? 166 : 1).opacity(open ? 1 : 0.01)
-      if open {
-        Button {
-          state.query = ""
-          expanded = false
-          searching = true
-        } label: {
-          Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
-        }.buttonStyle(.plain).accessibilityLabel("清除搜索")
       }
+      .buttonStyle(.plain)
+      .accessibilityLabel("搜索剪贴板")
+      .accessibilityValue(open ? "已展开" : "已收起")
+      .help("搜索剪贴板  ⌘F")
+
+      TextField("搜索内容或来源应用", text: $state.query)
+        .textFieldStyle(.plain)
+        .focused($searching)
+        .frame(width: 166, alignment: .leading)
+        .frame(width: open ? 166 : 1, alignment: .leading)
+        .clipped()
+        .opacity(open ? 1 : 0.01)
+        .accessibilityHidden(!open)
+        .padding(.leading, open ? 7 : 0)
+
+      Button {
+        state.query = ""
+        setSearch(open: false)
+      } label: {
+        Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+          .frame(width: 22, height: 28)
+      }
+      .buttonStyle(.plain)
+      .accessibilityLabel("清除搜索并收起")
+      .opacity(open ? 1 : 0)
+      .frame(width: open ? 22 : 0, alignment: .leading)
+      .clipped()
+      .allowsHitTesting(open)
+      .accessibilityHidden(!open)
     }
-    .padding(.leading, 4).padding(.trailing, open ? 10 : 0).frame(height: 32)
+    .padding(.leading, 4).padding(.trailing, open ? 8 : 0).frame(height: 32)
     .background(Color.primary.opacity(open ? 0.07 : 0), in: Capsule())
   }
 

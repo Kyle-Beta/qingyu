@@ -20,6 +20,8 @@ final class ClipState: ObservableObject {
   @Published var creating = false
   @Published var groupName = ""
   @Published var confirmingClear = false
+  @Published private(set) var pendingDeletionCount = 0
+  private var pendingRemoval: Set<UUID> = []
   @Published var focusToken = 0
   @Published var selectedID: UUID? {
     didSet { if selectedID != pendingPreview { pendingPreview = nil } }
@@ -29,6 +31,8 @@ final class ClipState: ObservableObject {
   @Published var feedback = ""
   @Published var marked: [UUID] = []
   @Published var searchToken = 0
+  @Published var collapseSearchToken = 0
+  @Published var searchEditing = false
   @Published var showNumbers = false
   var commit: ([ClipItem], Bool, Bool) -> Void = { _, _, _ in }
   var useSuggestion: (ClipItem) -> Void = { _ in }
@@ -117,6 +121,7 @@ final class ClipState: ObservableObject {
     group = id
     filter = nil
     query = ""
+    searchEditing = false
     focusToken += 1
   }
   func addGroup() {
@@ -170,6 +175,7 @@ final class ClipState: ObservableObject {
     let list = filtered
     guard let end = list.firstIndex(where: { $0.id == selection.id }) else { return }
     let item = list[end]
+    searchEditing = false
     feedback = ""
     if modifiers.contains(.command) {
       if let index = marked.firstIndex(of: item.id) {
@@ -191,9 +197,65 @@ final class ClipState: ObservableObject {
     history.togglePin(item.id)
     if filtered.contains(where: { $0.id == item.id }) { selectedID = item.id }
   }
-  func remove(_ item: ClipItem) { history.remove(item.id) }
-  func clear() {
+  func remove(_ item: ClipItem) { removeVisible([item.id]) }
+
+  func markAllVisible() {
+    let visible = filtered
+    guard !visible.isEmpty else { return }
+    _ = cancelPreview()
+    marked = visible.map(\.id)
+    feedback = ""
+  }
+
+  func deleteSelection() {
+    let visible = Set(filtered.map(\.id))
+    let requested = Set(marked.isEmpty ? selectedID.map { [$0] } ?? [] : marked).intersection(visible)
+    guard !requested.isEmpty else { return }
+    _ = cancelPreview()
+    if requested.count == 1 {
+      removeVisible(requested)
+    } else {
+      pendingRemoval = requested
+      pendingDeletionCount = requested.count
+      confirmingClear = true
+    }
+  }
+
+  func requestClear() {
+    pendingRemoval.removeAll()
+    pendingDeletionCount = 0
+    confirmingClear = true
+  }
+
+  func cancelRemoval() {
+    pendingRemoval.removeAll()
+    pendingDeletionCount = 0
     confirmingClear = false
+  }
+
+  func confirmRemoval() {
+    guard confirmingClear else { return }
+    let ids = pendingRemoval
+    cancelRemoval()
+    if ids.isEmpty { clear() } else { removeVisible(ids) }
+  }
+
+  private func removeVisible(_ ids: Set<UUID>) {
+    let visible = filtered
+    let actual = ids.intersection(visible.map(\.id))
+    guard !actual.isEmpty else { return }
+    let survivor = selectedID.flatMap { id in actual.contains(id) ? nil : id }
+    let index = visible.firstIndex { actual.contains($0.id) } ?? 0
+    let remaining = visible.filter { !actual.contains($0.id) }
+    let next = survivor ?? (remaining.isEmpty ? nil : remaining[min(index, remaining.count - 1)].id)
+    history.remove(actual)
+    marked.removeAll { actual.contains($0) }
+    selectedID = next
+    feedback = "已删除 \(actual.count) 条记录"
+  }
+
+  func clear() {
+    cancelRemoval()
     history.clear()
     groups.removeAll()
     showGroup()
@@ -213,16 +275,21 @@ private final class ClipWindow: NSPanel {
     if state.creating || state.confirmingClear {
       if event.keyCode == 53 {
         state.creating = false
-        state.confirmingClear = false
+        state.cancelRemoval()
         state.focusToken += 1
         return true
       }
       if event.keyCode == 36 || event.keyCode == 76 {
         if state.creating { state.addGroup() }
+        else if state.pendingDeletionCount > 0 && !event.isARepeat {
+          state.confirmRemoval()
+          state.collapseSearchToken += 1
+        }
         return true
       }
       return false
     }
+    let editingSearch = text != nil && state.searchEditing
     if mods == .command {
       if event.keyCode == 36 || event.keyCode == 76 {
         if !event.isARepeat { state.island() }
@@ -230,7 +297,12 @@ private final class ClipWindow: NSPanel {
       }
       let key = event.charactersIgnoringModifiers
       if key == "f" {
+        state.searchEditing = true
         state.searchToken += 1
+        return true
+      }
+      if key == "a", !editingSearch {
+        if !event.isARepeat { state.markAllVisible() }
         return true
       }
       if key == "w" {
@@ -257,16 +329,26 @@ private final class ClipWindow: NSPanel {
         else { return false }
         if !event.isARepeat { state.requestPreview(item) }
         return true
+      case 51, 117:
+        guard mods.isEmpty, !editingSearch else { return false }
+        if !event.isARepeat { state.deleteSelection() }
+        return true
       case 53:
         if state.cancelPreview() { return true }
-        state.close()
+        if state.searchEditing {
+          state.searchEditing = false
+          state.collapseSearchToken += 1
+        } else {
+          state.close()
+        }
         return true
       case 123, 124, 125, 126:
         if !mods.isEmpty { return false }
         // Keep horizontal cursor movement native while editing a search.
-        if text != nil, !state.query.isEmpty, event.keyCode == 123 || event.keyCode == 124 {
+        if editingSearch, !state.query.isEmpty, event.keyCode == 123 || event.keyCode == 124 {
           return false
         }
+        state.searchEditing = false
         state.shift(event.keyCode == 123 || event.keyCode == 126 ? -1 : 1)
         return true
       default: break
@@ -488,7 +570,7 @@ final class ClipboardController: NSObject, NSWindowDelegate {
       board.name == .general && model.autoPaste && origin != nil
       && (origin == NSRunningApplication.current ? localEditor != nil : PasteRelay.allowed)
     state.creating = false
-    state.confirmingClear = false
+    state.cancelRemoval()
     state.showGroup()
     let destination = Self.stripFrame(in: screen.frame)
     let size = destination.size
