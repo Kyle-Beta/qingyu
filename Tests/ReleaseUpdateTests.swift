@@ -40,10 +40,15 @@ enum ReleaseUpdateTests {
     precondition(http(403, headers: ["X-RateLimit-Remaining": "0"]) == .rateLimited)
     precondition(http(429) == .rateLimited)
     precondition(http(200, url: URL(string: "https://example.com")!) == .unavailable)
-    if CommandLine.arguments.contains("--live") {
-      let result = await ReleaseUpdates.check(installed: "2.10.2")
-      precondition(result == expected, "Public update result: \(result)")
-      let current = await ReleaseUpdates.check(installed: "2.10.3")
+    if let flag = CommandLine.arguments.firstIndex(of: "--live") {
+      precondition(CommandLine.arguments.count > flag + 1, "--live expects the published version")
+      let version = CommandLine.arguments[flag + 1]
+      precondition(ReleaseUpdates.Version(version)?.label == version)
+      let expectedLive: ReleaseUpdates.Result = .available(version,
+        ReleaseUpdates.releases.appendingPathComponent("tag/v\(version)"))
+      let result = await ReleaseUpdates.check(installed: "0.0.0")
+      precondition(result == expectedLive, "Public update result: \(result)")
+      let current = await ReleaseUpdates.check(installed: version)
       precondition(current == .current)
     }
     print("Release update checks passed")

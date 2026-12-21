@@ -74,28 +74,27 @@ struct IslandView: View {
   @ObservedObject var model: Model
   @FocusState private var draftFocused: Bool
   @FocusState private var searchFocused: Bool
+  enum Layout {
+    static let width: CGFloat = 490
+    static let height: CGFloat = 398
+    static let inset: CGFloat = 18
+    static let spacing: CGFloat = 14
+    static let header: CGFloat = 28
+    static let footer: CGFloat = 17
+    static let page = height - inset * 2 - spacing * 2 - header - footer
+  }
+
   var body: some View {
-    VStack(spacing: 14) {
+    VStack(spacing: Layout.spacing) {
       header
-      if model.showingLive {
-        LiveBoard(model: model, live: model.live)
-      } else if let action = model.operation {
-        working(action)
-      } else if let result = model.outcome {
-        completed(result)
-      } else if let mode = model.archiveScreen {
-        ArchiveView(model: model, mode: mode)
-      } else if model.fileSearch != nil {
-        fileFinder
-      } else if model.empty {
-        welcome
-      } else {
-        workspace
-      }
+      page
+        // Reserve the same slot for intrinsic-height Live and flexible shelf pages.
+        .frame(maxWidth: .infinity)
+        .frame(height: Layout.page, alignment: .top)
       footer
     }
-    .padding(.horizontal, 21).padding(.vertical, 18)
-    .frame(width: 490, height: 398)
+    .padding(.horizontal, 21).padding(.vertical, Layout.inset)
+    .frame(width: Layout.width, height: Layout.height)
     .background(Mono.paper)
     .foregroundStyle(ink)
     .overlay {
@@ -109,6 +108,24 @@ struct IslandView: View {
     }
     .clipShape(RoundedRectangle(cornerRadius: 28, style: .continuous))
     .tint(Mono.ink)
+  }
+
+  @ViewBuilder private var page: some View {
+    if model.showingLive {
+      LiveBoard(model: model, live: model.live)
+    } else if let action = model.operation {
+      working(action)
+    } else if let result = model.outcome {
+      completed(result)
+    } else if let mode = model.archiveScreen {
+      ArchiveView(model: model, mode: mode)
+    } else if model.fileSearch != nil {
+      fileFinder
+    } else if model.empty {
+      welcome
+    } else {
+      workspace
+    }
   }
 
   func tool(_ symbol: String, _ title: String, _ action: @escaping () -> Void) -> some View {
@@ -141,17 +158,19 @@ struct IslandView: View {
             }
           }
             .font(.system(size:12,weight:.semibold)).foregroundStyle(Mono.ink)
-            .padding(.horizontal,9).frame(height:28).background(Mono.ink.opacity(0.1),in:Capsule())
+            .frame(width: 67, height: 28).background(Mono.ink.opacity(0.1), in: Capsule())
         }.buttonStyle(.plain)
       }
-      if !model.showingLive && model.fileSearch == nil && (!model.empty || model.outcome != nil) && model.archiveScreen == nil && !model.busy {
+      if model.fileSearch == nil && (!model.empty || model.outcome != nil) && model.archiveScreen == nil && !model.busy {
         Button {
           model.airDrop()
         } label: {
           Label("隔空投送", systemImage: "airplayaudio").labelStyle(.iconOnly).font(.system(size: 14, weight: .medium))
             .frame(width: 28, height: 28).foregroundStyle(Mono.ink).background(
               Mono.ink.opacity(0.10), in: Capsule())
-        }.buttonStyle(.plain).disabled(model.sharing || !model.hasShareItems)
+        }.buttonStyle(.plain).disabled(model.showingLive || model.sharing || !model.hasShareItems)
+          .opacity(model.showingLive ? 0 : 1)
+          .accessibilityHidden(model.showingLive)
           .help(model.outcome == nil ? "投送当前原件或文字" : "投送处理结果")
       }
       if !model.busy && model.archiveScreen == nil && model.outcome == nil {
@@ -187,7 +206,7 @@ struct IslandView: View {
         model.hide()
       }
       .foregroundStyle(soft)
-    }.frame(height: 28)
+    }.frame(height: Layout.header)
   }
 
   var welcome: some View {
@@ -531,6 +550,6 @@ struct IslandView: View {
                 ? "空格预览  ·  ⌘C 复制全部" : "保留原件"))
         }
       }
-    }.font(.system(size: 12)).foregroundStyle(soft).frame(height: 17)
+    }.font(.system(size: 12)).foregroundStyle(soft).frame(height: Layout.footer)
   }
 }

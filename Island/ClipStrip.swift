@@ -19,6 +19,7 @@ struct ClipStrip: View {
   @FocusState private var naming: Bool
   @ViewState private var expanded = false
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  private let groupColors: [Color] = [.red, .orange, .yellow, .teal, .indigo, .pink]
 
   var body: some View {
     let items = state.filtered
@@ -75,9 +76,9 @@ struct ClipStrip: View {
       // Keep the tabs centered when both margins fit. Give the search field
       // priority over secondary controls on smaller displays.
       let left: CGFloat = !state.marked.isEmpty ? 256 : state.enabled ? 0 : 114
-      let right: CGFloat = 48
+      let right: CGFloat = 0
       let side = max(left, right)
-      let reserved: CGFloat = (expanded || !state.query.isEmpty) ? 246 : 42
+      let reserved: CGFloat = (expanded || !state.query.isEmpty) ? 271 : 68
       let centered = width - 32 - side * 2 > reserved + 360
       let available = width - 32 - (centered ? side * 2 : left + right) - reserved
       HStack(spacing: 0) {
@@ -85,21 +86,24 @@ struct ClipStrip: View {
         Spacer(minLength: 0)
         HStack(spacing: 6) {
           search
+          typeFilter
           if available > 350 || (available > 230 && state.groups.isEmpty) {
             tab(
               "剪贴板", symbol: "clock.arrow.circlepath",
               active: !state.pinnedOnly && state.group == nil
             ) {
               state.showGroup()
-            }
-            tab("已固定", symbol: "pin.fill", active: state.pinnedOnly) {
+            }.contextMenu { historyActions }
+              .help("右键可管理剪贴板历史")
+            tab("已固定", symbol: "pin.fill", active: state.pinnedOnly, tint: .orange) {
               state.showGroup(pins: true)
             }
           }
           if !state.groups.isEmpty && available > 150 {
             if state.groups.count <= 3 && available > 240 + CGFloat(state.groups.count) * 150 {
-              ForEach(state.groups) { group in
-                tab(group.name, symbol: "circle.fill", active: group.id == state.group) {
+              ForEach(Array(state.groups.enumerated()), id: \.element.id) { index, group in
+                tab(group.name, symbol: "circle.fill", active: group.id == state.group,
+                    tint: groupColors[index % groupColors.count]) {
                   state.showGroup(group.id)
                 }.contextMenu {
                   Button("移除分组，保留历史") { state.deleteGroup(group.id) }
@@ -109,6 +113,10 @@ struct ClipStrip: View {
               Menu(state.groups.first { $0.id == state.group }?.name ?? "分组") {
                 ForEach(state.groups) { group in
                   Button(group.name) { state.showGroup(group.id) }
+                }
+                if let group = state.group {
+                  Divider()
+                  Button("移除分组，保留历史") { state.deleteGroup(group) }
                 }
               }.lineLimit(1).frame(maxWidth: 110)
             }
@@ -124,7 +132,7 @@ struct ClipStrip: View {
           }
         }
         Spacer(minLength: 0)
-        trailing.frame(width: centered ? side : nil, alignment: .trailing)
+        Color.clear.frame(width: centered ? side : 0, height: 1).accessibilityHidden(true)
       }
     }
   }
@@ -153,47 +161,48 @@ struct ClipStrip: View {
     .buttonStyle(.plain).font(.system(size: 13, weight: .medium)).lineLimit(1)
   }
 
-  private var trailing: some View {
-    HStack(spacing: 8) {
-      Menu {
-        if !state.canPaste {
-          Text("选中后按 ⌘V 粘贴")
-          Divider()
+  private var typeFilter: some View {
+    Menu {
+      Picker("筛选类型", selection: $state.filter) {
+        Text("全部类型").tag(nil as ClipKind?)
+        ForEach([ClipKind.text, .link, .image, .files], id: \.self) { type in
+          Text(type.appearance.label).tag(Optional(type))
         }
-        Picker("筛选类型", selection: $state.filter) {
-          Text("全部类型").tag(nil as ClipKind?)
-          ForEach([ClipKind.text, .link, .image, .files], id: \.self) { type in
-            Text(type.appearance.label).tag(Optional(type))
-          }
-        }.pickerStyle(.inline)
-        if let group = state.group {
-          Button("移除分组，保留历史") { state.deleteGroup(group) }
-        }
-        Divider()
-        Button(state.enabled ? "暂停记录" : "恢复记录") { state.toggleRecording() }
-        Button("剪贴板设置…") { state.settings() }
-        Button("清空全部历史…") { state.confirmingClear = true }
-        Button("关闭    Esc") { state.close() }
-      } label: {
-        Image(systemName: "ellipsis").font(.system(size: 18, weight: .bold))
-          .foregroundStyle(.primary).frame(width: 36, height: 32)
-      }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().tint(.primary)
-        .accessibilityLabel("更多操作").help("筛选、暂停记录、设置与清空历史")
+      }.pickerStyle(.inline)
+    } label: {
+      Image(systemName: "line.3.horizontal.decrease")
+        .font(.system(size: 15, weight: .medium))
+        .foregroundStyle(state.filter == nil ? Color.secondary : Color.accentColor)
+        .frame(width: 26, height: 30)
     }
+    .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().tint(.primary)
+    .accessibilityLabel("筛选类型").help(state.filter.map { "筛选：\($0.appearance.label)" } ?? "按类型筛选")
   }
 
-  private func tab(_ label: String, symbol: String, active: Bool, action: @escaping () -> Void)
+  @ViewBuilder private var historyActions: some View {
+    if !state.canPaste {
+      Text("选中后按 ⌘V 粘贴")
+      Divider()
+    }
+    Button(state.enabled ? "暂停记录" : "恢复记录") { state.toggleRecording() }
+    Button("剪贴板设置…") { state.settings() }
+    Button("清空全部历史…") { state.confirmingClear = true }
+    Button("关闭    Esc") { state.close() }
+  }
+
+  private func tab(_ label: String, symbol: String, active: Bool, tint: Color = .secondary,
+                   action: @escaping () -> Void)
     -> some View
   {
     Button(action: action) {
       HStack(spacing: 7) {
-        Image(systemName: symbol).font(.system(size: symbol == "clock.arrow.circlepath" ? 15 : 12))
-          .foregroundStyle(.secondary)
+        Image(systemName: symbol).font(.system(size: symbol == "clock.arrow.circlepath" ? 16 : 12))
+          .foregroundStyle(tint)
         Text(label).font(.system(size: 13, weight: active ? .semibold : .regular))
           .lineLimit(1).frame(maxWidth: 100).fixedSize(horizontal: true, vertical: false)
       }
-      .padding(.horizontal, 10).frame(height: 28)
-      .background(Color.primary.opacity(active ? 0.095 : 0), in: Capsule())
+      .padding(.horizontal, 10).frame(height: 30)
+      .background(Color.primary.opacity(active ? 0.11 : 0), in: RoundedRectangle(cornerRadius: 8))
     }.buttonStyle(.plain)
       .accessibilityLabel(Text(label))
       .accessibilityAddTraits(active ? .isSelected : [])
@@ -254,14 +263,14 @@ struct ClipStrip: View {
   private func cards(_ items: [ClipItem], width: CGFloat) -> some View {
     ScrollViewReader { scroller in
       ScrollView(.horizontal) {
-        LazyHStack(spacing: 14) {
+        LazyHStack(spacing: 19) {
           ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
             ClipCard(state: state, item: item, number: index + 1)
-              .frame(width: 240, height: 240).id(item.id)
+              .frame(width: 244, height: 246).id(item.id)
           }
         }
-        .padding(.top, 4)
-        .frame(height: 244, alignment: .topLeading)
+        .padding(.top, 5)
+        .frame(height: 254, alignment: .topLeading)
       }
       .scrollIndicators(.never, axes: .horizontal)
       .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -289,7 +298,27 @@ private struct ClipCard: View {
   let item: ClipItem
   let number: Int
   @ViewState private var hovered = false
-  private let shape = RoundedRectangle(cornerRadius: 20, style: .continuous)
+  @Environment(\.colorScheme) private var scheme
+  private let shape = RoundedRectangle(cornerRadius: 13, style: .continuous)
+  private let selectedBlue = Color(red: 0.08, green: 0.51, blue: 1)
+  private var surface: Color {
+    scheme == .dark ? Color(red: 0.125, green: 0.14, blue: 0.17) : Color.white
+  }
+
+  private var headerColor: Color {
+    let name = item.sourceName?.lowercased() ?? ""
+    if name.contains("chatgpt") || name.contains("codex") {
+      return Color(red: 0.055, green: 0.10, blue: 0.22)
+    }
+    if name.contains("chrome") || name.contains("safari") {
+      return Color(red: 0.16, green: 0.39, blue: 0.77)
+    }
+    switch item.kind {
+    case .text, .link: return Color(red: 0.16, green: 0.39, blue: 0.77)
+    case .image: return Color(red: 0.20, green: 0.32, blue: 0.60)
+    case .files: return Color(red: 0.14, green: 0.30, blue: 0.39)
+    }
+  }
 
   var body: some View {
     let image = item.isImagePreview ? item.thumbnail : nil
@@ -303,7 +332,7 @@ private struct ClipCard: View {
     Button {
       state.choose(item)
     } label: {
-      card(image: image, compactDetail: showNumber || rank != nil)
+      card(image: image, showSuggestion: item.suggestion != nil && !showNumber && rank == nil)
     }
     .buttonStyle(.plain)
     .help(item.sourceName ?? "")
@@ -339,9 +368,9 @@ private struct ClipCard: View {
             Image(systemName: item.pinned ? "pin.fill" : "pin").frame(width: 24, height: 24)
           }.help(pinTitle).accessibilityLabel(pinTitle)
         }
-      }.foregroundStyle(Mono.ink).buttonStyle(.plain).font(.system(size: 12, weight: .medium))
+      }.foregroundStyle(.white).buttonStyle(.plain).font(.system(size: 12, weight: .medium))
         .padding(.vertical, 3).padding(.horizontal, hovered ? 5 : 0)
-        .background(hovered ? Mono.ink.opacity(0.09) : Color.clear, in: Capsule())
+        .background(hovered ? Color.black.opacity(0.24) : Color.clear, in: Capsule())
         .padding(.top, 11).padding(.trailing, hovered ? 12 : 61)
     }
     .overlay(alignment: .bottom) {
@@ -355,36 +384,37 @@ private struct ClipCard: View {
             Text(tip.title)
           }.font(.system(size:12,weight:.medium)).foregroundStyle(Mono.ink)
             .padding(.horizontal,11).frame(height:25).background(Mono.ink.opacity(0.09),in:Capsule())
-        }.buttonStyle(.plain).padding(.bottom,9)
+        }.buttonStyle(.plain).padding(.bottom,4)
       }
     }
     .overlay(alignment: .bottomLeading) {
       if showNumber {
         Text("⌘\(number)").font(.system(size: 11, weight: .medium)).monospacedDigit()
           .padding(.horizontal, 5).frame(height: 19)
-          .foregroundStyle(image != nil ? Color.white : Color.primary)
-          .background(
-            image != nil ? Color.black.opacity(0.60) : Color.primary.opacity(0.07),
-            in: RoundedRectangle(cornerRadius: 5)
-          )
-          .padding(.leading, 14).padding(.bottom, 13).allowsHitTesting(false)
+          .foregroundStyle(Color.primary)
+          .background(Color.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: 5))
+          .padding(.leading, 12).padding(.bottom, 6).allowsHitTesting(false)
       }
     }
     .overlay(alignment: .bottomTrailing) {
       if let rank {
-        Text("\(rank)").font(.system(size: 12, weight: .semibold)).monospacedDigit()
-          .foregroundStyle(Mono.inverse).frame(width: 23, height: 23)
-          .background(Mono.ink, in: Circle()).padding(.trailing, 14).padding(.bottom, 11)
-          .allowsHitTesting(false)
+        Text("\(rank)").font(.system(size: 11, weight: .semibold)).monospacedDigit()
+          .foregroundStyle(.white).frame(width: 21, height: 21)
+          .background(Color(red: 0.13, green: 0.35, blue: 0.68), in: Circle())
+          .padding(.trailing, 10).padding(.bottom, 5).allowsHitTesting(false)
+      } else {
+        Label("\(number)", systemImage: "text.justify.left")
+          .font(.system(size: 10)).monospacedDigit().foregroundStyle(.secondary)
+          .padding(.trailing, 10).padding(.bottom, 9)
+          .accessibilityHidden(true).allowsHitTesting(false)
       }
     }
-    .background(Color(nsColor: .controlBackgroundColor))
+    .background(surface)
     .clipShape(shape)
-    .overlay(alignment: .top) {
-      if selected {
-        Capsule().fill(Mono.ink).frame(width: 34, height: 3).padding(.top, 5)
-          .allowsHitTesting(false)
-      }
+    .overlay {
+      shape.strokeBorder(selected ? selectedBlue : Color.primary.opacity(0.06),
+                         lineWidth: selected ? 3 : 1)
+        .allowsHitTesting(false)
     }
     .shadow(color: .black.opacity(hovered ? 0.15 : 0.09), radius: hovered ? 5 : 3, y: 2)
     .onHover { hovered = $0 }
@@ -407,11 +437,19 @@ private struct ClipCard: View {
     Button("从历史移除") { state.remove(item) }
   }
 
-  private func imageBody(_ image: NSImage?, tint: Color) -> some View {
+  private func imageBody(_ image: NSImage?) -> some View {
     ZStack {
-      LinearGradient(
-        colors: [tint.opacity(0.12), tint.opacity(0.035)],
-        startPoint: .topLeading, endPoint: .bottomTrailing)
+      surface
+      Canvas { context, size in
+        let tile: CGFloat = 8
+        for row in 0..<Int(ceil(size.height / tile)) {
+          for column in 0..<Int(ceil(size.width / tile)) where (row + column).isMultiple(of: 2) {
+            let cell = CGRect(x: CGFloat(column) * tile, y: CGFloat(row) * tile,
+                              width: tile, height: tile)
+            context.fill(Path(cell), with: .color(Color.primary.opacity(0.055)))
+          }
+        }
+      }.accessibilityHidden(true)
       if let image {
         Image(nsImage: image).resizable().interpolation(.high).scaledToFit()
       } else if item.isPreviewPending {
@@ -420,81 +458,67 @@ private struct ClipCard: View {
         Image(systemName: "photo").font(.largeTitle).foregroundStyle(.secondary)
       }
     }
-    .frame(width: 240, height: 188).clipped()
-    .overlay(alignment: .bottom) {
-      if hovered && image != nil {
-        VStack(spacing: 2) {
-          if item.kind == .files {
-            Text(item.title).font(.system(size: 12, weight: .medium)).truncationMode(.middle)
-          }
-          Text(item.detail).font(.system(size: 11)).monospacedDigit()
-        }
-        .lineLimit(1).foregroundStyle(.white).padding(.horizontal, 48)
-        .frame(maxWidth: .infinity, minHeight: 44)
-        .padding(.top, 22).padding(.bottom, 3)
-        .background(
-          LinearGradient(
-            colors: [.clear, .black.opacity(0.65), .black.opacity(0.78)],
-            startPoint: .top, endPoint: .bottom))
-      }
-    }
-    .contentShape(shape)
+    .frame(maxWidth: .infinity, maxHeight: .infinity)
+    .clipped()
     .accessibilityElement(children: .ignore)
-    .accessibilityLabel(
-      item.isPreviewPending ? "\(item.title)，正在载入" : "\(item.title)，\(item.detail)")
+    .accessibilityLabel(item.isPreviewPending ? "\(item.title)，正在载入" : item.title)
   }
 
-  private func card(image: NSImage?, compactDetail: Bool) -> some View {
+  private func card(image: NSImage?, showSuggestion: Bool) -> some View {
     let type = item.hasImageCard ? ClipKind.image.appearance : item.kind.appearance
-    let tint = Mono.ink
     return VStack(spacing: 0) {
-      HStack(spacing: 6) {
-        VStack(alignment: .leading, spacing: 1) {
+      HStack(spacing: 4) {
+        VStack(alignment: .leading, spacing: 2) {
           Text(item.hasImageCard && item.kind == .files ? "图片文件" : (item.suggestion?.category ?? type.label))
             .font(.system(size: 15, weight: .semibold)).lineLimit(1)
           TimelineView(.periodic(from: item.date, by: 60)) { time in
             let minutes = max(0, Int(time.date.timeIntervalSince(item.date) / 60))
             Group {
-              if minutes == 0 {
-                Text("现在")
-              } else if minutes < 60 {
-                Text("\(minutes) 分钟前")
-              } else if minutes < 1440 {
-                Text("\(minutes / 60) 小时前")
-              } else {
-                Text(item.date, style: .date)
-              }
-            }.font(.system(size: 12)).foregroundStyle(Mono.muted).lineLimit(1)
+              if minutes == 0 { Text("现在") }
+              else if minutes < 60 { Text("\(minutes) 分钟前") }
+              else if minutes < 1440 { Text("\(minutes / 60) 小时前") }
+              else { Text(item.date, style: .date) }
+            }.font(.system(size: 11, weight: .medium)).foregroundStyle(.white.opacity(0.9))
+          }.lineLimit(1)
+        }.frame(maxWidth: hovered ? 82 : 132, alignment: .leading)
+        Spacer(minLength: 0)
+        if !hovered {
+          Group {
+            if let icon = item.sourceIcon {
+              Image(nsImage: icon).resizable().interpolation(.high).scaledToFit()
+                .frame(width: 43, height: 43)
+            } else {
+              Image(systemName: type.symbol).font(.system(size: 23, weight: .medium))
+                .foregroundStyle(headerColor)
+            }
           }
-        }.frame(maxWidth: hovered ? 80 : 116, alignment: .leading)
-        Spacer()
-        if hovered {
-          Color.clear.frame(width: 60, height: 52)
-        } else if let icon = item.sourceIcon {
-          Image(nsImage: icon).resizable().interpolation(.high).scaledToFit().frame(
-            width: 30, height: 30
-          )
-          .padding(.trailing, 15).accessibilityHidden(true)
-        } else {
-          Image(systemName: type.symbol).font(.system(size: 25, weight: .medium))
-            .frame(width: 56, height: 52).foregroundStyle(Mono.muted)
+          .frame(width: 54, height: 54)
+          .background(surface.opacity(0.97), in: UnevenRoundedRectangle(
+            topLeadingRadius: 12, bottomLeadingRadius: 12))
+          .accessibilityHidden(true)
         }
-      }.padding(.leading, 16).frame(height: 52)
-        .foregroundStyle(Mono.ink).background(Mono.ink.opacity(0.055)).clipped()
-      if item.hasImageCard {
-        imageBody(image, tint: tint)
-      } else {
-        preview.frame(
-          maxWidth: .infinity, maxHeight: .infinity,
-          alignment: item.kind == .text ? .topLeading : .center
-        )
-        .padding(.horizontal, 16).padding(.top, 10)
-        Text(item.suggestion == nil || compactDetail ? item.detail : "").font(.system(size: 12)).lineLimit(1).truncationMode(.middle)
-          .foregroundStyle(.secondary).frame(height: 34)
-          .padding(.horizontal, compactDetail ? 48 : 18).padding(
-            .bottom, 5)
       }
-    }.frame(width: 240, height: 240).contentShape(shape)
+      .padding(.leading, 14).frame(height: 54)
+      .foregroundStyle(.white).background(headerColor)
+      if item.hasImageCard {
+        imageBody(image)
+      } else if item.kind == .link {
+        Image(systemName: "safari").font(.system(size: 34, weight: .regular))
+          .foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity)
+          .background(Color.primary.opacity(0.035)).accessibilityHidden(true)
+        Text(item.title).lineLimit(2).truncationMode(.middle).font(.system(size: 12))
+          .foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading)
+          .padding(.horizontal, 13).padding(.top, 7)
+      } else {
+        preview.frame(maxWidth: .infinity, maxHeight: .infinity,
+                      alignment: item.kind == .text ? .topLeading : .center)
+          .padding(.horizontal, 13).padding(.top, 10)
+      }
+      Text(showSuggestion ? "" : item.detail)
+        .font(.system(size: 11)).monospacedDigit().lineLimit(1).truncationMode(.middle)
+        .foregroundStyle(.secondary).frame(height: 29).padding(.horizontal, 48)
+    }
+    .frame(width: 244, height: 246).contentShape(shape)
   }
 
   @ViewBuilder private var preview: some View {
