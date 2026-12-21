@@ -61,8 +61,11 @@ enum InstalledUpdate {
     #else
     let arch = "x86_64"
     #endif
-    return ReleaseUpdates.releases.appendingPathComponent("download").appendingPathComponent(tag)
+    let path = ReleaseUpdates.releases.appendingPathComponent("download").appendingPathComponent(tag)
       .appendingPathComponent("qingyu-\(version)-macOS-\(arch).zip")
+    var url = URLComponents(url: path, resolvingAgainstBaseURL: false)!
+    url.queryItems = [URLQueryItem(name: "download", value: "1")]
+    return url.url!
   }
 
   static func prepare(version: String, releaseURL: URL, current: URL) async throws -> Prepared {
@@ -111,6 +114,7 @@ enum InstalledUpdate {
     config.timeoutIntervalForRequest = 20
     config.timeoutIntervalForResource = 100
     config.httpShouldSetCookies = false
+    config.requestCachePolicy = .reloadIgnoringLocalCacheData
     config.urlCredentialStorage = nil
     let session = URLSession(configuration: config, delegate: DownloadRedirect(), delegateQueue: nil)
     defer { session.invalidateAndCancel() }
