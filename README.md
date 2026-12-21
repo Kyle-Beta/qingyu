@@ -1,13 +1,13 @@
-# 轻屿 2.10.2
+# 轻屿 2.10.3
 
 本机的历史界面截图、归档和验证笔记保留在 `Docs/`，不随源码上传。
 
 ## 安装与更新
 
-- 本项目及安装包均为私有。登录 GitHub 后，从 [Releases](https://github.com/Kyle-Beta/qingyu/releases) 下载 Apple 芯片版 ZIP。要求 macOS 15 或以上。
-- 应用内「设置 → 通用 → 检查更新」复用本机 GitHub CLI 的登录（`gh auth login -h github.com`）。也可以直接点「GitHub 发布页」，使用浏览器中的 GitHub 登录。
+- 源码和安装包均公开。从 [Releases](https://github.com/Kyle-Beta/qingyu/releases) 下载 Apple 芯片版 ZIP。要求 macOS 15 或以上。
+- 应用内「设置 → 通用 → 检查更新」读取 GitHub 的公开版本，不需要账号、GitHub CLI 或令牌。2.10.2 用户首次升级请直接到发布页下载。
 - 应用仅检查版本，不会静默安装。下载后先保存草稿、退出轻屿，再将新应用替换到原位置（本机脚本默认使用 `~/Applications`）。当前是 Apple Development 签名的个人测试构建，未公证；不建议关闭或绕过 macOS 安全保护。
-- 发布：更新 `Build/Info.plist` 的版本号和递增构建号，通过 `./test.sh` 后运行 `./package-release.sh`。先用 `gh release create vX.Y.Z dist/qingyu-X.Y.Z-macOS-arm64.zip --verify-tag --draft` 创建草稿，核对安装包后再发布。
+- 发布：更新 `Build/Info.plist` 的版本号和递增构建号，通过 `./test.sh` 后运行 `./package-release.sh`。提交更新并将对应 `vX.Y.Z` 标签推送到 GitHub，再用 `gh release create vX.Y.Z dist/qingyu-X.Y.Z-macOS-arm64.zip --verify-tag --draft` 创建草稿，核对安装包后再发布。
 
 升级保留原设置和已选择的保存目录。外部脚本请使用 ~/Applications/轻屿.app 下的工具。设置中的「权限」可检查辅助功能、屏幕录制和 Chrome 自动化，检查不会发起授权。
 

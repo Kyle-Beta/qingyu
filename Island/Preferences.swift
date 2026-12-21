@@ -192,7 +192,7 @@ struct PreferencesView: View {
           updateResult = nil
           let installed = Self.version
           Task {
-            let result = await Task.detached { ReleaseUpdates.check(installed: installed) }.value
+            let result = await ReleaseUpdates.check(installed: installed)
             updateResult = result
             checkingUpdate = false
           }
@@ -206,13 +206,13 @@ struct PreferencesView: View {
         Link("发现新版 \(version)，查看并下载 ↗", destination: url)
       case .current:
         Text("当前已是最新版。").foregroundStyle(.secondary)
-      case .cliMissing:
-        Text("请先安装 GitHub CLI 并运行 gh auth login，或用浏览器打开发布页。")
+      case .rateLimited:
+        Text("GitHub 暂时限制了查询次数，请稍后重试或打开发布页。")
           .foregroundStyle(.secondary)
       case .incompatible:
         Text("发现新版，但暂时没有适用于这台 Mac 的安装包。").foregroundStyle(.secondary)
       case .unavailable:
-        Text("无法获取版本。请查看网络和 GitHub CLI 登录，或打开发布页重试。")
+        Text("无法获取版本。请检查网络，或打开发布页重试。")
           .foregroundStyle(.secondary)
       case nil:
         EmptyView()

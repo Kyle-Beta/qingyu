@@ -2,7 +2,7 @@ import Foundation
 
 @main
 enum ReleaseUpdateTests {
-  static func main() {
+  static func main() async {
     func release(_ tag: String, draft: Bool = false, prerelease: Bool = false,
                  arch: String = "arm64", state: String = "uploaded") -> Data {
       let version = tag.hasPrefix("v") ? String(tag.dropFirst()) : tag
@@ -25,9 +25,26 @@ enum ReleaseUpdateTests {
     check(release("v2.10.2", state: "starter"), .incompatible)
     check(release("v2.10.2"), .unavailable, installed: "")
     check(Data("not json".utf8), .unavailable)
+    func http(_ status: Int, url: URL = ReleaseUpdates.endpoint,
+              headers: [String: String] = [:]) -> ReleaseUpdates.Result {
+      ReleaseUpdates.interpret(release("v2.10.3"),
+        response: HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: headers)!,
+        installed: "2.10.2", architecture: "arm64")
+    }
+    let expected: ReleaseUpdates.Result = .available("2.10.3",
+      ReleaseUpdates.releases.appendingPathComponent("tag/v2.10.3"))
+    check(release("v2.10.3"), expected, installed: "2.10.2")
+    precondition(http(200) == expected)
+    precondition(http(404) == .unavailable)
+    precondition(http(403) == .unavailable)
+    precondition(http(403, headers: ["X-RateLimit-Remaining": "0"]) == .rateLimited)
+    precondition(http(429) == .rateLimited)
+    precondition(http(200, url: URL(string: "https://example.com")!) == .unavailable)
     if CommandLine.arguments.contains("--live") {
-      precondition(ReleaseUpdates.check(installed: "2.10.1") ==
-        .available("2.10.2", ReleaseUpdates.releases.appendingPathComponent("tag/v2.10.2")))
+      let result = await ReleaseUpdates.check(installed: "2.10.2")
+      precondition(result == expected, "Public update result: \(result)")
+      let current = await ReleaseUpdates.check(installed: "2.10.3")
+      precondition(current == .current)
     }
     print("Release update checks passed")
   }

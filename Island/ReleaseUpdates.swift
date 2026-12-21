@@ -2,6 +2,7 @@ import Foundation
 
 enum ReleaseUpdates {
   static let repository = "Kyle-Beta/qingyu"
+  static let endpoint = URL(string: "https://api.github.com/repos/\(repository)/releases/latest")!
   static let releases = URL(string: "https://github.com/\(repository)/releases")!
 
   struct Version: Comparable {
@@ -38,7 +39,7 @@ enum ReleaseUpdates {
   }
 
   enum Result: Equatable {
-    case current, available(String, URL), cliMissing, incompatible, unavailable
+    case current, available(String, URL), incompatible, rateLimited, unavailable
   }
 
   static func compare(_ data: Data, installed: String, architecture: String) -> Result {
@@ -53,36 +54,38 @@ enum ReleaseUpdates {
     return .available(remote.label, releases.appendingPathComponent("tag").appendingPathComponent(release.tag_name))
   }
 
-  static func check(installed: String) -> Result {
+  static func interpret(_ data: Data, response: HTTPURLResponse,
+                        installed: String, architecture: String) -> Result {
+    guard response.url == endpoint else { return .unavailable }
+    if response.statusCode == 429 ||
+       (response.statusCode == 403 && response.value(forHTTPHeaderField: "X-RateLimit-Remaining") == "0") {
+      return .rateLimited
+    }
+    guard response.statusCode == 200, data.count <= 1_048_576 else { return .unavailable }
+    return compare(data, installed: installed, architecture: architecture)
+  }
+
+  static func check(installed: String) async -> Result {
     #if arch(arm64)
     let architecture = "arm64"
     #else
     let architecture = "x86_64"
     #endif
-    guard let executable = ["/opt/homebrew/bin/gh", "/usr/local/bin/gh", "/opt/local/bin/gh"]
-      .first(where: { FileManager.default.isExecutableFile(atPath: $0) })
-    else { return .cliMissing }
-    let process = Process()
-    process.executableURL = URL(fileURLWithPath: executable)
-    process.arguments = ["api", "--hostname", "github.com", "repos/\(repository)/releases/latest"]
-    var environment = ProcessInfo.processInfo.environment
-    for key in ["GH_TOKEN", "GITHUB_TOKEN", "GH_HOST", "GH_CONFIG_DIR", "GH_DEBUG"] {
-      environment.removeValue(forKey: key)
+    let config = URLSessionConfiguration.ephemeral
+    config.timeoutIntervalForRequest = 12
+    config.timeoutIntervalForResource = 15
+    config.httpShouldSetCookies = false
+    config.urlCredentialStorage = nil
+    let session = URLSession(configuration: config)
+    defer { session.finishTasksAndInvalidate() }
+    var request = URLRequest(url: endpoint)
+    request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+    do {
+      let (data, response) = try await session.data(for: request)
+      guard let response = response as? HTTPURLResponse else { return .unavailable }
+      return interpret(data, response: response, installed: installed, architecture: architecture)
+    } catch {
+      return .unavailable
     }
-    environment["GH_PROMPT_DISABLED"] = "1"
-    process.environment = environment
-    // Do not request, read, store or show the login token; gh handles its own authentication.
-    let pipe = Pipe()
-    process.standardOutput = pipe
-    process.standardError = FileHandle.nullDevice
-    process.standardInput = FileHandle.nullDevice
-    do { try process.run() } catch { return .unavailable }
-    let timeout = DispatchWorkItem { if process.isRunning { process.terminate() } }
-    DispatchQueue.global().asyncAfter(deadline: .now() + 15, execute: timeout)
-    defer { timeout.cancel() }
-    let data = pipe.fileHandleForReading.readDataToEndOfFile()
-    process.waitUntilExit()
-    guard process.terminationStatus == 0 else { return .unavailable }
-    return compare(data, installed: installed, architecture: architecture)
   }
 }
