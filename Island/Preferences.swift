@@ -143,7 +143,11 @@ struct PreferencesView: View {
   var body: some View {
     VStack(spacing: 0) {
       HStack(spacing: 10) {
-        Image(nsImage: Self.icon).resizable().frame(width: 48, height: 48).accessibilityHidden(true)
+        Image(nsImage: Self.icon)
+          .resizable()
+          .frame(width: 48, height: 48)
+          .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+          .accessibilityHidden(true)
         VStack(alignment: .leading, spacing: 3) {
           Text(Self.name).font(.headline)
           if !Self.version.isEmpty {
