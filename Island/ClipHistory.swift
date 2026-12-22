@@ -75,6 +75,9 @@ struct ClipItem: Identifiable {
   fileprivate(set) var title: String
   fileprivate(set) var detail: String
   let searchable: String
+  // A repeat copy reuses the card ID but may come from a different app.
+  // Pinning and thumbnail updates preserve this revision.
+  let searchRevision = UUID()
   let date = Date()
   fileprivate(set) var pinned = false
   fileprivate(set) var thumbnail: NSImage?

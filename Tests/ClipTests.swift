@@ -366,13 +366,16 @@ struct ClipTests {
     history.clear()
     text("pinned")
     let pinned = history.items[0].id
+    let initialRevision = history.items[0].searchRevision
     history.togglePin(pinned)
+    precondition(history.items[0].searchRevision == initialRevision)
     for i in 0...55 { text("recent-\(i)") }
     precondition(history.items.count == 50)
     precondition(history.items[0].pinned && history.items[0].id == pinned)
     precondition(history.items[1].title == "recent-55")
     text("pinned")
     precondition(history.items.count == 50 && history.items[0].pinned)
+    precondition(history.items[0].id == pinned && history.items[0].searchRevision != initialRevision)
     let older = history.items[2].id
     history.togglePin(older)
     precondition(history.items[0].id == older && history.items[1].id == pinned)

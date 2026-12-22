@@ -39,13 +39,9 @@ struct ClipStrip: View {
     }
     .foregroundStyle(Color(nsColor: .labelColor))
     .tint(Mono.ink)
-    .onChange(of: state.focusToken, initial: true) { setSearch(open: false) }
-    .onChange(of: state.searchToken) { setSearch(open: true) }
-    .onChange(of: state.collapseSearchToken) { setSearch(open: false) }
-    .onChange(of: state.query) { _, query in
-      // Keep direct typing (including IME) working from the collapsed field.
-      if searching && !query.isEmpty { state.searchEditing = true }
-    }
+    // A delayed focus request must not reopen search after navigating or reopening the panel.
+    .onChange(of: state.focusToken, initial: true) { focusSearch() }
+    .onChange(of: state.searchToken) { focusSearch() }
     .onChange(of: state.creating) { naming = state.creating }
     .onChange(of: state.confirmingClear) {
       if !state.confirmingClear && !state.creating { searching = true }
@@ -212,6 +208,10 @@ struct ClipStrip: View {
 
   private func setSearch(open: Bool) {
     state.searchEditing = open
+    focusSearch()
+  }
+
+  private func focusSearch() {
     // Keep one field editor alive at all widths, so clicking search or typing
     // directly never replaces the editor or interrupts text composition.
     if !state.creating && !state.confirmingClear { searching = true }
@@ -234,6 +234,7 @@ struct ClipStrip: View {
       TextField("搜索内容或来源应用", text: $state.query)
         .textFieldStyle(.plain)
         .focused($searching)
+        .simultaneousGesture(TapGesture().onEnded { state.searchEditing = true })
         .frame(width: 166, alignment: .leading)
         .frame(width: open ? 166 : 1, alignment: .leading)
         .clipped()
@@ -467,13 +468,15 @@ private struct ClipCard: View {
       surface
       Canvas { context, size in
         let tile: CGFloat = 8
+        var checks = Path()
         for row in 0..<Int(ceil(size.height / tile)) {
           for column in 0..<Int(ceil(size.width / tile)) where (row + column).isMultiple(of: 2) {
             let cell = CGRect(x: CGFloat(column) * tile, y: CGFloat(row) * tile,
                               width: tile, height: tile)
-            context.fill(Path(cell), with: .color(Color.primary.opacity(0.055)))
+            checks.addRect(cell)
           }
         }
+        context.fill(checks, with: .color(Color.primary.opacity(0.055)))
       }.accessibilityHidden(true)
       if let image {
         Image(nsImage: image).resizable().interpolation(.high).scaledToFit()

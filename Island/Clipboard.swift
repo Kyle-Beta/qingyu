@@ -11,12 +11,23 @@ struct ClipGroup: Identifiable {
 @MainActor
 final class ClipState: ObservableObject {
   let history: ClipHistory
-  @Published private var entries: [ClipItem] = []
-  @Published var query = "" { didSet { clearSelection() } }
-  @Published var filter: ClipKind? { didSet { clearSelection() } }
-  @Published var groups: [ClipGroup] = []
-  @Published var group: UUID? { didSet { resetSelection() } }
-  @Published var pinnedOnly = false { didSet { resetSelection() } }
+  // Keyboard navigation and SwiftUI redraws share one search over the current history.
+  private var cachedResults: [ClipItem]?
+  private var searchMatches: [UUID: Bool] = [:]
+  private var rangeAnchor: UUID?
+  @Published private var entries: [ClipItem] = [] { didSet { cachedResults = nil } }
+  @Published var query = "" {
+    didSet {
+      if !query.isEmpty && !searchEditing { searchEditing = true }
+      cachedResults = nil
+      searchMatches.removeAll(keepingCapacity: true)
+      clearSelection()
+    }
+  }
+  @Published var filter: ClipKind? { didSet { cachedResults = nil; clearSelection() } }
+  @Published var groups: [ClipGroup] = [] { didSet { cachedResults = nil } }
+  @Published var group: UUID? { didSet { cachedResults = nil; resetSelection() } }
+  @Published var pinnedOnly = false { didSet { cachedResults = nil; resetSelection() } }
   @Published var creating = false
   @Published var groupName = ""
   @Published var confirmingClear = false
@@ -31,7 +42,6 @@ final class ClipState: ObservableObject {
   @Published var feedback = ""
   @Published var marked: [UUID] = []
   @Published var searchToken = 0
-  @Published var collapseSearchToken = 0
   @Published var searchEditing = false
   @Published var showNumbers = false
   var commit: ([ClipItem], Bool, Bool) -> Void = { _, _, _ in }
@@ -61,9 +71,16 @@ final class ClipState: ObservableObject {
     return endImagePreview() || waiting
   }
 
+  func cancelMultiSelection() {
+    rangeAnchor = nil
+    if !marked.isEmpty { marked.removeAll() }
+    if !feedback.isEmpty { feedback = "" }
+  }
+
   private func clearSelection() {
     pendingPreview = nil
-    marked.removeAll()
+    rangeAnchor = nil
+    if !marked.isEmpty { marked.removeAll() }
     resetSelection()
   }
 
@@ -73,7 +90,10 @@ final class ClipState: ObservableObject {
     let visible = filtered
     if !marked.isEmpty {
       let ids = Set(visible.map(\.id))
-      marked.removeAll { !ids.contains($0) }
+      if !marked.allSatisfy(ids.contains) {
+        rangeAnchor = nil
+        marked.removeAll { !ids.contains($0) }
+      }
     }
     if !visible.contains(where: { $0.id == selectedID }) { selectedID = visible.first?.id }
   }
@@ -88,6 +108,10 @@ final class ClipState: ObservableObject {
     updates = history.$items.sink { [weak self] items in
       guard let self else { return }
       self.entries = items
+      if !self.searchMatches.isEmpty {
+        let revisions = Set(items.map(\.searchRevision))
+        self.searchMatches = self.searchMatches.filter { revisions.contains($0.key) }
+      }
       let active = Set(items.map(\.id))
       for i in self.groups.indices where !self.groups[i].members.isSubset(of: active) {
         self.groups[i].members.formIntersection(active)
@@ -104,16 +128,27 @@ final class ClipState: ObservableObject {
     }
   }
 
+  private func matches(_ item: ClipItem, term: String) -> Bool {
+    if term.isEmpty { return true }
+    if let match = searchMatches[item.searchRevision] { return match }
+    let match = item.sourceName?.localizedStandardContains(term) == true
+      || item.searchable.localizedStandardContains(term)
+    searchMatches[item.searchRevision] = match
+    return match
+  }
+
   var filtered: [ClipItem] {
+    if let cachedResults { return cachedResults }
     let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
     if term.isEmpty && group == nil && !pinnedOnly && filter == nil { return entries }
     let members = groups.first { $0.id == group }?.members
-    return entries.filter {
+    let results = entries.filter {
       (!pinnedOnly || $0.pinned) && (members?.contains($0.id) ?? true)
         && (filter == nil || filter == $0.kind || (filter == .image && $0.hasImageCard))
-        && (term.isEmpty || $0.searchable.localizedStandardContains(term)
-          || $0.sourceName?.localizedStandardContains(term) == true)
+        && matches($0, term: term)
     }
+    cachedResults = results
+    return results
   }
 
   func showGroup(_ id: UUID? = nil, pins: Bool = false) {
@@ -144,11 +179,28 @@ final class ClipState: ObservableObject {
     groups.removeAll { $0.id == id }
   }
   func resetSelection() { selectedID = filtered.first?.id }
-  func shift(_ delta: Int) {
+  private func extendSelection(in list: [ClipItem], to end: Int) {
+    let anchor = rangeAnchor ?? selectedID
+    let start = list.firstIndex { $0.id == anchor } ?? end
+    rangeAnchor = list[start].id
+    let ids = list[min(start, end)...max(start, end)].map(\.id)
+    marked = start <= end ? ids : Array(ids.reversed())
+    selectedID = list[end].id
+  }
+
+  func shift(_ delta: Int, extending: Bool = false) {
     let list = filtered
     guard !list.isEmpty else { return }
     let index = list.firstIndex { $0.id == selectedID } ?? 0
-    selectedID = list[min(list.count - 1, max(0, index + delta))].id
+    let end = min(list.count - 1, max(0, index + delta))
+    if extending {
+      guard end != index else { return }
+      feedback = ""
+      extendSelection(in: list, to: end)
+    } else {
+      cancelMultiSelection()
+      if end != index { selectedID = list[end].id }
+    }
   }
   func select(_ index: Int? = nil, plain: Bool = false, copyOnly: Bool = false) {
     let list = filtered
@@ -178,15 +230,15 @@ final class ClipState: ObservableObject {
     searchEditing = false
     feedback = ""
     if modifiers.contains(.command) {
+      rangeAnchor = nil
       if let index = marked.firstIndex(of: item.id) {
         marked.remove(at: index)
       } else {
         marked.append(item.id)
       }
-    } else if modifiers.contains(.shift), let start = list.firstIndex(where: { $0.id == selectedID })
-    {
-      let range = list[min(start, end)...max(start, end)].map(\.id)
-      marked = start < end ? range : Array(range.reversed())
+    } else if modifiers.contains(.shift) {
+      extendSelection(in: list, to: end)
+      return
     } else {
       commit([item], false, false)
       return
@@ -203,6 +255,7 @@ final class ClipState: ObservableObject {
     let visible = filtered
     guard !visible.isEmpty else { return }
     _ = cancelPreview()
+    rangeAnchor = nil
     marked = visible.map(\.id)
     feedback = ""
   }
@@ -283,7 +336,7 @@ private final class ClipWindow: NSPanel {
         if state.creating { state.addGroup() }
         else if state.pendingDeletionCount > 0 && !event.isARepeat {
           state.confirmRemoval()
-          state.collapseSearchToken += 1
+          state.searchToken += 1
         }
         return true
       }
@@ -323,7 +376,7 @@ private final class ClipWindow: NSPanel {
       case 36, 76:
         if !event.isARepeat { state.select(plain: mods == .shift) }
         return true
-      case 49 where mods.isEmpty && state.query.isEmpty:
+      case 49 where mods.isEmpty && !editingSearch:
         guard let item = state.filtered.first(where: { $0.id == state.selectedID }),
           item.isImagePreview || item.isPreviewPending
         else { return false }
@@ -337,19 +390,21 @@ private final class ClipWindow: NSPanel {
         if state.cancelPreview() { return true }
         if state.searchEditing {
           state.searchEditing = false
-          state.collapseSearchToken += 1
+          state.searchToken += 1
+        } else if !state.marked.isEmpty {
+          state.cancelMultiSelection()
         } else {
           state.close()
         }
         return true
       case 123, 124, 125, 126:
-        if !mods.isEmpty { return false }
-        // Keep horizontal cursor movement native while editing a search.
+        // Leave native text selection and cursor movement to the field editor.
+        if editingSearch && mods == .shift { return false }
         if editingSearch, !state.query.isEmpty, event.keyCode == 123 || event.keyCode == 124 {
           return false
         }
         state.searchEditing = false
-        state.shift(event.keyCode == 123 || event.keyCode == 126 ? -1 : 1)
+        state.shift(event.keyCode == 123 || event.keyCode == 126 ? -1 : 1, extending: mods == .shift)
         return true
       default: break
       }

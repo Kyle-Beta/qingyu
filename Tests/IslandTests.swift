@@ -495,6 +495,12 @@ struct IslandTests {
     precondition(state.filtered.map(\.id) == [fileID, screenshotID])
     precondition(state.filtered[0].title == pictureURL.lastPathComponent)
     precondition(state.filtered.allSatisfy { $0.isImagePreview && $0.thumbnail != nil })
+    key(3, "f", .command)
+    key(49, " ")
+    precondition(clips.previewID == nil && state.query == " ")
+    state.query = ""
+    key(53, "")
+    precondition(clips.isVisible && !state.searchEditing)
     let beforePreview = pb.changeCount
     func previewHost(_ id: UUID) -> NSHostingView<ClipImagePreview> {
       guard let preview = strip.childWindows?.first(where: { $0.isVisible }),
@@ -637,6 +643,35 @@ struct IslandTests {
     clips.dismiss()
     history.clear()
     print("PASS · clipboard categories and RGB conversion on private pasteboard")
+    state.query = "检索"
+    precondition(state.filtered.isEmpty)
+    record("检索记录")
+    let match = history.items[0]
+    record("无关记录")
+    precondition(state.filtered.map(\.id) == [match.id])
+    state.filter = .link
+    precondition(state.filtered.isEmpty)
+    state.filter = .text
+    precondition(state.filtered.map(\.id) == [match.id])
+    state.groupName = "临时分组"
+    state.addGroup()
+    let groupID = state.group!
+    precondition(state.filtered.isEmpty)
+    state.toggleMembership(match, in: groupID)
+    precondition(state.filtered.map(\.id) == [match.id])
+    state.markAllVisible()
+    state.toggleMembership(match, in: groupID)
+    precondition(state.filtered.isEmpty && state.marked.isEmpty && state.selectedID == nil)
+    state.deleteGroup(groupID)
+    state.showGroup(pins: true)
+    precondition(state.filtered.isEmpty)
+    state.pin(match)
+    precondition(state.filtered.first?.pinned == true && state.selectedID == match.id)
+    state.pin(match)
+    precondition(state.filtered.isEmpty && state.selectedID == nil)
+    state.clear()
+    print("PASS · clipboard search refreshes on history, type, membership and pin changes")
+
     for i in 1...24 { record("横向浏览测试 \(i)") }
     clips.toggle()
     try await Task.sleep(nanoseconds: 300_000_000)
@@ -650,6 +685,22 @@ struct IslandTests {
     precondition(state.selectedID == state.filtered[1].id)
     state.query = ""
     precondition(state.selectedID == firstMatch)
+    let ids = state.filtered.map(\.id)
+    key(124, "", .shift)
+    key(125, "", .shift)
+    precondition(state.marked == Array(ids.prefix(3)) && state.selectedID == ids[2])
+    key(123, "", .shift)
+    precondition(state.marked == Array(ids.prefix(2)))
+    key(53, "")
+    precondition(state.marked.isEmpty && state.selectedID == ids[1] && clips.isVisible)
+    state.choose(state.filtered[4], modifiers: .shift)
+    state.choose(state.filtered[0], modifiers: .shift)
+    precondition(state.marked == [ids[1], ids[0]])
+    key(124, "")
+    precondition(state.marked.isEmpty && state.selectedID == ids[1])
+    key(123, "")
+    precondition(state.selectedID == firstMatch)
+    print("PASS · keyboard and mouse range selection, reversal, Escape and plain navigation")
     print("PASS · search cursor, vertical navigation and removal of hidden selections")
     for _ in 1...14 { key(124, "") }
     try await Task.sleep(nanoseconds: 450_000_000)
