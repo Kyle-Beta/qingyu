@@ -102,7 +102,16 @@ struct ClipStrip: View {
                 tab(group.name, symbol: "circle.fill", active: group.id == state.group,
                     tint: groupColors[index % groupColors.count]) {
                   state.showGroup(group.id)
-                }.contextMenu {
+                }.draggable("islet-group-" + group.id.uuidString)
+                  .dropDestination(for: String.self) { strings, _ in
+                    guard let value = strings.first, value.hasPrefix("islet-group-"),
+                          let from = state.groups.firstIndex(where: { "islet-group-" + $0.id.uuidString == value }),
+                          let to = state.groups.firstIndex(where: { $0.id == group.id }) else { return false }
+                    var groups = state.groups
+                    groups.insert(groups.remove(at: from), at: to)
+                    state.groups = groups
+                    return true
+                  }.contextMenu {
                   Button("移除分组，保留历史") { state.deleteGroup(group.id) }
                 }
               }
@@ -161,16 +170,21 @@ struct ClipStrip: View {
 
   private var typeFilter: some View {
     Menu {
-      Picker("筛选类型", selection: $state.filter) {
-        Text("全部类型").tag(nil as ClipKind?)
+      Picker("筛选类型", selection: Binding(get: { state.colorsOnly ? "颜色" : state.filter?.appearance.label ?? "全部类型" },
+        set: { label in
+          state.colorsOnly = label == "颜色"
+          state.filter = [ClipKind.text, .link, .image, .files].first { $0.appearance.label == label }
+        })) {
+        Text("全部类型").tag("全部类型")
+        Text("颜色").tag("颜色")
         ForEach([ClipKind.text, .link, .image, .files], id: \.self) { type in
-          Text(type.appearance.label).tag(Optional(type))
+          Text(type.appearance.label).tag(type.appearance.label)
         }
       }.pickerStyle(.inline)
     } label: {
       Image(systemName: "line.3.horizontal.decrease")
         .font(.system(size: 15, weight: .medium))
-        .foregroundStyle(state.filter == nil ? Color.secondary : Color.accentColor)
+        .foregroundStyle(state.filter == nil && !state.colorsOnly ? Color.secondary : Color.accentColor)
         .frame(width: 26, height: 30)
     }
     .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().tint(.primary)
@@ -183,6 +197,10 @@ struct ClipStrip: View {
       Divider()
     }
     Button(state.enabled ? "暂停记录" : "恢复记录") { state.toggleRecording() }
+    if state.enabled {
+      Button("暂停 10 分钟") { state.pause(600) }
+      Button("暂停 1 小时") { state.pause(3600) }
+    }
     Button("剪贴板设置…") { state.settings() }
     Button("清空全部历史…") { state.requestClear() }
     Button("关闭    Esc") { state.close() }
@@ -282,7 +300,7 @@ struct ClipStrip: View {
           Button("查看全部") { state.feedback = ""; state.showGroup() }
           Button("剪贴板设置") { state.settings() }
         }
-      } else if state.filter != nil || !state.query.isEmpty {
+      } else if state.filter != nil || state.colorsOnly || !state.query.isEmpty {
         Text("没有匹配的内容").font(.headline)
         Button("查看全部") { state.showGroup() }
       } else if state.group != nil {
@@ -295,7 +313,7 @@ struct ClipStrip: View {
         Button("恢复记录") { state.toggleRecording() }
       } else {
         Text("复制的内容会出现在这里").font(.system(size: 16, weight: .semibold))
-        Text("仅在本机内存保留，退出即清空").foregroundStyle(.secondary)
+        Text("最多保留 \(state.history.capacity) 条，可在剪贴板设置中管理备份").foregroundStyle(.secondary)
       }
     }.padding(.bottom, 34)
   }
@@ -408,7 +426,8 @@ private struct ClipCard: View {
             state.pin(item)
           } label: {
             Image(systemName: item.pinned ? "pin.fill" : "pin").frame(width: 24, height: 24)
-          }.help(pinTitle).accessibilityLabel(pinTitle)
+          }.help(item.pinned ? "拖动图钉到其他固定卡片排序，点按取消固定" : pinTitle)
+            .accessibilityLabel(pinTitle).draggable(item.id.uuidString)
         }
       }.foregroundStyle(.white).buttonStyle(.plain).font(.system(size: 12, weight: .medium))
         .padding(.vertical, 3).padding(.horizontal, hovered ? 5 : 0)
@@ -460,6 +479,10 @@ private struct ClipCard: View {
     }
     .shadow(color: .black.opacity(hovered ? 0.15 : 0.09), radius: hovered ? 5 : 3, y: 2)
     .onHover { hovered = $0 }
+    .dropDestination(for: String.self) { payloads, _ in
+      guard let id = payloads.first.flatMap(UUID.init(uuidString:)) else { return false }
+      return state.history.reorderPinned(id, before: item.id)
+    }
     .contextMenu { cardActions(pinTitle, shortcuts: true) }
   }
 

@@ -100,6 +100,13 @@ extension Model {
       return Entry(url, id: old.id)
     }
     if let image = capture.image, let target = changes[image] { capture.renamed(to: target) }
+    for key in Array(parked.keys) {
+      guard var group = parked[key] else { continue }
+      group.entries = group.entries.map { entry in
+        changes[entry.url].map { Entry($0, id: entry.id) } ?? entry
+      }
+      parked[key] = group
+    }
     entries = updated
     hoveredID = nil
   }
@@ -197,7 +204,7 @@ struct RenameEditor: View {
               Divider()
             }
           }
-        }.frame(height: 208).background(
+        }.scrollHint().frame(height: 208).background(
           Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 10))
         HStack {
           Text(saving ? "正在处理…" : message.isEmpty ? "共 \(urls.count) 项 · 改名后可在此撤销" : message)

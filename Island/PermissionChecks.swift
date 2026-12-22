@@ -20,7 +20,7 @@ struct PermissionChecks: View {
   var body: some View {
     Section {
       row("辅助功能", "自动粘贴到前台应用", accessibility ? "已允许" : "未允许", "Accessibility")
-      row("屏幕录制", "截取屏幕内容", screen ? "已允许" : "未允许", "ScreenCapture")
+      row("屏幕录制", "截图、录屏与系统声音", screen ? "已允许" : "未允许", "ScreenCapture")
       row("自动化", "复用 Chrome 已打开的标签页", chrome, "Automation")
     } header: {
       HStack {

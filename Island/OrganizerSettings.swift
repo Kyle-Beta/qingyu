@@ -182,7 +182,7 @@ private struct MovePreview: View {
             Text(move.destination).foregroundStyle(.secondary)
           }.lineLimit(1).help(move.target)
         }.toggleStyle(.checkbox)
-      }.frame(height: 210)
+      }.scrollHint().frame(height: 210)
       Text("只移动勾选项。重名、已变化或岛内使用中的文件会跳过。")
         .font(.callout).foregroundStyle(.secondary)
       HStack {

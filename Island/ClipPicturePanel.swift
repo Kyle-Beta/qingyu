@@ -58,6 +58,8 @@ final class ClipPicturePanel {
       width = min(display.visibleFrame.width - 32, 760)
       viewHeight = min(height, 480)
       let scroll = NSTextView.scrollableTextView()
+      scroll.hasVerticalScroller = false
+      scroll.hasHorizontalScroller = false
       scroll.frame = NSRect(x: 0, y: 0, width: width, height: viewHeight)
       guard let text = scroll.documentView as? NSTextView else { return }
       text.isEditable = false

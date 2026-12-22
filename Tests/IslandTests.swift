@@ -1,3 +1,4 @@
+import CryptoKit
 import SwiftUI
 import Vision
 
@@ -31,12 +32,102 @@ struct IslandTests {
       try bitmap.representation(using: .png, properties: [:])!.write(
         to: output.appendingPathComponent(name + ".png"))
     }
+    do {
+      let bounds = CGRect(x: 0, y: 0, width: 1440, height: 900)
+      let region = RecordingRegionPicker.selection(from: CGPoint(x: 295, y: 160),
+        to: CGPoint(x: 30, y: 20), in: bounds)
+      precondition(region == CGRect(x: 30, y: 20, width: 265, height: 140))
+      let clipped = RecordingRegionPicker.selection(from: CGPoint(x: 1200, y: 800),
+        to: CGPoint(x: 1600, y: 1100), in: bounds)
+      precondition(clipped == CGRect(x: 1200, y: 800, width: 240, height: 100))
+      precondition(RecordingRegionPicker.selection(from: .zero, to: CGPoint(x: 8, y: 50), in: bounds) == nil)
+      print("PASS · region recording reverse drag, screen bounds and small selection rejection")
+      let size = ScreenRecorder.dimensions(CGSize(width: 6016, height: 3384))
+      precondition(size.width == 4096 && size.height == 2304)
+      let portrait = ScreenRecorder.dimensions(CGSize(width: 1081, height: 1921))
+      precondition(portrait.width == 1080 && portrait.height == 1920)
+      let shelf = Model()
+      shelf.isChoosing = true
+      precondition(!ScreenRecorder.canImport(shelf))
+      shelf.isChoosing = false
+      let video = scratch.appendingPathComponent("录屏.mp4")
+      try Data().write(to: video)
+      shelf.showingLive = true
+      ScreenRecorder.deliver(video, to: shelf)
+      precondition(!shelf.showingLive && shelf.entries.last?.url == video)
+      precondition(shelf.selectedID == shelf.entries.last?.id)
+    }
     let area = view as! DropArea
     model.renaming = true
     precondition(desktop.applicationShouldTerminate(app) == .terminateCancel)
     precondition(model.organizer.processing())
     model.renaming = false
     let screen = NSScreen.main!
+    do {
+      let board = NSPasteboard.withUniqueName()
+      defer { board.releaseGlobally() }
+      let history = ClipHistory(board: board)
+      let state = ClipState(history)
+      history.capacity = 100
+      for i in 0..<105 {
+        board.clearContents()
+        board.setString(i == 104 ? "#11ff33" : "record-\(i)", forType: .string)
+        history.poll()
+      }
+      precondition(history.items.count == 100)
+      state.colorsOnly = true
+      precondition(state.filtered.count == 1)
+      state.colorsOnly = false
+      let pins = history.items.prefix(2).map(\.id)
+      pins.forEach { history.togglePin($0) }
+      precondition(history.reorderPinned(pins[0], before: pins[1]))
+      history.capacity = 50
+      precondition(history.items.count == 50 && history.items.first?.id == pins[0])
+      state.clean(Set(history.items.map(\.id)))
+      precondition(history.items.count == 2)
+      state.undoRemoval()
+      precondition(history.items.count == 50)
+      print("PASS · clip capacity, colors, pin sorting, protected cleanup and undo")
+    }
+    let suite = "Islet.tests." + UUID().uuidString
+    let defaults = UserDefaults(suiteName: suite)!
+    defer { defaults.removePersistentDomain(forName: suite) }
+    defaults.set(true, forKey: "manualOnly")
+    defaults.set(false, forKey: "motion")
+    var profile = SettingsStore.load(defaults)
+    precondition(!profile.automatic && !profile.motion)
+    precondition(profile.shortcuts.extra[.pinCapture]?.title == "⇧⌘X")
+    var customized = profile
+    customized.shortcuts.extra[.pinCapture] = nil
+    customized.shortcuts.panel = Shortcuts.pinKey
+    customized.save(defaults)
+    precondition(SettingsStore.load(defaults) == customized)
+    var legacy = try JSONSerialization.jsonObject(with: JSONEncoder().encode(customized)) as! [String: Any]
+    var keys = legacy["shortcuts"] as! [String: Any]
+    keys.removeValue(forKey: "hasPinPreference")
+    legacy["shortcuts"] = keys
+    let migrated = try SettingsStore.decode(JSONSerialization.data(withJSONObject: legacy))
+    precondition(migrated.shortcuts.panel == Shortcuts.pinKey && migrated.shortcuts.extra[.pinCapture] == nil)
+    profile.size = .roomy
+    profile.save(defaults)
+    precondition(SettingsStore.load(defaults) == profile)
+    profile.shortcuts.panel = profile.shortcuts.clipboard
+    let invalid = try JSONEncoder().encode(profile)
+    precondition((try? SettingsStore.decode(invalid)) == nil)
+    precondition((try? SettingsStore.decode(Data("{}".utf8))) == nil)
+    let button = NSRect(x: screen.visibleFrame.maxX - 42, y: screen.visibleFrame.maxY, width: 24, height: 22)
+    desktop.lastScreen = screen
+    desktop.menuAnchor = button
+    desktop.show(on: screen)
+    precondition(panel.frame == TopDropTarget.popup(button: button, visible: screen.visibleFrame, size: model.profile.size.size))
+    desktop.dismissPopup()
+    desktop.show(on: screen)
+    try await Task.sleep(for: .milliseconds(230))
+    precondition(panel.isVisible)
+    desktop.dismissPopup()
+    try await Task.sleep(for: .milliseconds(390))
+    precondition(!panel.isVisible && desktop.menuAnchor == nil)
+    print("PASS · profile migration, invalid import, popup reversal and dismissal")
     let top = NSPoint(x: screen.frame.midX, y: screen.frame.maxY - 3)
     // The foreground app can enter or leave full screen during this test run.
     // Check suppression when present, then exercise regular drag independently.
@@ -90,17 +181,21 @@ struct IslandTests {
     try await snap("welcome")
     let prefs = PreferencesState()
     let settingsView = NSHostingView(rootView: PreferencesView(model: model, state: prefs) {})
-    settingsView.frame = NSRect(x: 0, y: 0, width: 512, height: 442)
+    settingsView.frame = NSRect(x: 0, y: 0, width: 752, height: 568)
     let settingsWindow = NSWindow(contentRect: settingsView.frame, styleMask: [.titled], backing: .buffered, defer: false)
     settingsWindow.contentView = settingsView
-    prefs.pane = 2
+    for pane in [SettingsPane.general, .appearance, .shortcuts, .modes, .guide, .data] {
+      prefs.pane = pane
+      try await snap("settings-" + pane.rawValue, from: settingsView)
+    }
+    prefs.pane = .clipboard
     try await snap("privacy-settings", from: settingsView)
-    prefs.pane = 3
+    prefs.pane = .web
     try await snap("web-settings", from: settingsView)
-    prefs.pane = 4
+    prefs.pane = .organizer
     try await snap("organizer-settings", from: settingsView)
     precondition([nil, 0, -1744, -1743, -1].map(PermissionChecks.status) == ["Chrome 未运行", "已允许", "待授权", "未允许", "无法确认"])
-    prefs.pane = 5
+    prefs.pane = .permissions
     try await snap("permissions", from: settingsView)
     model.showingLive = true
     let soundProbe = IslandLive()
@@ -294,6 +389,24 @@ struct IslandTests {
     let fixture = model.scratch.appendingPathComponent("截图测试.png")
     try FileManager.default.createDirectory(at: model.scratch, withIntermediateDirectories: true)
     try FileManager.default.copyItem(at: output.appendingPathComponent("welcome.png"), to: fixture)
+    do {
+      let pins = model.capture.pictures
+      let board = NSPasteboard.withUniqueName()
+      defer { board.releaseGlobally() }
+      let image = NSImage(contentsOf: fixture)!
+      precondition(pins.pin(image) && pins.pin(image))
+      let first = pins.windows[0]
+      precondition(first.isVisible && first.level == .floating && pins.windows.count == 2)
+      let width = first.frame.width
+      first.resizeImage(on: screen, center: .zero, factor: 0.6)
+      precondition(first.frame.width < width && screen.visibleFrame.contains(first.frame))
+      precondition(first.copyImage(to: board) && NSImage(pasteboard: board) != nil)
+      first.close()
+      precondition(pins.windows.count == 1 && !first.isVisible)
+      pins.closeAll()
+      precondition(pins.windows.isEmpty)
+      print("PASS · two floating pictures, resize, copy to private pasteboard, close one and close all")
+    }
     model.capture.receive(fixture, model: model)
     precondition(model.capture.image == fixture, "OCR import failed")
     precondition(model.organizer.protectedPaths().contains(fixture.standardizedFileURL.path))
@@ -441,6 +554,7 @@ struct IslandTests {
     }
     // Reuse the rendered welcome panel as both a screenshot and a Finder-style file URL.
     let pictureData = try Data(contentsOf: output.appendingPathComponent("welcome.png"))
+    try await checkClipBackup(in: scratch, image: pictureData)
     let pictureURL = scratch.appendingPathComponent("轻屿面板.png")
     try pictureData.write(to: pictureURL)
     let picture = NSBitmapImageRep(data: pictureData)!
@@ -1070,6 +1184,33 @@ extension IslandTests {
     let pb = NSPasteboard.withUniqueName()
     defer { pb.releaseGlobally() }
     pb.setData(data, forType: .png)
+    do {
+      let groupDir = scratch.appendingPathComponent("test-groups")
+      let owner = Model()
+      owner.restoreShelf = true
+      let saved = ShelfRecovery(directory: groupDir)
+      saved.start(owner)
+      owner.add([note, missing])
+      owner.removeWithUndo([owner.entries[1].id])
+      owner.undoClear()
+      precondition(owner.files == [note, missing])
+      owner.draft = "项目草稿"
+      precondition(owner.accept(pb))
+      owner.switchGroup("空项目")
+      precondition(owner.files.isEmpty && owner.draft.isEmpty && saved.stop())
+      owner.discardClipboardFiles()
+      let reader = Model()
+      reader.restoreShelf = true
+      let loaded = ShelfRecovery(directory: groupDir)
+      loaded.start(reader)
+      precondition(reader.groupName == "空项目" && reader.entries.isEmpty)
+      reader.switchGroup("默认")
+      precondition(reader.files.count == 3 && reader.draft == "项目草稿")
+      let bytes = try Data(contentsOf: reader.files[2])
+      precondition(bytes == data && loaded.stop())
+      reader.discardClipboardFiles()
+      print("PASS · grouped shelf recovery, empty active group, temporary images and removal undo")
+    }
     let a = Model()
     a.restoreShelf = true
     let first = ShelfRecovery(directory: dir)
@@ -1243,5 +1384,92 @@ extension IslandTests {
     precondition(stale.error != nil && stale.moved.isEmpty)
     print("PASS · Pomodoro pause, resume, focus and break; rename preview, rollback, collision, stale input and undo")
     return files
+  }
+}
+
+extension IslandTests {
+  static func checkClipBackup(in scratch: URL, image: Data) async throws {
+    let directory = scratch.appendingPathComponent("ClipBackup")
+    let key = SymmetricKey(size: .bits256)
+    func store() -> ClipStore { ClipStore(directory: directory, key: { _ in key }) }
+    let board = NSPasteboard.withUniqueName()
+    defer { board.releaseGlobally() }
+    func fresh() -> ClipState { ClipState(ClipHistory(board: board)) }
+    let state = fresh()
+    let backup = ClipBackup(store: store())
+    var message = ""
+    backup.report = { message = $0 }
+    backup.start(state, enabled: true)
+    precondition(message.isEmpty && state.history.items.isEmpty)
+    let sample = "Islet-clipboard-backup-sample"
+    let html = Data("<strong>sample</strong>".utf8)
+    let rich = NSPasteboardItem()
+    rich.setString(sample, forType: .string)
+    rich.setData(html, forType: .html)
+    board.clearContents()
+    precondition(board.writeObjects([rich]))
+    state.history.poll()
+    let text = state.history.items[0]
+    state.pin(text)
+    board.clearContents()
+    precondition(board.setData(image, forType: .png))
+    state.history.poll()
+    let picture = state.history.items[1]
+    let url = scratch.appendingPathComponent("welcome.png")
+    board.clearContents()
+    precondition(board.writeObjects([url as NSURL]))
+    state.history.poll()
+    state.groupName = "Islet-secret-group"
+    state.addGroup()
+    let group = state.groups[0].id
+    state.toggleMembership(text, in: group)
+    state.toggleMembership(picture, in: group)
+    let positions = state.history.items.map(ClipPosition.init)
+    let generation = board.changeCount
+    let index = directory.appendingPathComponent("history.islet")
+    for _ in 0..<100 where !FileManager.default.fileExists(atPath: index.path) {
+      try await Task.sleep(for: .milliseconds(20))
+    }
+    precondition(FileManager.default.fileExists(atPath: index.path) && message.isEmpty)
+    let blob = directory.appendingPathComponent(text.searchRevision.uuidString + ".clip")
+    let before = try Data(contentsOf: blob)
+    backup.stop()
+    let after = try Data(contentsOf: blob)
+    precondition(before == after && before.range(of: Data(sample.utf8)) == nil)
+    let sealed = try Data(contentsOf: index)
+    precondition(sealed.range(of: Data(state.groups[0].name.utf8)) == nil)
+    let wrong = ClipBackup(store: ClipStore(directory: directory, key: { _ in SymmetricKey(size: .bits256) }))
+    wrong.report = { message = $0 }
+    let blocked = fresh()
+    wrong.start(blocked, enabled: true)
+    precondition(!message.isEmpty && blocked.history.items.isEmpty && !wrong.flush())
+    wrong.stop()
+    let untouched = try Data(contentsOf: index)
+    precondition(untouched == sealed)
+    let (valid, expiredGroups) = try store().load(lifetime: 600, now: .distantFuture)
+    precondition(valid.count == 1 && valid[0].0.id == text.id && expiredGroups[0].members == [text.id])
+    let restored = fresh()
+    let next = ClipBackup(store: store())
+    next.start(restored, enabled: true)
+    precondition(board.changeCount == generation)
+    precondition(restored.history.items.map(ClipPosition.init) == positions)
+    precondition(restored.groups == state.groups && restored.history.items[0].pinned)
+    let cards = restored.history.items
+    precondition(restored.history.write(cards[0]) && board.data(forType: .html) == html)
+    precondition(restored.history.write(cards[1]) && board.string(forType: .fileURL) == url.absoluteString)
+    precondition(restored.history.write(cards[2]) && board.data(forType: .png) == image)
+    restored.remove(cards[0])
+    precondition(next.flush() && !FileManager.default.fileExists(atPath: blob.path))
+    let (kept, groups) = try store().load(lifetime: 0)
+    precondition(kept.count == 2 && groups[0].members == [picture.id])
+    next.setEnabled(false)
+    precondition(!FileManager.default.fileExists(atPath: index.path) && restored.history.items.count == 2)
+    next.setEnabled(true)
+    precondition(next.flush())
+    restored.clear()
+    next.stop()
+    let files = try FileManager.default.contentsOfDirectory(atPath: directory.path)
+    precondition(files.isEmpty)
+    print("PASS · encrypted clipboard restart, private board, groups, pins, expiry, wrong key and cleanup")
   }
 }

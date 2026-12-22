@@ -32,20 +32,23 @@ struct LiveBoard: View {
   }
   var body: some View {
     VStack(spacing: 8) {
-      HStack(spacing: 6) {
-        stat("CPU", metrics.cpu, "cpu", Color(nsColor: .systemBlue))
-        stat("内存", metrics.memory, "memorychip", .purple).help("活跃、有线和压缩内存合计估算")
-        stat("网速", metrics.network, "network", .teal).frame(width: 145).help(
-          "以太网和 Wi-Fi 每秒收发量，K 为 KB，M 为 MB")
-        if metrics.battery == "—" {
-          stat("可用", metrics.space, "internaldrive", .green)
-        } else {
-          stat("电量", metrics.battery, "bolt.fill", .green)
+      if model.profile.metrics {
+        HStack(spacing: 6) {
+          stat("CPU", metrics.cpu, "cpu", Color(nsColor: .systemBlue))
+          stat("内存", metrics.memory, "memorychip", .purple).help("活跃、有线和压缩内存合计估算")
+          stat("网速", metrics.network, "network", .teal).frame(width: 145).help(
+            "以太网和 Wi-Fi 每秒收发量，K 为 KB，M 为 MB")
+          if metrics.battery == "—" {
+            stat("可用", metrics.space, "internaldrive", .green)
+          } else {
+            stat("电量", metrics.battery, "bolt.fill", .green)
+          }
         }
       }
-      PomodoroBar(clock: model.pomodoro)
+      if model.profile.timer || model.pomodoro.active { PomodoroBar(clock: model.pomodoro) }
       IslandJobsView(model: model, live: live)
-    }.task {
+    }.task(id: model.profile.metrics) {
+      guard model.profile.metrics else { return }
       metrics.sample()
       try? await Task.sleep(for: .milliseconds(350))
       while !Task.isCancelled {
@@ -55,4 +58,3 @@ struct LiveBoard: View {
     }
   }
 }
-

@@ -138,7 +138,10 @@ final class IslandLive: NSObject, ObservableObject {
   var changed = {}
   var playReminder: () -> Void = {}
   private var lastSound = -Double.infinity
-  func soundReminder() {
+  var allowSound: (String) -> Bool = { _ in true }
+  var acceptEvent: (Bool) -> Bool = { _ in true }
+  func soundReminder(_ source: String = "file") {
+    guard allowSound(source) else { return }
     let now = ProcessInfo.processInfo.systemUptime
     guard now - lastSound >= 1.5 else { return }
     lastSound = now
@@ -174,7 +177,7 @@ final class IslandLive: NSObject, ObservableObject {
     _ id: String, _ message: String, _ phase: Row.Phase,
     _ detail: String, _ origin: SessionLink?, page: URL? = nil
   ) {
-    if phase != .running { soundReminder() }
+    if phase != .running { soundReminder(id) }
     let item = Row(id: id, message: message, phase: phase, detail: detail, origin: origin, page: page)
     var next = rows.filter { $0.id != id }
     let i = next.firstIndex { $0.phase.rawValue >= phase.rawValue } ?? next.endIndex
@@ -224,6 +227,7 @@ final class IslandLive: NSObject, ObservableObject {
   @objc func receive(_ note: Notification) {
     guard let payload = note.object as? String, payload.utf8.count <= 256 else { return }
     if let event = IslandAI(payload: payload) {
+      guard acceptEvent(true) || event.kind == "resume" else { return }
       let key = event.key
       let detail = key == event.source ? "" : "#" + String(key.suffix(6))
       switch event.kind {
@@ -250,7 +254,7 @@ final class IslandLive: NSObject, ObservableObject {
     else { return }
     let name = String(fields[1].prefix(20))
     let key = "job.\(pid)"
-    if fields[2] == "start", jobs.count < 32 {
+    if fields[2] == "start", acceptEvent(false), jobs.count < 32 {
       missingPIDs.remove(pid)
       jobs[pid] = name
       put(key, name + " 运行中", .running, "PID \(pid)", SessionLink.ancestor(of: pid))

@@ -14,7 +14,18 @@ final class IslandCapture: ObservableObject {
   private var process: Process?
   private var recognition: Task<Void, Never>?
 
-  func start(_ model: Model) {
+  let pictures = PinnedPictures()
+
+  func pinClipboard(_ model: Model) {
+    guard let image = NSImage(pasteboard: .general), pictures.pin(image) else {
+      model.present()
+      model.error = "剪贴板中没有可贴出的图片。"
+      return
+    }
+    model.hide()
+  }
+
+  func start(_ model: Model, pin: Bool = false) {
     guard !selecting, !model.busy, !model.isChoosing, !model.sharing, !model.translating,
       model.archiveScreen == nil else { return }
     guard CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess() else {
@@ -29,12 +40,13 @@ final class IslandCapture: ObservableObject {
     let target = model.scratch.appendingPathComponent("截图-" + UUID().uuidString.prefix(8) + ".png")
     selection = Task { [weak model] in
       guard let model else { return }
+      var showPanel = true
       defer {
         process = nil
         selection = nil
         selecting = false
         model.isChoosing = false
-        if !Task.isCancelled { model.present() }
+        if showPanel && !Task.isCancelled { model.present() }
       }
       do {
         try await Task.sleep(for: .milliseconds(180))
@@ -62,7 +74,18 @@ final class IslandCapture: ObservableObject {
           CGImageSourceGetCount(source) > 0 else {
           try? FileManager.default.removeItem(at: target)
           if !CGPreflightScreenCaptureAccess() { model.error = "请允许Islet录制屏幕后再试。" }
+          else if pin && status == 1 { showPanel = false }
           else if status != 1 { model.error = "未能保存截图，请检查磁盘空间并松开 Control 键重试。" }
+          return
+        }
+        if pin {
+          defer { try? FileManager.default.removeItem(at: target) }
+          guard let data = try? Data(contentsOf: target), let image = NSImage(data: data),
+                pictures.pin(image) else {
+            model.error = "未能贴出截图，请重试。"
+            return
+          }
+          showPanel = false
           return
         }
         // Dismiss a previous export only on success, keeping its source entries.
@@ -149,6 +172,7 @@ final class IslandCapture: ObservableObject {
   }
 
   func stop() {
+    pictures.closeAll()
     selection?.cancel()
     if let process, process.isRunning { process.terminate() }
     resetOCR()
@@ -164,7 +188,12 @@ struct CaptureButton: View {
         .foregroundStyle(Color(nsColor: .labelColor))
         .frame(width: 28, height: 28).background(Color.primary.opacity(0.06), in: Circle())
     }.buttonStyle(.plain).accessibilityLabel("截图上岛")
-      .help("截图上岛 ⌃⌥S · 框选区域或按空格选择窗口，Esc 取消")
+      .contextMenu {
+        Button("截屏贴图") { capture.start(model, pin: true) }
+        Button("贴出剪贴板图片") { capture.pinClipboard(model) }
+        Button("关闭全部贴图") { capture.pictures.closeAll() }
+      }
+      .help("截图上岛 "+(model.captureKey ? model.profile.shortcuts.capture.title : "")+" · 框选区域或按空格选择窗口，Esc 取消 · 右键贴图")
       .disabled(capture.selecting || model.busy || model.outcome != nil || model.archiveScreen != nil)
   }
 }

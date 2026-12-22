@@ -4,6 +4,8 @@ import SwiftUI
 
 @MainActor
 final class Model: NSObject, ObservableObject, NSSharingServiceDelegate {
+  @Published var groupName = "默认"
+  @Published var parked: [String:ShelfGroup] = [:]
   @Published var archiveScreen: Action?
   @Published var settings = ArchiveSettings()
   @Published var query = ""
@@ -80,6 +82,50 @@ final class Model: NSObject, ObservableObject, NSSharingServiceDelegate {
     cancelling = false
   }
 
+  @Published var profile = SettingsStore.load() {
+    didSet { profile.save() }
+  }
+  @Published var quietApps = UserDefaults.standard.dictionary(forKey: "quietApps") as? [String:String] ?? [:] {
+    didSet { UserDefaults.standard.set(quietApps, forKey: "quietApps") }
+  }
+  @Published var fixedScreen = UserDefaults.standard.string(forKey: "fixedScreen") ?? "" {
+    didSet { UserDefaults.standard.set(fixedScreen, forKey: "fixedScreen") }
+  }
+  var quietApp: Bool { quietApps[NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? ""] != nil }
+  var quiet: Bool { profile.scene != .work || quietApp }
+  var allowBadge: Bool {
+    !quietApp && (profile.scene == .work || (profile.scene == .focus && live.attention != nil))
+  }
+  var preferredScreen: NSScreen? {
+    NSScreen.screens.first { $0.isletID == fixedScreen }
+  }
+  @Published var failedExtras = Set<ShortcutAction>()
+  @Published var recording: ShortcutAction?
+  @Published var shortcutMessage = ""
+  var hoverExpand: Bool {
+    get { profile.hoverExpand }
+    set { profile.hoverExpand = newValue }
+  }
+  var motion: Bool {
+    get { profile.motion }
+    set { profile.motion = newValue }
+  }
+  var removeAfterDrop: Bool {
+    get { profile.removeAfterDrop }
+    set { profile.removeAfterDrop = newValue }
+  }
+  var sensitivity: Int {
+    get { profile.sensitivity }
+    set { profile.sensitivity = newValue }
+  }
+  var shakeEnabled: Bool {
+    get { profile.shakeEnabled }
+    set { profile.shakeEnabled = newValue }
+  }
+  var automatic: Bool {
+    get { profile.automatic }
+    set { profile.automatic = newValue }
+  }
   @Published var systemScreenshots = !UserDefaults.standard.bool(forKey:"disableSystemScreenshots") {
     didSet { UserDefaults.standard.set(!systemScreenshots,forKey:"disableSystemScreenshots") }
   }
@@ -87,6 +133,7 @@ final class Model: NSObject, ObservableObject, NSSharingServiceDelegate {
     didSet { UserDefaults.standard.set(!avoidFullScreen,forKey:"showInFullScreen") }
   }
   let capture = IslandCapture()
+  let screenRecorder = ScreenRecorder()
   @Published var minimalCapsule = !UserDefaults.standard.bool(forKey: "alwaysShowShelf")
   @Published var badgeUntil: Date?
   @Published var captureKey = !UserDefaults.standard.bool(forKey: "disableCaptureKey")
@@ -97,28 +144,24 @@ final class Model: NSObject, ObservableObject, NSSharingServiceDelegate {
   {
     didSet { UserDefaults.standard.set(capsuleEnabled, forKey: "capsuleEnabled") }
   }
-  @Published var hoverExpand =
-    (UserDefaults.standard.object(forKey: "hoverExpand") as? Bool) ?? true
-  {
-    didSet { UserDefaults.standard.set(hoverExpand, forKey: "hoverExpand") }
-  }
-  @Published var motion = (UserDefaults.standard.object(forKey: "motion") as? Bool) ?? true {
-    didSet { UserDefaults.standard.set(motion, forKey: "motion") }
-  }
-  @Published var removeAfterDrop =
-    (UserDefaults.standard.object(forKey: "removeAfterDrop") as? Bool) ?? false
-  {
-    didSet { UserDefaults.standard.set(removeAfterDrop, forKey: "removeAfterDrop") }
-  }
   @Published var hotkeyEnabled =
     (UserDefaults.standard.object(forKey: "hotkeyEnabled") as? Bool) ?? true
   {
     didSet { UserDefaults.standard.set(hotkeyEnabled, forKey: "hotkeyEnabled") }
   }
-  @Published var sensitivity = (UserDefaults.standard.object(forKey: "sensitivity") as? Int) ?? 1 {
-    didSet { UserDefaults.standard.set(sensitivity, forKey: "sensitivity") }
+  weak var clipState: ClipState?
+  @Published var clipCapacity = [50,100,200,500].first { $0 == UserDefaults.standard.integer(forKey: "clipCapacity") } ?? 50 {
+    didSet { UserDefaults.standard.set(clipCapacity, forKey: "clipCapacity") }
   }
-
+  @Published var pausedUntil = UserDefaults.standard.object(forKey: "pauseUntil") as? Date {
+    didSet { UserDefaults.standard.set(pausedUntil, forKey: "pauseUntil") }
+  }
+  @Published var lastBackup: Date?
+  var backupNow: () -> Bool = { false }
+  @Published var backupClips = !UserDefaults.standard.bool(forKey: "disableClipboardBackup") {
+    didSet { UserDefaults.standard.set(!backupClips, forKey: "disableClipboardBackup") }
+  }
+  @Published var clipBackupError = ""
   @Published var clipLifetime = UserDefaults.standard.integer(forKey: "clipLifetime") {
     didSet { UserDefaults.standard.set(clipLifetime, forKey: "clipLifetime") }
   }
@@ -193,6 +236,18 @@ final class Model: NSObject, ObservableObject, NSSharingServiceDelegate {
     if outcome != nil { return 0 }
     return entries.firstIndex(where: { $0.id == (hoveredID ?? selectedID) }) ?? 0
   }
+  func removeWithUndo(_ ids: Set<UUID>) {
+    guard !busy, !ids.isEmpty else { return }
+    let removed = entries.enumerated().filter { ids.contains($0.element.id) }
+    guard !removed.isEmpty else { return }
+    finishClear()
+    removedIndices = removed.map(\.offset)
+    cleared = .files(removed.map(\.element), selectedID, capture.image)
+    clearNotice = "已移出 \(removed.count) 个文件"
+    clearDeadline = Date().addingTimeInterval(10)
+    remove(ids)
+    expireUndo()
+  }
   func remove(_ ids: Set<UUID>) {
     guard !busy else { return }
     closePreview()
@@ -212,7 +267,7 @@ final class Model: NSObject, ObservableObject, NSSharingServiceDelegate {
       refreshCapsule()
     } else {
       let sent = Set(urls)
-      remove(Set(entries.filter { sent.contains($0.url) }.map(\.id)))
+      removeWithUndo(Set(entries.filter { sent.contains($0.url) }.map(\.id)))
     }
   }
   func copyShelf() {
@@ -279,12 +334,6 @@ final class Model: NSObject, ObservableObject, NSSharingServiceDelegate {
   @Published var outputRoot: URL {
     didSet { UserDefaults.standard.set(outputRoot.path, forKey: "outputRoot") }
   }
-  @Published var shakeEnabled = !UserDefaults.standard.bool(forKey: "disableShake") {
-    didSet { UserDefaults.standard.set(!shakeEnabled, forKey: "disableShake") }
-  }
-  @Published var automatic = !UserDefaults.standard.bool(forKey: "manualOnly") {
-    didSet { UserDefaults.standard.set(!automatic, forKey: "manualOnly") }
-  }
   var active: Task<Void, Never>?
   var hide = {}
   var present = {}
@@ -327,8 +376,10 @@ final class Model: NSObject, ObservableObject, NSSharingServiceDelegate {
     case files([Entry], UUID?, URL?)
   }
   private var cleared: Cleared?
+  private var removedIndices: [Int]?
   var referencedFiles: [URL] {
     var urls = shelfURLs + (outcome?.files ?? [])
+    urls += parked.values.flatMap { $0.entries.map(\.url) }
     if case .files(let old, _, _) = cleared { urls += old.map(\.url) }
     return urls
   }
@@ -343,13 +394,14 @@ final class Model: NSObject, ObservableObject, NSSharingServiceDelegate {
     expiry?.cancel()
     expiry = nil
     if case let .files(old, _, _) = cleared {
-      let keep = Set(entries.map { $0.url.standardizedFileURL })
+      let keep = Set((entries + parked.values.flatMap(\.entries)).map { $0.url.standardizedFileURL })
       for entry in old where entry.url.deletingLastPathComponent().standardizedFileURL.path == scratch.standardizedFileURL.path
         && !keep.contains(entry.url.standardizedFileURL) {
         try? FileManager.default.removeItem(at: entry.url)
       }
     }
     cleared = nil
+    removedIndices = nil
     clearNotice = ""
   }
 
@@ -375,6 +427,10 @@ final class Model: NSObject, ObservableObject, NSSharingServiceDelegate {
       previews.removeAll()
       editing = !draft.isEmpty
     }
+    expireUndo()
+  }
+
+  private func expireUndo() {
     expiry = Task { [weak self] in
       do { try await Task.sleep(for: .seconds(10)) } catch { return }
       self?.finishClear()
@@ -385,6 +441,7 @@ final class Model: NSObject, ObservableObject, NSSharingServiceDelegate {
   func undoClear() {
     if cleared != nil && Date() >= clearDeadline { finishClear(); return }
     guard !busy, archiveScreen == nil, outcome == nil, let saved = cleared else { return }
+    let indices = removedIndices
     cleared = nil
     finishClear()
     closePreview()
@@ -394,7 +451,15 @@ final class Model: NSObject, ObservableObject, NSSharingServiceDelegate {
       editing = true
     case .files(let old, let selected, let image):
       let current = Set(entries.map { $0.url.standardizedFileURL })
-      entries.insert(contentsOf: old.filter { !current.contains($0.url.standardizedFileURL) }, at: 0)
+      if let indices {
+        var result = entries
+        for (index, item) in zip(indices, old) where !current.contains(item.url.standardizedFileURL) {
+          result.insert(item, at: min(index, result.count))
+        }
+        entries = result
+      } else {
+        entries.insert(contentsOf: old.filter { !current.contains($0.url.standardizedFileURL) }, at: 0)
+      }
       editing = false
       if let image, capture.image == nil { capture.receive(image, model: self, systemFile: true) }
       if let selected, entries.contains(where: { $0.id == selected }) { selectedID = selected }
@@ -416,7 +481,7 @@ final class Model: NSObject, ObservableObject, NSSharingServiceDelegate {
     error = ""
     outcome = nil
     badgeUntil = nil
-    discardClipboardFiles()
+    if parked.isEmpty { discardClipboardFiles() }
     refreshCapsule()
   }
   func discardClipboardFiles() {

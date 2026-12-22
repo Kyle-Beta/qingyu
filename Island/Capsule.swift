@@ -12,14 +12,14 @@ final class IslandHotkey {
   private let token: UInt32
   var pressed: () -> Void = {}
 
-  init(clipboard: Bool = false, capture: Bool = false) {
+  init(clipboard: Bool = false, capture: Bool = false, extra: UInt32? = nil) {
     precondition(!(clipboard && capture))
-    token = capture ? 3 : clipboard ? 2 : 1
+    token = extra ?? (capture ? 3 : clipboard ? 2 : 1)
     code = UInt32(capture ? kVK_ANSI_S : clipboard ? kVK_ANSI_V : kVK_ANSI_D)
     modifiers = UInt32(clipboard ? cmdKey | shiftKey : controlKey | optionKey)
   }
 
-  func register(_ enabled: Bool) -> Bool {
+  func register(_ enabled: Bool, shortcut: Shortcut? = nil) -> Bool {
     if let key {
       UnregisterEventHotKey(key)
       self.key = nil
@@ -51,7 +51,7 @@ final class IslandHotkey {
     }
     let id = EventHotKeyID(signature: signature, id: token)
     return RegisterEventHotKey(
-      code, modifiers, id, GetApplicationEventTarget(),
+      shortcut.map { UInt32($0.code) } ?? code, shortcut?.carbon ?? modifiers, id, GetApplicationEventTarget(),
       token == 2 ? UInt32(kEventHotKeyExclusive) : 0, &key)
       == noErr
   }
@@ -87,7 +87,8 @@ extension Model {
   }
 
   fileprivate var badgeSize: NSSize {
-    minimalCapsule ? NSSize(width: 154, height: 34) : NSSize(width: 174, height: 40)
+    NSSize(width: (minimalCapsule ? 154 : 174) + CGFloat(profile.badgeWidth),
+           height: (minimalCapsule ? 34 : 40) + CGFloat(profile.badgeHeight))
   }
 }
 
@@ -221,16 +222,16 @@ extension Desktop {
     animation.stiffness = 350
     animation.damping = 26
     animation.duration = min(0.38, animation.settlingDuration)
+    animation.speed = Float(model.profile.speed)
     layer.add(animation, forKey: "islandSpring")
   }
 
   func refreshBadge() {
     guard let capsule else { return }
     defer { setInteractionRate(fast: panel.isVisible || capsule.isVisible) }
-    guard !panel.isVisible, model.capsuleEnabled, !model.sharing, !model.capture.selecting,
+    guard !panel.isVisible, model.capsuleEnabled, model.allowBadge, !model.sharing, !model.capture.selecting,
       model.hasBadgeContent,
-      let display = lastScreen.flatMap({ screen in NSScreen.screens.first(where: { $0 == screen }) }
-      ) ?? NSScreen.main, !obscured(display)
+      let display = model.preferredScreen ?? NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) ?? lastScreen ?? NSScreen.main, !obscured(display)
     else {
       if capsule.isVisible { capsule.orderOut(nil) }
       return
@@ -238,7 +239,9 @@ extension Desktop {
     let top = display.frame.maxY
     let gap = max(display.safeAreaInsets.top, top - display.visibleFrame.maxY) + 6
     let size = model.badgeSize
-    let origin = NSPoint(x: floor(display.frame.midX - size.width / 2), y: top - gap - size.height)
+    let space = display.visibleFrame.width - size.width - 24
+    let x = display.visibleFrame.minX + 12 + space * CGFloat(model.profile.position + 100) / 200
+    let origin = NSPoint(x: floor(x), y: top - gap - size.height)
     if capsule.frame.size != size {
       capsule.setFrame(NSRect(origin: origin, size: size), display: true)
     } else {

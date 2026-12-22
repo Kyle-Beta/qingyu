@@ -229,15 +229,20 @@ final class DropArea: NSView {
   }
   init(model: Model, sensor: Bool = false) {
     self.model = model
-    let frame = NSRect(x: 0, y: 0, width: 490, height: 398)
+    let frame = NSRect(origin: .zero, size: model.cardSize)
     super.init(frame: frame)
     if !sensor {
       let hosting = NSHostingView(rootView: IslandView(model: model))
       hosting.sizingOptions = []
       // The SwiftUI panel owns its opaque shape. Leave the drag gap transparent.
-      hosting.frame = frame
-      hosting.autoresizingMask = []
-      addSubview(hosting)
+      // Animate a child layer, independent of AppKit's window backing and SwiftUI layout.
+      let card = NSView(frame: frame)
+      card.wantsLayer = true
+      card.autoresizingMask = []
+      hosting.frame = card.bounds
+      hosting.autoresizingMask = [.width, .height]
+      card.addSubview(hosting)
+      addSubview(card)
     }
     registerForDraggedTypes([.fileURL, .URL, .string] + Model.pasteImageFormats.map { $0.0 })
   }
@@ -250,9 +255,10 @@ final class DropArea: NSView {
       return
     }
     // Keep the gap above the visible card hit-testable during a drag.
-    if bounds.height > 398 {
+    let cardHeight = model.cardSize.height
+    if bounds.height > cardHeight {
       NSColor(white: 0, alpha: 0.01).setFill()
-      NSRect(x: 0, y: 398, width: bounds.width, height: bounds.height - 398).fill()
+      NSRect(x: 0, y: cardHeight, width: bounds.width, height: bounds.height - cardHeight).fill()
     }
   }
   private func acceptsDrag(_ sender: NSDraggingInfo) -> Bool {
@@ -311,15 +317,21 @@ final class Desktop: NSObject, NSApplicationDelegate {
   private var pendingUpdate: InstalledUpdate.Prepared?
   private var updateFailure: String?
   let hotkey = IslandHotkey()
+  let extras: [ShortcutAction:IslandHotkey] = [
+    .live: IslandHotkey(extra: 4), .pause: IslandHotkey(extra: 5),
+    .clear: IslandHotkey(extra: 6), .draft: IslandHotkey(extra: 7), .pinCapture: IslandHotkey(extra: 8)
+  ]
+  let clipboardHotkey = IslandHotkey(clipboard: true)
   let captureHotkey = IslandHotkey(capture: true)
   private var expiry: Task<Void, Never>?
   var recentShelf = false
   func revealBriefly() {
     guard model.minimalCapsule else { return }
-    model.badgeUntil = Date().addingTimeInterval(6)
+    let duration = model.profile.duration
+    model.badgeUntil = Date().addingTimeInterval(Double(duration))
     expiry?.cancel()
     expiry = Task { [weak self] in
-      do { try await Task.sleep(for: .seconds(6)) } catch { return }
+      do { try await Task.sleep(for: .seconds(duration)) } catch { return }
       guard let self else { return }
       self.model.badgeUntil = nil
       self.refreshBadge()
@@ -328,6 +340,8 @@ final class Desktop: NSObject, NSApplicationDelegate {
   lazy var clips = ClipboardController(model: model)
   var subscriptions = Set<AnyCancellable>()
   var status: NSStatusItem!
+  var menuAnchor: NSRect?
+  private var closing: UUID?
   var monitor: Any?
   var temporary = false
   var timer: Timer?
@@ -382,9 +396,10 @@ final class Desktop: NSObject, NSApplicationDelegate {
 
   func applicationWillFinishLaunching(_ notification: Notification) {
     panel = IslandPanel(
-      contentRect: NSRect(x: 0, y: 0, width: 490, height: 398),
+      contentRect: NSRect(origin: .zero, size: model.cardSize),
       styleMask: [.borderless], backing: .buffered, defer: false)
     panel.model = model
+    panel.animationBehavior = .none
     panel.isOpaque = false
     panel.backgroundColor = .clear
     panel.hasShadow = true
@@ -396,7 +411,18 @@ final class Desktop: NSObject, NSApplicationDelegate {
     area.didDrop = { [weak self] in self?.dropCommitted = true }
     panel.contentView = area
     panel.title = "Islet"
-    model.hide = { [weak self] in self?.hide() }
+    model.objectWillChange.receive(on: RunLoop.main).sink { [weak self] _ in
+      guard let self, self.panel.isVisible, !self.temporary, self.closing == nil,
+            self.panel.frame.size != self.model.cardSize, let display = self.panel.screen else { return }
+      let size = self.model.cardSize
+      self.panel.contentView?.subviews.first?.frame = NSRect(origin: .zero, size: size)
+      let frame = self.menuAnchor.map {
+        TopDropTarget.popup(button: $0, visible: display.visibleFrame, size: size)
+      } ?? TopDropTarget.panel(in: display.frame, visible: display.visibleFrame,
+                               safeTop: display.safeAreaInsets.top, dragging: false, size: size)
+      self.panel.setFrame(frame, display: true)
+    }.store(in: &subscriptions)
+    model.hide = { [weak self] in self?.dismissPopup() }
     model.present = { [weak self] in self?.show() }
     model.openHistory = { [weak self] in
       guard let self, !self.model.isChoosing, !self.model.sharing else { return }
@@ -420,11 +446,13 @@ final class Desktop: NSObject, NSApplicationDelegate {
     }
     model.failureReady = { [weak self] in
       guard let self else { return }
+      if self.model.quiet && !self.panel.isVisible { return }
       if let screen = self.lastScreen ?? NSScreen.main, self.obscured(screen) { return }
       self.show()
     }
     model.resultReady = { [weak self] in
       guard let self else { return }
+      if self.model.quiet && !self.panel.isVisible { return }
       if let screen = self.lastScreen ?? NSScreen.main, self.obscured(screen) { return }
       self.recentShelf = self.panel.isVisible
       if !self.panel.isVisible && self.model.capsuleEnabled {
@@ -458,8 +486,19 @@ final class Desktop: NSObject, NSApplicationDelegate {
       self.refreshBadge()
     }
     let soundEnabled = { UserDefaults.standard.object(forKey: "reminderSound") as? Bool ?? true }
-    model.pomodoro.playBeep = {
-      guard soundEnabled() else { return }
+    model.live.acceptEvent = { [weak model] ai in
+      guard let model else { return false }
+      return ai ? model.profile.ai : model.profile.terminal
+    }
+    model.live.allowSound = { [weak model] id in
+      guard let model, !model.quiet else { return false }
+      if id.hasPrefix("web.") { return model.profile.webSound }
+      if id.hasPrefix("job.") { return model.profile.taskSound }
+      if id.hasPrefix("codex") || id.hasPrefix("claude") { return model.profile.aiSound }
+      return model.profile.fileSound
+    }
+    model.pomodoro.playBeep = { [weak model] in
+      guard let model, !model.quiet, model.profile.timerSound, soundEnabled() else { return }
       guard let tone = NSSound(named: "Tink") else { NSSound.beep(); return }
       tone.stop()
       tone.play()
@@ -482,6 +521,11 @@ final class Desktop: NSObject, NSApplicationDelegate {
       model?.live.organizationNotice(message, failed: failed)
     }
     installBadge()
+    model.$profile.map(\.theme).removeDuplicates().sink { theme in
+      NSApp.appearance = theme == .system ? nil : NSAppearance(named: theme == .light ? .aqua : .darkAqua)
+    }.store(in: &subscriptions)
+    model.$profile.combineLatest(model.$quietApps, model.$fixedScreen).dropFirst()
+      .receive(on: RunLoop.main).sink { [weak self] _ in self?.refreshBadge() }.store(in: &subscriptions)
     #if !INTEGRATION
     model.organizer.resume()
     if UserDefaults.standard.bool(forKey: "webAlertsEnabled") { model.live.webAlerts.start() }
@@ -528,18 +572,43 @@ final class Desktop: NSObject, NSApplicationDelegate {
     screenEvents.start(self)
     clips.start()
     captureHotkey.pressed = { [weak self] in self?.takeScreenshot() }
-    model.$captureKey.sink { [weak self] enabled in
-      guard let self else { return }
-      self.model.captureKeyFailed = !self.captureHotkey.register(enabled)
-    }.store(in: &subscriptions)
+    clipboardHotkey.pressed = { [weak self] in self?.model.openHistory() }
     hotkey.pressed = { [weak self] in
       guard let self, !self.model.isChoosing else { return }
-      if self.panel.isVisible && self.panel.isKeyWindow { self.hide() } else { self.openPanel() }
+      if self.panel.isVisible && self.panel.isKeyWindow && self.closing == nil { self.dismissPopup() } else { self.openPanel() }
     }
-    model.$hotkeyEnabled.sink { [weak self] enabled in
-      guard let self else { return }
-      self.model.hotkeyFailed = !self.hotkey.register(enabled)
-    }.store(in: &subscriptions)
+    extras[.pinCapture]?.pressed = { [weak self] in self?.pinScreenshot() }
+    extras[.live]?.pressed = { [weak self] in self?.show(); self?.model.showingLive = true }
+    extras[.pause]?.pressed = { [weak self] in self?.clips.state.toggleRecording() }
+    extras[.draft]?.pressed = { [weak self] in
+      guard let self, !self.model.busy, self.model.archiveScreen == nil, self.model.outcome == nil else { return }
+      self.show()
+      self.model.showingLive = false
+      self.model.editing = true
+    }
+    extras[.clear]?.pressed = { [weak self] in
+      guard let self, self.model.canClearPage, self.model.archiveScreen == nil, self.model.outcome == nil else { return }
+      self.show()
+      self.model.showingLive = false
+      self.model.clearPage()
+    }
+    let enabled = model.$hotkeyEnabled.combineLatest(model.$clipHotkey, model.$captureKey)
+    enabled.combineLatest(model.$profile.map(\.shortcuts).removeDuplicates(), model.$recording)
+      .sink { [weak self] flags, keys, recording in
+        guard let self else { return }
+        // Release all three first so importing a permutation cannot collide with an old binding.
+        for listener in [self.hotkey, self.clipboardHotkey, self.captureHotkey] + Array(self.extras.values) {
+          _ = listener.register(false)
+        }
+        guard recording == nil else { return }
+        self.model.failedExtras = []
+        for (action, listener) in self.extras {
+          if let key = keys.extra[action], !listener.register(true, shortcut: key) { self.model.failedExtras.insert(action) }
+        }
+        self.model.hotkeyFailed = !self.hotkey.register(flags.0, shortcut: keys.panel)
+        self.model.clipKeyFailed = !self.clipboardHotkey.register(flags.1, shortcut: keys.clipboard)
+        self.model.captureKeyFailed = !self.captureHotkey.register(flags.2, shortcut: keys.capture)
+      }.store(in: &subscriptions)
     model.$capsuleEnabled.receive(on: RunLoop.main).sink { [weak self] _ in self?.refreshBadge() }
       .store(in: &subscriptions)
     status = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
@@ -553,17 +622,30 @@ final class Desktop: NSObject, NSApplicationDelegate {
     localInput = NSEvent.addLocalMonitorForEvents(matching: [
       .leftMouseDown, .rightMouseDown, .keyDown, .scrollWheel,
     ]) { [weak self] event in
-      if event.type == .keyDown, event.keyCode == 9,
-        event.modifierFlags.intersection([.command, .control, .shift, .option]) == [
-          .command, .shift,
-        ],
-        let self, self.model.clipHotkey
-      {
+      if event.type == .keyDown, let model = self?.model, let action = model.recording {
+        if event.keyCode == 53 { model.recording = nil; return nil }
+        var keys = model.profile.shortcuts
+        keys[action] = Shortcut(event)
+        guard keys.valid else {
+          model.shortcutMessage = "请用不重复的组合键，包含至少两个修饰键（含 ⌘ 或 ⌃）和一个字母或数字。"
+          return nil
+        }
+        model.profile.shortcuts = keys
+        model.recording = nil
+        model.shortcutMessage = ""
+        return nil
+      }
+      if event.type == .keyDown, let self, self.model.clipHotkey,
+         Shortcut(event) == self.model.profile.shortcuts.clipboard {
         if !event.isARepeat { self.model.openHistory() }
         return nil
       }
       if event.type == .leftMouseDown || event.type == .rightMouseDown {
         self?.clips.dismissIfOutside(event.window)
+        if let self, self.menuAnchor != nil, event.window !== self.panel,
+           event.window !== self.status.button?.window, event.window?.parent !== self.panel,
+           event.window?.level == .normal, !self.model.pinned, !self.model.isChoosing,
+           !self.model.translating, !self.model.sharing { self.dismissPopup() }
       }
       if event.window === self?.panel {
         self?.foldResultAt = nil
@@ -575,6 +657,8 @@ final class Desktop: NSObject, NSApplicationDelegate {
     monitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) {
       [weak self] event in
       guard let self, !self.clips.containsClick(at: NSEvent.mouseLocation) else { return }
+      if self.menuAnchor?.contains(NSEvent.mouseLocation) == true ||
+          (self.panel.isVisible && self.panel.frame.contains(NSEvent.mouseLocation)) { return }
       self.clips.dismiss()
       if event.type == .leftMouseDown {
         self.beginTracking()
@@ -582,10 +666,17 @@ final class Desktop: NSObject, NSApplicationDelegate {
       guard !self.model.pinned, !self.model.isChoosing, !self.model.translating,
         !self.temporary, self.panel.isVisible
       else { return }
-      self.hide()
+      self.dismissPopup()
     }
     setInteractionRate(fast: false)
+    #if !INTEGRATION
+    if !UserDefaults.standard.bool(forKey: "didShowIsletGuide") && model.empty && !panel.isVisible {
+      UserDefaults.standard.set(true, forKey: "didShowIsletGuide")
+      preferences.show(guide: true)
+    } else { openPanel() }
+    #else
     openPanel()
+    #endif
     #if !INTEGRATION
     InstalledUpdate.acknowledgeLaunch(CommandLine.arguments, current: Bundle.main.bundleURL)
     #endif
@@ -671,7 +762,7 @@ final class Desktop: NSObject, NSApplicationDelegate {
   func armSensors() {
     guard sensors.isEmpty else { return }
     for screen in NSScreen.screens where !obscured(screen) {
-      let frame = TopDropTarget.strip(in: screen.frame)
+      let frame = TopDropTarget.strip(in: screen.frame, size: model.cardSize)
       let sensor = makeReceiver(frame, compact: false) { [weak self] in
         guard let self, !self.dropCommitted else { return }
         self.reveal(on: screen)
@@ -740,7 +831,7 @@ final class Desktop: NSObject, NSApplicationDelegate {
   func updateDrag(down: Bool, point: NSPoint) {
     if down {
       if panel.isVisible && !temporary && panel.frame.contains(point) { return }
-      if let screen = NSScreen.screens.first(where: { TopDropTarget.contains(point, in: $0.frame) }) {
+      if let screen = NSScreen.screens.first(where: { TopDropTarget.contains(point, in: $0.frame, size: model.cardSize) }) {
         reveal(on: screen)
       } else if temporary && panel.frame.contains(point) {
         mostRecentTrigger = Date()
@@ -753,12 +844,18 @@ final class Desktop: NSObject, NSApplicationDelegate {
     }
   }
 
-  func show(on screen: NSScreen? = nil, forDrop: Bool = false, peek: Bool = false) {
+  func show(on screen: NSScreen? = nil, forDrop: Bool = false, peek: Bool = false, reanchor: Bool = false) {
     guard
-      let display = screen ?? NSScreen.screens.first(where: {
+      let display = screen ?? model.preferredScreen ?? NSScreen.screens.first(where: {
         $0.frame.contains(NSEvent.mouseLocation)
       }) ?? NSScreen.main
     else { return }
+    let reversing = closing != nil
+    closing = nil
+    if forDrop || peek || display != lastScreen {
+      if menuAnchor != nil { setMenuExpanded(false) }
+      menuAnchor = nil
+    }
     if forDrop { model.showingLive = false }
     else if !panel.isVisible && model.badgeShowsLive && (!recentShelf || model.showsClock) && !model.capture.selecting {
       model.showingLive = true
@@ -775,10 +872,22 @@ final class Desktop: NSObject, NSApplicationDelegate {
     temporary = forDrop
     panel.level =
       forDrop ? NSWindow.Level(rawValue: NSWindow.Level.mainMenu.rawValue + 1) : .floating
-    let frame = TopDropTarget.panel(
+    let size = model.cardSize
+    panel.contentView?.subviews.first?.frame = NSRect(origin: .zero, size: size)
+    let frame = menuAnchor.map {
+      TopDropTarget.popup(button: $0, visible: display.visibleFrame, size: size)
+    } ?? TopDropTarget.panel(
       in: display.frame, visible: display.visibleFrame,
-      safeTop: display.safeAreaInsets.top, dragging: forDrop)
+      safeTop: display.safeAreaInsets.top, dragging: forDrop, size: size)
     panel.setFrame(frame, display: true)
+    if forDrop {
+      cardLayer?.removeAnimation(forKey: "popup")
+    } else if opening || reversing || reanchor {
+      panel.contentView?.layoutSubtreeIfNeeded()
+      panel.displayIfNeeded()
+      if menuAnchor != nil { setMenuExpanded(true) }
+      if !animatePopup(opening: true) { cardLayer?.removeAnimation(forKey: "popup") }
+    }
     if forDrop || peek {
       panel.orderFrontRegardless()
     } else {
@@ -786,9 +895,90 @@ final class Desktop: NSObject, NSApplicationDelegate {
       panel.makeKeyAndOrderFront(nil)
     }
     setInteractionRate(fast: true)
-    if opening { bounce(panel, from: 0.92) }
   }
+
+  private let menuIcon = MenuIconTransition()
+
+  private func setMenuExpanded(_ expanded: Bool) {
+    guard let button = status?.button else { return }
+    menuIcon.update(button, expanded: expanded, motion: model.motion, speed: model.profile.speed)
+  }
+
+  private var cardLayer: CALayer? { panel.contentView?.subviews.first?.layer }
+  private let closeDuration = 0.16
+
+  private func animatePopup(opening: Bool) -> Bool {
+    guard model.motion, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
+          let layer = cardLayer else { return false }
+    let bounds = layer.bounds
+    let anchorX = (menuAnchor?.midX ?? panel.frame.midX) - panel.frame.minX
+    let x = anchorX - bounds.width * layer.anchorPoint.x
+    let y = bounds.height * (1 - layer.anchorPoint.y)
+    let anchored = menuAnchor != nil
+    let current = layer.animation(forKey: "popup") == nil ? nil : layer.presentation()
+    let duration = anchored ? (opening ? 0.48 : 0.24) : (opening ? 0.34 : closeDuration)
+    let zoom = CAKeyframeAnimation(keyPath: "transform")
+    let small: CGFloat = anchored ? 0.08 : 0.58
+    let start = current?.transform.m11 ?? (opening ? small : 1)
+    let end: CGFloat = opening ? 1 : small
+    let samples: [CGFloat]
+    if anchored {
+      // Progress sampled from the menu recording, at 1/30 s intervals on opening
+      // and 1/60 s on dismissal. Keep the top edge stationary through the full turn.
+      samples = opening
+        ? [0, 0.28, 0.50, 0.66, 0.76, 0.84, 0.89, 0.93, 0.955, 0.971, 0.983, 0.991, 0.996, 0.999, 1]
+        : [0, 0.16, 0.30, 0.42, 0.53, 0.61, 0.69, 0.76, 0.82, 0.87, 0.91, 0.94, 0.97, 0.99, 1]
+    } else {
+      samples = [0, 1]
+      zoom.timingFunctions = [opening ? CAMediaTimingFunction(controlPoints: 0.19, 0.82, 0.24, 1)
+        : CAMediaTimingFunction(controlPoints: 0.45, 0, 0.82, 0.52)]
+    }
+    zoom.values = samples.map { progress -> NSValue in
+      let scale = start + (end - start) * progress
+      let offset = anchored ? 0 : (1 - scale) * 10 / (1 - small)
+      let translation = CATransform3DMakeTranslation(x * (1 - scale), y * (1 - scale) + offset, 0)
+      return NSValue(caTransform3D: CATransform3DScale(translation, scale, scale, 1))
+    }
+    zoom.duration = duration
+    let fade = CABasicAnimation(keyPath: "opacity")
+    fade.fromValue = current?.opacity ?? (opening ? 0 : 1)
+    fade.toValue = opening ? 1 : 0
+    fade.duration = opening ? (anchored ? 0.12 : 0.15) : duration
+    fade.timingFunction = CAMediaTimingFunction(name: opening ? .easeOut : .easeIn)
+    let group = CAAnimationGroup()
+    group.animations = [zoom, fade]
+    group.speed = Float(model.profile.speed)
+    group.duration = zoom.duration
+    group.isRemovedOnCompletion = opening
+    group.fillMode = .both
+    layer.add(group, forKey: "popup")
+    return true
+  }
+
+  func dismissPopup() {
+    guard closing == nil else { return }
+    guard panel.isVisible, !temporary, !model.capture.selecting, !model.sharing else { hide(); return }
+    if menuAnchor != nil { setMenuExpanded(false) }
+    let token = UUID()
+    closing = token
+    CATransaction.begin()
+    CATransaction.setCompletionBlock { [weak self] in
+      Task { @MainActor in
+        guard let self, self.closing == token else { return }
+        self.hide()
+      }
+    }
+    let animated = animatePopup(opening: false)
+    CATransaction.commit()
+    if !animated { hide() }
+  }
+
   func hide() {
+    closing = nil
+    menuAnchor = nil
+    setMenuExpanded(false)
+    panel.orderOut(nil)
+    cardLayer?.removeAnimation(forKey: "popup")
     if model.fileSearch != nil { model.fileSearch = nil }
     foldResultAt = nil
     foldAfterDrop = false
@@ -798,7 +988,6 @@ final class Desktop: NSObject, NSApplicationDelegate {
     model.hover = false
     model.showingLive = false
     temporary = false
-    panel.orderOut(nil)
     screenEvents.drain()
     if recentShelf && !model.capture.selecting && !model.busy {
       if !model.files.isEmpty || !model.draft.isEmpty { revealBriefly() }
@@ -808,7 +997,9 @@ final class Desktop: NSObject, NSApplicationDelegate {
   }
 
   func applicationDidChangeScreenParameters(_ notification: Notification) {
-    if panel?.isVisible == true && !temporary {
+    if menuAnchor != nil {
+      hide()
+    } else if panel?.isVisible == true && !temporary {
       show(on: panel.screen, peek: peeking)
     } else {
       refreshBadge()
@@ -818,23 +1009,75 @@ final class Desktop: NSObject, NSApplicationDelegate {
   @objc func toggle() {
     if NSApp.currentEvent?.type == .rightMouseUp {
       let menu = NSMenu()
+      let recordingItem: (String, Selector?)
+      switch model.screenRecorder.phase {
+      case .idle: recordingItem = ("录屏（静音）", nil)
+      case .starting: recordingItem = ("正在启动录屏…", nil)
+      case .recording: recordingItem = ("停止录屏并保存", #selector(stopRecording))
+      case .saving: recordingItem = ("正在保存录屏…", nil)
+      }
       for (title, action) in [
         ("打开Islet", #selector(openPanel)), ("剪贴板历史", #selector(openClips)),
-        ("截图上岛", #selector(takeScreenshot)), ("选择文件…", #selector(pickFiles)),
+        ("截图上岛", #selector(takeScreenshot)), ("截屏贴图", #selector(pinScreenshot)),
+        ("贴出剪贴板图片", #selector(pinClipboard)),
+        ("关闭全部贴图", #selector(closePictures)),
+        recordingItem,
+        ("选择文件…", #selector(pickFiles)),
         ("设置…", #selector(settings)), ("退出", #selector(quit)),
       ] {
         let item = menu.addItem(withTitle: title, action: action, keyEquivalent: "")
         item.target = self
+        if title == recordingItem.0, model.screenRecorder.phase == .idle {
+          let modes = NSMenu()
+          for mode in ScreenRecorder.Mode.allCases {
+            let choice = modes.addItem(withTitle: mode.rawValue, action: #selector(startRecording(_:)), keyEquivalent: "")
+            choice.representedObject = mode
+            choice.target = self
+          }
+          item.submenu = modes
+        }
       }
       status.menu = menu
       status.button?.performClick(nil)
       status.menu = nil
+    } else if let button = status?.button, let window = button.window,
+              let screen = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) ?? window.screen {
+      lastScreen = screen
+      let rect = window.convertToScreen(button.convert(button.bounds, to: nil))
+      // macOS can mirror a status item on another display.
+      let anchor = rect.intersects(screen.frame) ? rect : NSRect(
+        x: NSEvent.mouseLocation.x - rect.width / 2, y: screen.frame.maxY - rect.height,
+        width: rect.width, height: rect.height)
+      if panel.isVisible && closing == nil && menuAnchor?.intersects(anchor) == true {
+        dismissPopup()
+        return
+      }
+      menuAnchor = anchor
+      if !panel.isVisible && model.archiveScreen == nil && !model.capture.selecting {
+        model.showingLive = true
+      }
+      show(on: screen, reanchor: true)
     } else if panel.isVisible {
-      hide()
+      dismissPopup()
     } else {
       openPanel()
     }
   }
+
+  @objc func startRecording(_ sender: NSMenuItem) {
+    guard let mode = sender.representedObject as? ScreenRecorder.Mode else { return }
+    clips.dismiss()
+    model.screenRecorder.start(model, mode: mode, audio: false)
+  }
+
+  @objc func stopRecording() { model.screenRecorder.stop() }
+
+  @objc func pinScreenshot() {
+    clips.dismiss()
+    model.capture.start(model, pin: true)
+  }
+  @objc func pinClipboard() { model.capture.pinClipboard(model) }
+  @objc func closePictures() { model.capture.pictures.closeAll() }
 
   @objc func takeScreenshot() {
     guard !model.isChoosing, !model.busy, !model.sharing, !model.translating else { return }
@@ -843,7 +1086,7 @@ final class Desktop: NSObject, NSApplicationDelegate {
     guard model.archiveScreen == nil else {
       show()
       model.showingLive = false
-      model.error = "请先返回暂存，再按 ⌃⌥S 截图。"
+      model.error = "请先返回暂存，再使用截图功能。"
       return
     }
     model.capture.start(model)
@@ -874,10 +1117,10 @@ final class Desktop: NSObject, NSApplicationDelegate {
   }
   private var updateBlocker: String? {
     if model.busy || model.renaming || model.sharing || model.isChoosing || model.translating
-      || model.capture.selecting || model.organizer.working || model.live.active || model.pomodoro.active {
+      || model.screenRecorder.phase != .idle || model.capture.selecting || model.organizer.working || model.live.active || model.pomodoro.active {
       return "Islet正忙，请结束当前操作或计时后再更新。"
     }
-    if !model.restoreShelf && (!model.entries.isEmpty || !model.draft.isEmpty) {
+    if !model.restoreShelf && model.hasShelfContent {
       return "暂存恢复已关闭。请先保存草稿和暂存项目，或开启暂存恢复。"
     }
     return nil
@@ -907,6 +1150,8 @@ final class Desktop: NSObject, NSApplicationDelegate {
       pendingUpdate = nil
       if let issue = updateBlocker {
         updateFailure = issue
+      } else if !clips.flushBackup() {
+        updateFailure = "剪贴板历史未能保存，已取消更新。"
       } else if !recovery.stop(keepObserving: true) {
         updateFailure = "暂存未能保存，已取消更新。原版本仍在运行。"
       } else {
@@ -920,10 +1165,29 @@ final class Desktop: NSObject, NSApplicationDelegate {
       update.discard()
       return .terminateCancel
     }
+    guard model.screenRecorder.phase == .idle else {
+      show()
+      model.error = "请先停止录屏，等待视频保存完成后再退出。"
+      return .terminateCancel
+    }
     // The worker may have already moved a file while the shelf still has its old path.
     guard !model.renaming else { return .terminateCancel }
+    while !clips.flushBackup() {
+      let alert = NSAlert()
+      alert.messageText = "剪贴板历史未能保存"
+      alert.informativeText = model.clipBackupError + " 继续退出会丢失本次未保存的历史。"
+      alert.addButton(withTitle: "取消退出").keyEquivalent = "\u{1b}"
+      alert.addButton(withTitle: "重试")
+      alert.addButton(withTitle: "仍然退出").hasDestructiveAction = true
+      switch alert.runModal() {
+      case .alertSecondButtonReturn: continue
+      case .alertThirdButtonReturn: break
+      default: return .terminateCancel
+      }
+      break
+    }
     while !recovery.stop() {
-      let saving = model.restoreShelf && (!model.entries.isEmpty || !model.draft.isEmpty)
+      let saving = model.restoreShelf && model.hasShelfContent
       let alert = NSAlert()
       alert.alertStyle = .warning
       alert.messageText = saving ? "暂存未能完整保存" : "暂存恢复副本未能清除"
@@ -944,10 +1208,13 @@ final class Desktop: NSObject, NSApplicationDelegate {
     return .terminateNow
   }
   func applicationWillTerminate(_ notification: Notification) {
+    menuIcon.stop()
     screenEvents.stop()
     clips.stop()
     hotkey.stop()
     captureHotkey.stop()
+    clipboardHotkey.stop()
+    extras.values.forEach { $0.stop() }
     model.capture.stop()
     quickLook.close()
     model.discardClipboardFiles()

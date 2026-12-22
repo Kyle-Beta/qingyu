@@ -157,7 +157,7 @@ struct ArchiveView: View {
             Text(members.isEmpty ? "没有可预览的内容" : "没有匹配项").foregroundStyle(.secondary).padding()
           }
         }
-      }
+      }.scrollHint()
       HStack(spacing: 10) {
         SecureField("解压密码（可选）", text: $model.settings.password).frame(width: 200)
         if model.settings.index == nil {

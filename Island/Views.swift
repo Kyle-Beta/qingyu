@@ -75,13 +75,11 @@ struct IslandView: View {
   @FocusState private var draftFocused: Bool
   @FocusState private var searchFocused: Bool
   enum Layout {
-    static let width: CGFloat = 490
-    static let height: CGFloat = 398
     static let inset: CGFloat = 18
     static let spacing: CGFloat = 14
     static let header: CGFloat = 28
     static let footer: CGFloat = 17
-    static let page = height - inset * 2 - spacing * 2 - header - footer
+    static let margins = inset * 2 + spacing * 2 + header + footer
   }
 
   var body: some View {
@@ -90,11 +88,11 @@ struct IslandView: View {
       page
         // Reserve the same slot for intrinsic-height Live and flexible shelf pages.
         .frame(maxWidth: .infinity)
-        .frame(height: Layout.page, alignment: .top)
+        .frame(height: model.cardSize.height - Layout.margins, alignment: .top)
       footer
     }
     .padding(.horizontal, 21).padding(.vertical, Layout.inset)
-    .frame(width: Layout.width, height: Layout.height)
+    .frame(width: model.cardSize.width, height: model.cardSize.height)
     .background(Mono.paper)
     .foregroundStyle(ink)
     .overlay {
@@ -107,6 +105,8 @@ struct IslandView: View {
       }
     }
     .clipShape(RoundedRectangle(cornerRadius: 28, style: .continuous))
+    .overlay(RoundedRectangle(cornerRadius: 28, style: .continuous)
+      .strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.6).allowsHitTesting(false))
     .tint(Mono.ink)
   }
 
@@ -138,9 +138,13 @@ struct IslandView: View {
   var header: some View {
     HStack(spacing: 6) {
       Image(nsImage: IslandMark.template).resizable().frame(width: 25, height: 20).foregroundStyle(ink)
-      Text("Islet").font(.system(size: 16, weight: .semibold))
-      if model.empty && model.hotkeyEnabled && !model.hotkeyFailed {
-        Text("⌃⌥D").font(.caption).foregroundStyle(soft).padding(.horizontal, 6).padding(
+      if model.parked.isEmpty {
+        Text("Islet").font(.system(size: 16, weight: .semibold))
+      } else {
+        ShelfGroupMenu(model: model).frame(maxWidth: 102).clipped()
+      }
+      if model.parked.isEmpty && model.empty && model.hotkeyEnabled && !model.hotkeyFailed {
+        Text(model.profile.shortcuts.panel.title).font(.caption).foregroundStyle(soft).padding(.horizontal, 6).padding(
           .vertical, 3
         ).background(glass, in: RoundedRectangle(cornerRadius: 6))
       }
@@ -161,27 +165,41 @@ struct IslandView: View {
             .frame(width: 67, height: 28).background(Mono.ink.opacity(0.1), in: Capsule())
         }.buttonStyle(.plain)
       }
-      if model.fileSearch == nil && (!model.empty || model.outcome != nil) && model.archiveScreen == nil && !model.busy {
-        Button {
-          model.airDrop()
-        } label: {
-          Label("隔空投送", systemImage: "airplayaudio").labelStyle(.iconOnly).font(.system(size: 14, weight: .medium))
-            .frame(width: 28, height: 28).foregroundStyle(Mono.ink).background(
-              Mono.ink.opacity(0.10), in: Capsule())
-        }.buttonStyle(.plain).disabled(model.showingLive || model.sharing || !model.hasShareItems)
-          .opacity(model.showingLive ? 0 : 1)
-          .accessibilityHidden(model.showingLive)
-          .help(model.outcome == nil ? "投送当前原件或文字" : "投送处理结果")
+      RecordingButton(model: model, recorder: model.screenRecorder)
+      ForEach(model.profile.order, id: \.self) { toolItem in
+        switch toolItem {
+        case .share:
+          if model.profile.showAirDrop {
+            tool("airplayaudio", model.outcome == nil ? "投送当前原件或文字" : "投送处理结果") { model.airDrop() }
+              .disabled(model.busy || model.showingLive || model.sharing || !model.hasShareItems || model.archiveScreen != nil)
+          }
+        case .camera:
+          if model.profile.showCamera { CaptureButton(model: model, capture: model.capture) }
+        case .clipboard:
+          if model.profile.showClipboard {
+            tool("clock.arrow.circlepath", "剪贴板历史  " + (model.clipHotkey ? model.profile.shortcuts.clipboard.title : "")) { model.openHistory() }
+          }
+        }
       }
-      if !model.busy && model.archiveScreen == nil && model.outcome == nil {
-        CaptureButton(model: model, capture: model.capture)
-      }
-      tool("clock.arrow.circlepath", "剪贴板历史  ⌘⇧V") { model.openHistory() }
       tool(model.pinned ? "pin.fill" : "pin", model.pinned ? "取消固定" : "固定面板") {
         model.pinned.toggle()
       }
       .foregroundStyle(model.pinned ? Mono.ink : soft)
       Menu {
+        Button("新建暂存分组…") { model.newGroup() }.disabled(!model.canSwitchGroup)
+        Toggle("文件网格", isOn: $model.profile.grid)
+        Picker("场景模式", selection: $model.profile.scene) {
+          ForEach(SceneMode.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+        }
+        Divider()
+        Button("截屏贴图  " + (model.profile.shortcuts.extra[.pinCapture]?.title ?? "")) {
+          model.capture.start(model, pin: true)
+        }.disabled(model.busy || model.archiveScreen != nil)
+        Button("贴出剪贴板图片") { model.capture.pinClipboard(model) }
+        Button("关闭全部贴图") { model.capture.pictures.closeAll() }
+        if !model.profile.showCamera { Button("截图上岛") { model.capture.start(model) }.disabled(model.busy || model.archiveScreen != nil || model.outcome != nil) }
+        if !model.profile.showClipboard { Button("剪贴板历史") { model.openHistory() } }
+        if !model.profile.showAirDrop && model.hasShareItems { Button("隔空投送") { model.airDrop() }.disabled(model.busy || model.sharing) }
         if model.canRenameFiles {
           Button("批量重命名…") { model.renameFiles() }
         }
@@ -210,18 +228,37 @@ struct IslandView: View {
   }
 
   var welcome: some View {
-    Button {
-      model.choose()
-    } label: {
-      VStack(spacing: 10) {
-        DropIllustration()
-        Text("拖入文件或文字").font(.system(size: 19, weight: .semibold))
-        Text("图片、视频、PDF、压缩包、文件夹和网址").font(.system(size: 13)).foregroundStyle(soft)
+    VStack(spacing: 14) {
+      Button { model.choose() } label: {
+        VStack(spacing: 8) {
+          DropIllustration()
+          Text("拖入文件或文字").font(.title3.bold())
+          Text("图片、视频、PDF、压缩包、文件夹和网址").foregroundStyle(soft)
+        }.frame(maxWidth: .infinity).contentShape(Rectangle())
+      }.buttonStyle(.plain).help("点击选取文件，或按 ⌘V 粘贴")
+      HStack(spacing: 9) {
+        Button { model.choose() } label: { Label("选取文件", systemImage: "folder") }
+        Button { model.editing = true } label: { Label(model.draft.isEmpty ? "新建文字" : "打开草稿", systemImage: "square.and.pencil") }
+        Button { model.capture.start(model) } label: { Label("截图", systemImage: "camera.viewfinder") }
+      }.buttonStyle(.bordered).buttonBorderShape(.capsule).controlSize(.regular)
+    }.frame(maxWidth: .infinity, maxHeight: .infinity)
+  }
+
+  private func tile(_ item: Entry) -> some View {
+    VStack(spacing: 5) {
+      Image(nsImage: model.previews[item.id] ?? item.icon)
+        .resizable().scaledToFit().frame(height: 48).task { await model.preview(item) }
+      Text(item.url.lastPathComponent).font(.caption).lineLimit(1).truncationMode(.middle)
+    }.padding(8).frame(maxWidth: .infinity)
+      .background(ink.opacity(model.selectedID == item.id ? 0.13 : 0.035), in: RoundedRectangle(cornerRadius: 10))
+      .overlay(DragSource(urls: [item.url], onClick: { model.selectedID = item.id }, onSuccess: model.finishDrag))
+      .help(item.url.path)
+      .contextMenu {
+        Button("快速预览") { model.selectedID = item.id; model.togglePreview(model.previewIndex) }
+        Button("前移") { model.moveEntry(item.id, by: -1) }
+        Button("后移") { model.moveEntry(item.id, by: 1) }
+        Button("移出暂存") { model.removeWithUndo([item.id]) }
       }
-      .frame(maxWidth: .infinity, maxHeight: .infinity)
-      .contentShape(Rectangle())
-    }.buttonStyle(.plain)
-      .help("点击选取文件，或按 ⌘V 粘贴 · ⌘N 新建文字")
   }
 
   var fileFinder: some View {
@@ -262,10 +299,16 @@ struct IslandView: View {
   func fileList(_ items: [Entry], searching: Bool) -> some View {
     ScrollViewReader { proxy in
       ScrollView {
-        LazyVStack(spacing: 6) {
-          ForEach(items) { item in row(item, searching: searching) }
-        }.padding(6)
-      }.background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 12))
+        if model.profile.grid && !searching {
+          LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: 3), spacing: 6) {
+            ForEach(items) { item in tile(item) }
+          }.padding(6)
+        } else {
+          LazyVStack(spacing: 6) {
+            ForEach(items) { item in row(item, searching: searching) }
+          }.padding(6)
+        }
+      }.scrollHint().background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 12))
         .onChange(of: model.selectedID, initial: true) {
           if let id = model.selectedID { proxy.scrollTo(id) }
         }
@@ -333,7 +376,7 @@ struct IslandView: View {
           .help(model.editing ? "仅清空文字草稿，10 秒内可撤销" : "仅移出暂存文件，保留草稿和原件，10 秒内可撤销")
       }.font(.system(size: 13, weight: .medium)).buttonStyle(.plain).lineLimit(1)
       if model.editing {
-        TextEditor(text: $model.draft).font(.system(size: 14)).scrollContentBackground(.hidden)
+        TextEditor(text: $model.draft).scrollHint().font(.system(size: 14)).scrollContentBackground(.hidden)
           .focused($draftFocused).onAppear { draftFocused = true }
           .padding(9).background(glass, in: RoundedRectangle(cornerRadius: 12))
       } else if model.entries.isEmpty {
@@ -434,7 +477,7 @@ struct IslandView: View {
           tool("chevron.down", "下移  ⌥↓") { model.moveEntry(item.id, by: 1) }
             .disabled(model.entries.last?.id == item.id)
         }
-        tool("minus", "移出列表") { model.remove([item.id]) }
+        tool("minus", "移出列表") { model.removeWithUndo([item.id]) }
       }
     }.padding(.horizontal, 6).frame(height: 44).background(
       model.selectedID == item.id ? Mono.ink.opacity(0.14) : Mono.ink.opacity(0.035),
@@ -512,7 +555,7 @@ struct IslandView: View {
           Text("\(seconds) 秒").monospacedDigit()
         }
         Button { model.undoClear() } label: {
-          Label("撤销清空", systemImage: "arrow.uturn.backward")
+          Label("撤销", systemImage: "arrow.uturn.backward")
             .fontWeight(.medium).foregroundStyle(Mono.ink)
             .padding(.horizontal, 8).frame(height: 23)
             .background(Mono.ink.opacity(0.09), in: Capsule())

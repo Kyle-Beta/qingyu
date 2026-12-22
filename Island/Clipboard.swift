@@ -24,8 +24,8 @@ private struct ClipMatch: Sendable {
   let excerpt: String?
 }
 
-struct ClipGroup: Identifiable {
-  let id = UUID()
+struct ClipGroup: Identifiable, Codable, Equatable {
+  var id = UUID()
   let name: String
   var members: Set<UUID> = []
 }
@@ -52,6 +52,7 @@ final class ClipState: ObservableObject {
       clearSelection()
     }
   }
+  @Published var colorsOnly = false { didSet { cachedResults = nil; clearSelection() } }
   @Published var filter: ClipKind? { didSet { cachedResults = nil; clearSelection() } }
   @Published var groups: [ClipGroup] = [] { didSet { cachedResults = nil } }
   @Published var group: UUID? { didSet { cachedResults = nil; resetSelection() } }
@@ -130,6 +131,8 @@ final class ClipState: ObservableObject {
   var close = {}
   var settings = {}
   var toggleRecording = {}
+  var pause: (Int) -> Void = { _ in }
+  var didClearHistory = {}
   private var updates: AnyCancellable?
 
   init(_ history: ClipHistory) {
@@ -216,10 +219,11 @@ final class ClipState: ObservableObject {
   var filtered: [ClipItem] {
     if let cachedResults { return cachedResults }
     let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
-    if term.isEmpty && group == nil && !pinnedOnly && filter == nil { return entries }
+    if term.isEmpty && group == nil && !pinnedOnly && filter == nil && !colorsOnly { return entries }
     let members = groups.first { $0.id == group }?.members
     let results = entries.filter {
       (!pinnedOnly || $0.pinned) && (members?.contains($0.id) ?? true)
+        && (!colorsOnly || $0.isColor)
         && (filter == nil || filter == $0.kind || (filter == .image && $0.hasImageCard))
         && (term.isEmpty || searchMatches[$0.searchRevision]?.found == true)
     }
@@ -231,6 +235,7 @@ final class ClipState: ObservableObject {
     pinnedOnly = pins
     group = id
     filter = nil
+    colorsOnly = false
     query = ""
     searchEditing = false
     focusToken += 1
@@ -401,8 +406,12 @@ final class ClipState: ObservableObject {
     feedback = "已恢复 \(restored.count) 条记录"
   }
 
-  private func removeVisible(_ ids: Set<UUID>) {
-    let visible = filtered
+  func clean(_ ids: Set<UUID>) {
+    removeVisible(ids.intersection(entries.filter { !$0.pinned }.map(\.id)), all: true)
+    reconcileSelection()
+  }
+  private func removeVisible(_ ids: Set<UUID>, all: Bool = false) {
+    let visible = all ? entries : filtered
     let actual = ids.intersection(visible.map(\.id))
     guard !actual.isEmpty else { return }
     let survivor = selectedID.flatMap { id in actual.contains(id) ? nil : id }
@@ -429,6 +438,7 @@ final class ClipState: ObservableObject {
     cancelRemoval()
     history.clear()
     groups.removeAll()
+    didClearHistory()
     showGroup()
   }
 }
@@ -557,15 +567,16 @@ final class ClipboardController: NSObject, NSWindowDelegate {
   private let model: Model
   private let board: NSPasteboard
   let state: ClipState
-  private let hotkey = IslandHotkey(clipboard: true)
   private var subscriptions = Set<AnyCancellable>()
   private var timer: Timer?
+  private var resumeTimer: Timer?
   private var expiryTimer: Timer?
   private var window: ClipWindow?
   private let preview = ClipPicturePanel()
   var previewID: UUID? { preview.currentID }
   private var origin: NSRunningApplication?
   private let relay = PasteRelay()
+  private var backup: ClipBackup?
   private weak var localEditor: NSTextView?
   var isVisible: Bool { window?.isVisible == true }
   var frame: NSRect? { window?.frame }
@@ -626,9 +637,10 @@ final class ClipboardController: NSObject, NSWindowDelegate {
       self.sendToIsland(items)
     }
     state.settings = { [weak self] in self?.model.openClipSettings() }
+    state.pause = { [weak model] seconds in model?.pausedUntil = Date().addingTimeInterval(Double(seconds)) }
     state.toggleRecording = { [weak self] in
       guard let self else { return }
-      self.model.recordClips.toggle()
+      if let until = self.model.pausedUntil, until > Date() { self.model.pausedUntil = nil } else { self.model.recordClips.toggle() }
     }
     state.commit = { [weak self] selection, plain, copy in
       guard let self, let items = self.currentItems(selection) else { return }
@@ -649,11 +661,21 @@ final class ClipboardController: NSObject, NSWindowDelegate {
   }
 
   func start() {
-    hotkey.pressed = { [weak self] in self?.model.openHistory() }
-    model.$clipHotkey.sink { [weak self] enabled in
-      guard let self else { return }
-      self.model.clipKeyFailed = !self.hotkey.register(enabled)
-    }.store(in: &subscriptions)
+    if board.name == .general {
+      model.clipState = state
+      model.backupNow = { [weak self] in self?.flushBackup() ?? false }
+      let backup = ClipBackup()
+      self.backup = backup
+      backup.report = { [weak model] message in
+        if message.isEmpty && model?.backupClips == true { model?.lastBackup = Date() }
+        if model?.clipBackupError != message { model?.clipBackupError = message }
+      }
+      backup.start(state, enabled: model.backupClips)
+      model.$backupClips.dropFirst().sink { [weak backup] enabled in
+        backup?.setEnabled(enabled)
+      }.store(in: &subscriptions)
+    }
+    model.$clipCapacity.sink { [weak self] in self?.state.history.capacity = $0 }.store(in: &subscriptions)
     model.$excludedApps.sink { [weak self] apps in
       self?.state.history.excludedApps = Set(apps.keys.map { $0.lowercased() })
     }.store(in: &subscriptions)
@@ -672,8 +694,18 @@ final class ClipboardController: NSObject, NSWindowDelegate {
       self.expiryTimer = timer
       RunLoop.main.add(timer, forMode: .common)
     }.store(in: &subscriptions)
-    model.$recordClips.sink { [weak self] enabled in
+    model.$recordClips.combineLatest(model.$pausedUntil).sink { [weak self] recording, until in
       guard let self else { return }
+      self.resumeTimer?.invalidate()
+      let delay = until?.timeIntervalSinceNow ?? 0
+      let enabled = recording && delay <= 0
+      if let until, delay > 0 {
+        let timer = Timer(fire: until, interval: 0, repeats: false) { [weak self] _ in
+          MainActor.assumeIsolated { self?.model.pausedUntil = nil }
+        }
+        self.resumeTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
+      }
       self.state.enabled = enabled
       self.timer?.invalidate()
       self.timer = nil
@@ -691,14 +723,21 @@ final class ClipboardController: NSObject, NSWindowDelegate {
       self, selector: #selector(sleep), name: NSWorkspace.screensDidSleepNotification, object: nil)
   }
 
-  @objc private func sleep() { dismiss() }
+  func flushBackup() -> Bool { backup?.flush() ?? true }
+
+  @objc private func sleep() {
+    dismiss()
+    _ = flushBackup()
+  }
   func stop() {
+    resumeTimer?.invalidate()
     dismiss()
     timer?.invalidate()
     expiryTimer?.invalidate()
     subscriptions.removeAll()
-    hotkey.stop()
     NSWorkspace.shared.notificationCenter.removeObserver(self)
+    backup?.stop()
+    backup = nil
     state.history.clear()
   }
 
@@ -747,9 +786,10 @@ final class ClipboardController: NSObject, NSWindowDelegate {
     origin = NSWorkspace.shared.frontmostApplication
     localEditor = NSApp.keyWindow?.firstResponder as? NSTextView
     state.showNumbers = false
-    state.enabled = model.recordClips
+    state.enabled = model.recordClips && (model.pausedUntil ?? .distantPast) <= Date()
+    state.history.rebuildThumbnails()
     state.history.prepareForDisplay(recording: state.enabled, lifetime: model.clipLifetime)
-    state.feedback = ""
+    state.feedback = model.clipBackupError
     if #available(macOS 15.4, *), board.accessBehavior == .alwaysDeny {
       state.feedback = "系统已阻止读取剪贴板，请在系统设置中允许从其他 App 粘贴。"
     }

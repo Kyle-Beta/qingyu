@@ -4,16 +4,16 @@ import Darwin
 import ImageIO
 import UniformTypeIdentifiers
 
-enum ClipKind: Hashable {
+enum ClipKind: Hashable, Codable {
   case text, link, image, files
 }
 
 // A pasteboard item belongs to a single transaction. Keep just the supported
-// representations in memory, never an NSPasteboardItem or its data provider.
-private enum ClipPayload: Equatable {
-  case text(String, url: String?, formats: [NSPasteboard.PasteboardType: Data])
+// representations, never an NSPasteboardItem or its data provider.
+enum ClipPayload: Equatable, Codable {
+  case text(String, url: String?, formats: [String: Data])
   case files([URL])
-  case image(Data, type: NSPasteboard.PasteboardType)
+  case image(Data, type: String)
 }
 
 enum ClipSuggestion: Equatable {
@@ -77,10 +77,10 @@ struct ClipItem: Identifiable {
   let searchable: String
   // A repeat copy reuses the card ID but may come from a different app.
   // Pinning and thumbnail updates preserve this revision.
-  let searchRevision = UUID()
-  let date = Date()
+  fileprivate(set) var searchRevision = UUID()
+  fileprivate(set) var date = Date()
   // Reusing a card changes its position, never its copy time or expiry.
-  fileprivate var recency: UInt64 = 0
+  fileprivate(set) var recency: UInt64 = 0
   fileprivate(set) var pinned = false
   fileprivate(set) var thumbnail: NSImage?
   fileprivate var thumbnailIsFullSize = false
@@ -91,8 +91,9 @@ struct ClipItem: Identifiable {
   fileprivate var previewFile: URL?
   fileprivate(set) var sourceIcon: NSImage? = nil
   fileprivate(set) var sourceName: String?
-  fileprivate let payload: ClipPayload
-  fileprivate let byteCount: Int
+  fileprivate(set) var sourceBundleID: String?
+  let payload: ClipPayload
+  let byteCount: Int
   var suggestion: ClipSuggestion? = nil
 
   @MainActor
@@ -309,6 +310,23 @@ private actor ClipImages {
 @MainActor
 final class ClipHistory: ObservableObject {
   @Published private(set) var items: [ClipItem] = []
+  var capacity = 50 {
+    didSet {
+      let excess = items.count - capacity
+      if excess > 0 { remove(Set(items.reversed().filter { !$0.pinned }.prefix(excess).map(\.id))) }
+    }
+  }
+  func reorderPinned(_ source: UUID, before target: UUID) -> Bool {
+    guard source != target, let from = items.firstIndex(where: { $0.id == source && $0.pinned }),
+      let to = items.firstIndex(where: { $0.id == target && $0.pinned }) else { return false }
+    var next = items
+    let moved = next.remove(at: from)
+    next.insert(moved, at: to)
+    let ranks = next.prefix(while: \.pinned).map(\.recency).sorted(by: >)
+    for i in ranks.indices { next[i].recency = ranks[i] }
+    items = next
+    return true
+  }
   private let board: NSPasteboard
   private var generation: Int
   private var recency: UInt64 = 0
@@ -435,7 +453,7 @@ final class ClipHistory: ObservableObject {
     next.recency = recency
     updated.insert(next, at: next.pinned ? 0 : updated.prefix(while: \.pinned).count)
     var bytes = updated.reduce(0) { $0 + $1.byteCount }
-    while updated.count > 50 || bytes > 96 * Self.mib {
+    while updated.count > capacity || bytes > 96 * Self.mib {
       guard let index = updated.lastIndex(where: { !$0.pinned }),
         updated[index].id != next.id
       else { return true }
@@ -466,7 +484,7 @@ final class ClipHistory: ObservableObject {
     var bytes = items.reduce(0) { $0 + $1.byteCount }
     var restored = Set<UUID>()
     for (index, item) in cards {
-      guard item.pinned || item.date > cutoff, updated.count < 50,
+      guard item.pinned || item.date > cutoff, updated.count < capacity,
         bytes + item.byteCount <= 96 * Self.mib,
         !updated.contains(where: { $0.id == item.id || $0.matches(item) }) else { continue }
       let position = item.pinned ? min(index, updated.prefix(while: \.pinned).count)
@@ -568,7 +586,7 @@ final class ClipHistory: ObservableObject {
       images.reserveCapacity(items.count)
       for item in items {
         let copy = NSPasteboardItem()
-        guard case .image(let data, let type) = item.payload, copy.setData(data, forType: type)
+        guard case .image(let data, let type) = item.payload, copy.setData(data, forType: .init(type))
         else { return nil }
         images.append(copy)
       }
@@ -586,7 +604,7 @@ final class ClipHistory: ObservableObject {
       guard copy.setString(value, forType: .string) else { return nil }
       if !plain {
         if let url { copy.setString(url, forType: .URL) }
-        for (type, data) in formats { copy.setData(data, forType: type) }
+        for (type, data) in formats { copy.setData(data, forType: .init(type)) }
       }
       return [copy]
     }
@@ -633,6 +651,7 @@ final class ClipHistory: ObservableObject {
         NSRunningApplication.runningApplications(withBundleIdentifier: identifier).first ?? fallback
     }
     item.sourceName = app?.localizedName
+    item.sourceBundleID = app?.bundleIdentifier
     // Retain only a 64-point, 2x bitmap, independent of the application and its full icon.
     var frame = CGRect(x: 0, y: 0, width: 96, height: 96)
     guard let icon = app?.icon?.cgImage(forProposedRect: &frame, context: nil, hints: nil),
@@ -695,7 +714,7 @@ final class ClipHistory: ObservableObject {
       let detail = rotated ? "\(h) × \(w) · \(name)" : "\(w) × \(h) · \(name)"
       return ClipItem(
         kind: .image, title: "图片", detail: detail, searchable: "图片 截图 \(detail)",
-        payload: .image(data, type: type), byteCount: data.count)
+        payload: .image(data, type: type.rawValue), byteCount: data.count)
     }
     // If both image and text are advertised, a title arriving first should not
     // permanently turn a picture into a text card.
@@ -705,10 +724,10 @@ final class ClipHistory: ObservableObject {
       value.utf8.count <= 2 * Self.mib, (url?.utf8.count ?? 0) <= Self.mib
     else { return nil }
     var bytes = value.utf8.count + (url?.utf8.count ?? 0)
-    var formats: [NSPasteboard.PasteboardType: Data] = [:]
+    var formats: [String: Data] = [:]
     for type in [NSPasteboard.PasteboardType.rtf, .html] where entry.types.contains(type) {
       if let data = entry.data(forType: type), data.count <= 4 * Self.mib {
-        formats[type] = data
+        formats[type.rawValue] = data
         bytes += data.count
       }
     }
@@ -723,6 +742,54 @@ final class ClipHistory: ObservableObject {
       searchable: value == address ? value : value + "\n" + address,
       payload: .text(value, url: url, formats: formats), byteCount: bytes,
       suggestion: ClipSuggestion.classify(isLink ? address : value))
+  }
+
+  // Rebuild transient UI state only after the full backup has been authenticated.
+  func restoreBackup(_ records: [(ClipPosition, ClipRecord)]) {
+    guard items.isEmpty else { return }
+    var restored = [ClipItem]()
+    for (position, record) in records {
+      var item = record.item()
+      item.id = position.id
+      item.searchRevision = position.revision
+      item.recency = position.recency
+      item.pinned = position.pinned
+      item.date = position.date
+      item.sourceName = record.source
+      item.sourceBundleID = record.bundleID
+      if let id = record.bundleID, let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) {
+        item.sourceIcon = NSWorkspace.shared.icon(forFile: url.path)
+      }
+      switch item.payload {
+      case .image: item.isPreviewPending = true
+      case .files(let urls):
+        item.isPreviewPending = urls.contains(where: ClipImages.candidate)
+        if let first = urls.first {
+          item.thumbnail = NSWorkspace.shared.icon(for: first.hasDirectoryPath ? .folder :
+            UTType(filenameExtension: first.pathExtension) ?? .item)
+        }
+      case .text: break
+      }
+      recency = max(recency, item.recency)
+      restored.append(item)
+    }
+    items = restored
+    for item in restored where item.isPreviewPending { loadThumbnail(item.payload, id: item.id) }
+  }
+
+  func releaseThumbnails() {
+    var next = items
+    for i in next.indices where next[i].isImagePreview {
+      next[i].thumbnail = nil
+      next[i].thumbnailIsFullSize = false
+    }
+    items = next
+  }
+
+  func rebuildThumbnails() {
+    for item in items where item.isImagePreview && item.thumbnail == nil && previews[item.id] == nil {
+      loadThumbnail(item.payload, id: item.id)
+    }
   }
 
   private func loadThumbnail(_ payload: ClipPayload, id: UUID) {
@@ -750,5 +817,58 @@ final class ClipHistory: ObservableObject {
       }
       self.items[index] = item
     }
+  }
+}
+
+// Separate ordering and expiry from immutable payloads. Thumbnail updates never
+// require rewriting a full image or a large rich-text representation.
+struct ClipPosition: Codable, Equatable {
+  let id: UUID
+  let revision: UUID
+  let date: Date
+  let recency: UInt64
+  let pinned: Bool
+
+  init(_ item: ClipItem) {
+    id = item.id
+    revision = item.searchRevision
+    date = item.date
+    recency = item.recency
+    pinned = item.pinned
+  }
+}
+
+struct ClipRecord: Codable {
+  let kind: ClipKind
+  let title: String
+  let detail: String
+  let source: String?
+  let bundleID: String?
+  let payload: ClipPayload
+  let byteCount: Int
+
+  init(_ item: ClipItem) {
+    kind = item.kind
+    title = item.title
+    detail = item.detail
+    source = item.sourceName
+    bundleID = item.sourceBundleID
+    payload = item.payload
+    byteCount = item.byteCount
+  }
+
+  func item() -> ClipItem {
+    let searchable: String
+    var suggestion: ClipSuggestion?
+    switch payload {
+    case .text(let value, let url, _):
+      let address = url ?? value
+      searchable = value == address ? value : value + "\n" + address
+      suggestion = ClipSuggestion.classify(kind == .link ? address : value)
+    case .files(let urls): searchable = urls.map(\.lastPathComponent).joined(separator: "\n")
+    case .image: searchable = "图片 截图 \(detail)"
+    }
+    return ClipItem(kind: kind, title: title, detail: detail, searchable: searchable,
+                    payload: payload, byteCount: byteCount, suggestion: suggestion)
   }
 }

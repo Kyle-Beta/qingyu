@@ -55,6 +55,12 @@ final class WebAlerts: ObservableObject {
     return "\(scheme)://\(host)\(port)"
   }
 
+  func resetSource() {
+    stop()
+    source = ""
+    defaults?.removeObject(forKey: "webAlertOrigin")
+  }
+
   func stop() {
     listener?.cancel()
     listener = nil

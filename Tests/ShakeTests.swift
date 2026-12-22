@@ -33,6 +33,17 @@ enum ShakeTests {
     precondition(matched == bounds)
     for screen in [bounds, upper, CGRect(x: 0, y: -1080, width: 1920, height: 1080)] {
       let visible = CGRect(x: screen.minX, y: screen.minY, width: screen.width, height: screen.height - 24)
+      for layout in PanelSize.allCases {
+        let size = layout.size
+        for x in [screen.minX + 12, screen.midX, screen.maxX - 12] {
+          let button = NSRect(x: x - 12, y: visible.maxY, width: 24, height: 24)
+          let popup = TopDropTarget.popup(button: button, visible: visible, size: size)
+          precondition(visible.contains(popup) && popup.size == size)
+          precondition(popup.maxY == visible.maxY - 3 && abs(popup.midX - x) <= size.width / 2)
+        }
+        let drag = TopDropTarget.panel(in: screen, visible: visible, safeTop: 38, dragging: true, size: size)
+        precondition(drag.contains(TopDropTarget.strip(in: screen, size: size)))
+      }
       let strip = TopDropTarget.strip(in: screen)
       for safeTop: CGFloat in [0, 38] {
         let card = TopDropTarget.panel(in: screen, visible: visible, safeTop: safeTop, dragging: false)

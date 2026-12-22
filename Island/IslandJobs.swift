@@ -152,9 +152,9 @@ struct IslandJobsView: View {
               ForEach(live.recent, id: \.generation) { row in task(row, at: context.date) }
             }
           }.padding(.horizontal, 4)
-        }.scrollBounceBehavior(.basedOnSize)
+        }.scrollHint().scrollBounceBehavior(.basedOnSize)
       }
-    }.font(.system(size: 12)).frame(width: 448, height: 146)
+    }.font(.system(size: 12)).frame(maxWidth: .infinity, maxHeight: .infinity)
       .task(id: feedback) {
         guard !feedback.isEmpty else { return }
         do { try await Task.sleep(for: .seconds(3)) } catch { return }

@@ -34,9 +34,18 @@ final class ShelfRecovery {
           // Launch Services can deliver an open-files event before didFinishLaunching.
           let opened = !model.entries.isEmpty
           let openedSelection = model.selectedID
-          if !state.files.isEmpty { model.add(state.files) }
+          model.groupName = state.active ?? "默认"
+          var groups = (state.drafts ?? [:]).mapValues { ShelfGroup(draft: $0, editing: !$0.isEmpty) }
+          var current = [URL]()
+          for (index, url) in state.files.enumerated() {
+            if let owner = state.owners?[index], owner != model.groupName {
+              groups[owner, default: ShelfGroup()].entries.append(Entry(url))
+            } else { current.append(url) }
+          }
+          model.parked = groups
+          if !current.isEmpty { model.add(current) }
           if !copies.isEmpty {
-            for entry in model.entries {
+            for entry in model.entries + groups.values.flatMap(\.entries) {
               if let id = copies[entry.url] { restoredImages[entry.id] = id }
             }
           }
@@ -57,15 +66,15 @@ final class ShelfRecovery {
     }
     subscription = Publishers.CombineLatest4(
       model.$restoreShelf, model.$entries, model.$draft, model.$editing
-    ).combineLatest(model.$renaming).dropFirst(preserveUnread ? 1 : 0)
-      .sink { [weak self, weak model] values, renaming in
+    ).combineLatest(model.$renaming, model.$parked, model.$groupName).dropFirst(preserveUnread ? 1 : 0)
+      .sink { [weak self, weak model] values, renaming, parked, _ in
         guard let self else { return }
         let (enabled, entries, draft, _) = values
         pending?.cancel()
         guard !renaming else { return }
         if preserveUnread && enabled && entries.isEmpty && draft.isEmpty { return }
         preserveUnread = false
-        if !enabled || (entries.isEmpty && draft.isEmpty) {
+        if !enabled || (entries.isEmpty && draft.isEmpty && parked.isEmpty) {
           guard !cleared else { return }
           do {
             try queue.sync { try self.store.clear() }
@@ -125,15 +134,29 @@ final class ShelfRecovery {
     let editing: Bool
     var images: [Int: UUID]
     var selectedFile: URL?
+    var active: String?
+    var owners: [Int:String]?
+    var drafts: [String:String]?
 
     @MainActor init(_ model: Model, restoredImages: [UUID: UUID]) {
-      files = model.entries.map(\.url)
+      active = model.groupName
+      drafts = model.parked.mapValues(\.draft)
+      var all = model.entries
+      var names = [Int:String]()
+      for (name, group) in model.parked {
+        for entry in group.entries {
+          names[all.count] = name
+          all.append(entry)
+        }
+      }
+      owners = names
+      files = all.map(\.url)
       draft = model.draft
       editing = model.editing
       selectedFile = model.entries.first { $0.id == model.selectedID }?.url
       images = [:]
       let scratchPath = model.scratch.standardizedFileURL.path
-      for (index, entry) in model.entries.enumerated()
+      for (index, entry) in all.enumerated()
       where entry.url.deletingLastPathComponent().standardizedFileURL.path == scratchPath
       {
         images[index] = restoredImages[entry.id] ?? entry.id
@@ -144,11 +167,14 @@ final class ShelfRecovery {
     mutating func omit(_ missing: Set<Int>) {
       guard !missing.isEmpty else { return }
       var kept = [URL]()
+      var names = [Int:String]()
       var copies = [Int: UUID]()
       for (index, file) in files.enumerated() where !missing.contains(index) {
+        names[kept.count] = owners?[index]
         if let id = images[index] { copies[kept.count] = id }
         kept.append(file)
       }
+      owners = names
       files = kept
       images = copies
       if let selectedFile, !kept.contains(selectedFile) { self.selectedFile = nil }
@@ -225,6 +251,7 @@ final class ShelfRecovery {
       do { state = try decode(manifest) }
       catch { state = try decode(mirror) }
       var restored = [URL]()
+      var names = [Int:String]()
       var copies = [URL: UUID]()
       for (index, url) in state.files.enumerated() {
         guard url.isFileURL else { continue }
@@ -244,11 +271,14 @@ final class ShelfRecovery {
           try fm.copyItem(at: source, to: target)
           copies[target] = id
           if state.selectedFile == url { state.selectedFile = target }
+          names[restored.count] = state.owners?[index]
           restored.append(target)
         } else if fm.fileExists(atPath: url.path) {
+          names[restored.count] = state.owners?[index]
           restored.append(url)
         }
       }
+      state.owners = names
       state.files = restored
       state.images = [:]
       return (state, copies)
@@ -256,7 +286,7 @@ final class ShelfRecovery {
 
     func write(_ snapshot: State) throws {
       var state = snapshot
-      guard !state.files.isEmpty || !state.draft.isEmpty else {
+      guard !state.files.isEmpty || !state.draft.isEmpty || state.drafts?.isEmpty == false else {
         try clear()
         return
       }
@@ -266,7 +296,7 @@ final class ShelfRecovery {
         if try !saveImage(state.files[index], as: image(id)) { missing.insert(index) }
       }
       state.omit(missing)
-      if state.files.isEmpty && state.draft.isEmpty {
+      if state.files.isEmpty && state.draft.isEmpty && state.drafts?.isEmpty != false {
         try clear()
         return
       }

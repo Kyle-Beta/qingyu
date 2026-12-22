@@ -62,23 +62,41 @@ struct HorizontalShake {
   }
 }
 
+enum PanelSize: String, Codable, CaseIterable {
+  case compact = "紧凑", standard = "标准", roomy = "宽松"
+  var size: NSSize {
+    switch self {
+    case .compact: NSSize(width: 460, height: 374)
+    case .standard: NSSize(width: 490, height: 398)
+    case .roomy: NSSize(width: 570, height: 478)
+    }
+  }
+}
+
 enum TopDropTarget {
-  static func strip(in screen: NSRect) -> NSRect {
-    NSRect(x: floor(screen.midX - 245), y: screen.maxY - 152, width: 490, height: 152)
+  static func popup(button: NSRect, visible: NSRect, size: NSSize) -> NSRect {
+    let x = min(max(floor(button.midX - size.width / 2), visible.minX + 8),
+                visible.maxX - size.width - 8)
+    let top = min(button.minY, visible.maxY) - 3
+    return NSRect(origin: NSPoint(x: x, y: top - size.height), size: size)
   }
 
-  static func contains(_ point: NSPoint, in screen: NSRect) -> Bool {
-    let target = strip(in: screen)
+  static func strip(in screen: NSRect, size: NSSize = PanelSize.standard.size) -> NSRect {
+    NSRect(x: floor(screen.midX - size.width / 2), y: screen.maxY - 152, width: size.width, height: 152)
+  }
+
+  static func contains(_ point: NSPoint, in screen: NSRect, size: NSSize = PanelSize.standard.size) -> Bool {
+    let target = strip(in: screen, size: size)
     // Include the exact top pixel, even when another display begins at that edge.
     return point.x >= target.minX && point.x < target.maxX
       && point.y >= target.minY && point.y <= target.maxY
   }
 
-  static func panel(in screen: NSRect, visible: NSRect, safeTop: CGFloat, dragging: Bool) -> NSRect {
+  static func panel(in screen: NSRect, visible: NSRect, safeTop: CGFloat, dragging: Bool, size: NSSize = PanelSize.standard.size) -> NSRect {
     let gap = max(safeTop, screen.maxY - visible.maxY) + 7
     return NSRect(
-      x: strip(in: screen).minX, y: screen.maxY - gap - 398, width: 490,
-      height: 398 + (dragging ? gap : 0))
+      x: strip(in: screen, size: size).minX, y: screen.maxY - gap - size.height, width: size.width,
+      height: size.height + (dragging ? gap : 0))
   }
 }
 

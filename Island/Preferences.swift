@@ -16,16 +16,19 @@ final class IslandPreferences {
     return window.isVisible && !window.isMiniaturized
   }
 
-  func show(clipboard: Bool = false) {
-    if clipboard { state.pane = 2 }
+  func show(clipboard: Bool = false, guide: Bool = false) {
+    if guide { state.pane = .guide }
+    state.query = ""
+    if clipboard { state.pane = .clipboard }
     if window == nil {
       let view = PreferencesView(model: model, state: state) { [weak self] in
         self?.chooseFolder()
       }
       let w = PreferencesWindow(
-        contentRect: NSRect(x: 0, y: 0, width: 512, height: 442),
-        styleMask: [.titled, .closable, .miniaturizable], backing: .buffered, defer: false)
-      w.title = "设置"
+        contentRect: NSRect(x: 0, y: 0, width: 752, height: 568),
+        styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
+      w.title = "Islet 设置"
+      w.contentMinSize = NSSize(width: 676, height: 460)
       w.isReleasedWhenClosed = false
       w.tabbingMode = .disallowed
       w.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
@@ -76,7 +79,14 @@ private final class PreferencesWindow: NSWindow {
 /// Read back the system's decision instead of storing a second login preference.
 @MainActor
 final class PreferencesState: ObservableObject {
-  @Published var pane = 0
+  @Published var query = ""
+  @Published var pane = SettingsPane(rawValue: UserDefaults.standard.string(forKey: "settingsPane") ?? "") ?? .general {
+    didSet {
+      #if !INTEGRATION
+      UserDefaults.standard.set(pane.rawValue, forKey: "settingsPane")
+      #endif
+    }
+  }
   @Published var pasteAccess = false
   @Published var readBlocked = false
   @Published private(set) var status: SMAppService.Status = .notRegistered
@@ -116,11 +126,35 @@ final class PreferencesState: ObservableObject {
   }
 }
 
+enum SettingsPane: String, CaseIterable {
+  case general = "通用", appearance = "外观与布局", shortcuts = "快捷键", drag = "拖拽与导出"
+  case modes = "场景与提醒", clipboard = "剪贴板", web = "网页接入", organizer = "自动整理"
+  case permissions = "隐私与权限", data = "数据与存储", guide = "上手与诊断", about = "关于"
+  var details: (String, String) {
+    switch self {
+    case .general: ("gearshape", "登录启动 提醒声音 系统截图 暂存恢复 草稿")
+    case .modes: ("moon", "场景 专注 演示 免打扰 声音 提醒 模块 番茄钟 AI 终端")
+    case .guide: ("questionmark.circle", "首次使用 引导 快速上手 诊断 状态")
+    case .appearance: ("rectangle.3.group", "主题 显示器 网格 面板尺寸 工具栏 按钮 胶囊 极简 悬停 全屏 动画 隔空投送")
+    case .shortcuts: ("keyboard", "组合键 热键 截屏贴图 截图上岛 快捷方式 剪贴板历史")
+    case .drag: ("arrow.up.doc", "摇动 摇晃 唤出 保存位置 文件夹 接收 移除")
+    case .clipboard: ("doc.on.clipboard", "历史 分组 备份 自动粘贴 保留时间 忽略应用 隐私 清理 容量 颜色 暂停")
+    case .web: ("globe", "通知 提醒 接口 来源")
+    case .organizer: ("folder", "文件夹 规则 下载")
+    case .permissions: ("hand.raised", "辅助功能 屏幕录制 Chrome 自动化 授权")
+    case .data: ("internaldrive", "容量 空间 导入 导出 配置 重置 默认 备份")
+    case .about: ("info.circle", "版本 检查更新 升级 GitHub")
+    }
+  }
+}
+
 struct PreferencesView: View {
   @AppStorage("reminderSound") private var reminderSound = true
   @ObservedObject var model: Model
   @ObservedObject var state: PreferencesState
   @State private var updateResult: ReleaseUpdates.Result?
+  @State private var confirmClips = false
+  @State private var confirmShelf = false
   @State private var checkingUpdate = false
   @State private var applyingUpdate = false
   @State private var updateMessage = ""
@@ -131,58 +165,94 @@ struct PreferencesView: View {
   private static let version =
     Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
 
+  private var matches: [SettingsPane] {
+    let query = state.query.trimmingCharacters(in: .whitespacesAndNewlines)
+    return SettingsPane.allCases.filter { query.isEmpty || ($0.rawValue + $0.details.1).localizedCaseInsensitiveContains(query) }
+  }
+
   var body: some View {
-    VStack(spacing: 0) {
-      HStack(spacing: 10) {
-        Image(nsImage: IslandMark.template)
-          .resizable()
-          .scaledToFit()
-          .frame(width: 48, height: 48)
-          .foregroundStyle(Mono.ink)
-          .accessibilityHidden(true)
-        VStack(alignment: .leading, spacing: 3) {
-          Text(Self.name).font(.headline)
-          if !Self.version.isEmpty {
-            Text("版本 \(Self.version)").font(.callout).foregroundStyle(.secondary)
+    HStack(spacing: 0) {
+      VStack(spacing: 12) {
+        HStack(spacing: 6) {
+          Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+          TextField("搜索设置", text: $state.query).textFieldStyle(.plain)
+            .onSubmit { if let first = matches.first { state.pane = first } }
+          if !state.query.isEmpty {
+            Button { state.query = "" } label: { Image(systemName: "xmark.circle.fill") }
+              .buttonStyle(.plain).foregroundStyle(.secondary).accessibilityLabel("清除搜索")
           }
-        }
-        Spacer()
-        Picker("设置分类", selection: $state.pane) {
-          Text("通用").tag(0)
-          Text("拖拽").tag(1)
-          Text("剪贴板").tag(2)
-          Text("网页").tag(3)
-          Text("整理").tag(4)
-          Text("权限").tag(5)
-        }
-        .labelsHidden().pickerStyle(.segmented).frame(width: 326)
-      }
-      .padding(.horizontal, 20).padding(.vertical, 12)
+        }.padding(7).background(.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
+        ScrollView {
+          VStack(spacing: 3) {
+            ForEach(matches, id: \.self) { item in
+              Button { state.pane = item } label: {
+                HStack(spacing: 9) {
+                  Image(systemName: item.details.0).frame(width: 18)
+                  Text(item.rawValue)
+                  Spacer()
+                  if item == .permissions && (state.readBlocked || (model.autoPaste && !state.pasteAccess)) {
+                    Image(systemName: "exclamationmark.circle.fill").foregroundStyle(.orange)
+                  }
+                }.padding(.horizontal, 9).frame(height: 32).contentShape(Rectangle())
+                  .foregroundStyle(state.pane == item ? Mono.inverse : Mono.ink)
+                  .background(state.pane == item ? Mono.ink : .clear, in: RoundedRectangle(cornerRadius: 8))
+              }.buttonStyle(.plain)
+            }
+            if matches.isEmpty { Text("没有匹配的设置").foregroundStyle(.secondary) }
+          }
+        }.scrollHint()
+        HStack {
+          Image(nsImage: IslandMark.template).resizable().scaledToFit().frame(width: 24)
+          Text(Self.name).fontWeight(.semibold)
+          Spacer()
+          Text(Self.version).font(.caption).foregroundStyle(.secondary)
+        }.padding(.horizontal, 8).frame(height: 26)
+      }.padding(12).frame(width: 177)
       Divider()
-      Form {
-        switch state.pane {
-        case 1: dragging
-        case 2: clipboard
-        case 3: WebAlertSettings(alerts: model.live.webAlerts)
-        case 4: OrganizerSettings(organizer: model.organizer)
-        case 5: PermissionChecks()
-        default: general
-        }
-      }
-      .formStyle(.grouped)
-      .toggleStyle(.switch)
-      .controlSize(.small)
+      VStack(alignment: .leading, spacing: 0) {
+        HStack {
+          Text(state.pane.rawValue).font(.title2.bold())
+          Spacer()
+          SettingsReset(model: model, pane: state.pane).id(state.pane).controlSize(.small)
+        }.padding(.horizontal, 22).padding(.top, 20)
+        Form {
+          switch state.pane {
+          case .general: general
+          case .drag: dragging
+          case .clipboard: clipboard
+          case .web: WebAlertSettings(alerts: model.live.webAlerts)
+          case .organizer: OrganizerSettings(organizer: model.organizer)
+          case .permissions: PermissionChecks()
+          case .appearance: appearance
+          case .shortcuts: shortcuts
+          case .data: StorageSettings(model: model)
+          case .modes: ModeSettings(model: model)
+          case .guide: GuideSettings(model: model, state: state)
+          case .about: about
+          }
+        }.id(state.pane).formStyle(.grouped).scrollHint().toggleStyle(.switch).controlSize(.small)
+      }.background(Color(nsColor: .windowBackgroundColor))
     }
-    .frame(width: 512, height: 442)
+    .frame(minWidth: 676, minHeight: 460)
+    .background(.regularMaterial)
     .tint(Mono.ink)
-    .background(Color(nsColor: .windowBackgroundColor))
+    .onChange(of: state.query) {
+      if !matches.contains(state.pane), let first = matches.first { state.pane = first }
+    }
+    .onChange(of: state.pane) { model.recording = nil; model.shortcutMessage = "" }
+    .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { _ in
+      model.recording = nil
+    }
     .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification))
     {
       _ in state.refresh()
     }
   }
 
-  @ViewBuilder private var general: some View {
+  @ViewBuilder private var about: some View {
+    Section {
+      LabeledContent(Self.name, value: "版本 " + Self.version)
+    }
     Section("版本更新") {
       HStack {
         Button(checkingUpdate ? "正在检查…" : "检查更新") {
@@ -215,7 +285,9 @@ struct PreferencesView: View {
           }
           .disabled(applyingUpdate)
         }
-        Text("重启会清空仅存在内存中的剪贴板历史。").foregroundStyle(.secondary)
+        if !model.backupClips {
+          Text("未开启剪贴板备份，重启会清空历史。").foregroundStyle(.secondary)
+        }
         if !updateMessage.isEmpty {
           Text(updateMessage).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         }
@@ -233,7 +305,10 @@ struct PreferencesView: View {
         EmptyView()
       }
     }
-    Section("启动与快捷键") {
+  }
+
+  @ViewBuilder private var general: some View {
+    Section("启动与提醒") {
       Toggle(
         "登录时启动",
         isOn: Binding(get: { state.status == .enabled }, set: state.setEnabled)
@@ -262,32 +337,72 @@ struct PreferencesView: View {
           .help("番茄钟到点连响三声。网页和任务提醒在 1.5 秒内只响一次。")
         Button("试听") { NSSound(named: "Glass")?.play() }
       }
-      Toggle("重新启动时恢复暂存文件和草稿", isOn: $model.restoreShelf)
+      Toggle("重新启动时恢复暂存文件和草稿", isOn: Binding(
+        get: { model.restoreShelf }, set: { if $0 { model.restoreShelf = true } else { confirmShelf = true } }))
+        .alert("删除本机暂存恢复副本？", isPresented: $confirmShelf) {
+          Button("取消", role: .cancel) {}
+          Button("关闭并删除副本", role: .destructive) { model.restoreShelf = false }
+        } message: { Text("当前暂存、原件和导出文件将保留。退出后无法恢复当前暂存和草稿。") }
         .help("本机保存文件路径、草稿和暂存图片。关闭后会删除恢复副本，当前暂存内容仍可使用。")
-      Toggle(isOn: $model.hotkeyEnabled) {
-        HStack(spacing: 8) {
-          Text("全局显示或隐藏Islet")
-          Text("⌃⌥D").font(.system(.body, design: .monospaced)).foregroundStyle(.secondary)
-            .accessibilityLabel("Control Option D")
-        }
-      }
       Toggle("自动接收系统截图（⌘⇧4）", isOn: $model.systemScreenshots)
         .help("通过 Spotlight 接收新保存的系统截图，保留原文件，最近一张在本机识别文字。")
-      Toggle("截图上岛     ⌃⌥S", isOn: $model.captureKey)
-      if model.captureKey && model.captureKeyFailed {
-        Text("截图快捷键不可用，请使用面板上的截图按钮。").foregroundStyle(.orange)
-      }
-      if model.hotkeyEnabled && model.hotkeyFailed {
-        Text("快捷键可能被占用。请关闭冲突的快捷键，再重新开启此选项。")
-          .foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
-      }
     }
+  }
 
+  private func shortcutRow(_ action: ShortcutAction, _ enabled: Binding<Bool>, _ failed: Bool) -> some View {
+    HStack {
+      Toggle(action.rawValue, isOn: enabled)
+      Button(model.recording == action ? "请按组合键…" : model.profile.shortcuts[action].title) {
+        model.shortcutMessage = ""
+        model.recording = model.recording == action ? nil : action
+      }.monospaced().frame(minWidth: 94)
+      if failed { Text("已被占用").foregroundStyle(.orange) }
+    }
+  }
+
+  @ViewBuilder private var shortcuts: some View {
+    Section("全局快捷键") {
+      shortcutRow(.panel, $model.hotkeyEnabled, model.hotkeyFailed)
+      shortcutRow(.clipboard, $model.clipHotkey, model.clipKeyFailed)
+      shortcutRow(.capture, $model.captureKey, model.captureKeyFailed)
+      Text("点按组合键开始录制。使用至少两个修饰键（含 ⌘ 或 ⌃）和一个字母或数字，按 Esc 取消。")
+        .foregroundStyle(.secondary)
+      if !model.shortcutMessage.isEmpty { Text(model.shortcutMessage).foregroundStyle(.orange) }
+    }
+    Section("可选全局快捷键") {
+      ForEach([ShortcutAction.pinCapture, .live, .draft, .pause, .clear], id: \.self) { action in
+        HStack {
+          Text(action.rawValue)
+          Spacer()
+          if model.failedExtras.contains(action) { Text("已被占用").foregroundStyle(.orange) }
+          Button(model.recording == action ? "请按组合键…" : model.profile.shortcuts.extra[action]?.title ?? "录制…") {
+            model.recording = model.recording == action ? nil : action
+          }
+          Button("移除") { model.recording = nil; model.profile.shortcuts.extra[action] = nil }
+            .disabled(model.profile.shortcuts.extra[action] == nil)
+        }
+      }
+      Text("新建文字会保留已有草稿。清空仅影响当前暂存页，10 秒内可撤销。").foregroundStyle(.secondary)
+    }
+    Section("面板内") {
+      LabeledContent("新建文字", value: "⌘N")
+      LabeledContent("查找文件", value: "⌘F")
+      LabeledContent("打开设置", value: "⌘,")
+    }
+  }
+
+  @ViewBuilder private var appearance: some View {
+    Section("面板") {
+      Picker("面板尺寸", selection: $model.profile.size) {
+        ForEach(PanelSize.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+      }.pickerStyle(.segmented)
+    }
+    LayoutSettings(model: model)
     Section("外观与交互") {
       Toggle("在屏幕顶部显示胶囊", isOn: $model.capsuleEnabled)
       Toggle("极简胶囊，空闲时隐藏", isOn: $model.minimalCapsule)
         .disabled(!model.capsuleEnabled)
-        .help("收起后短暂显示暂存文件，隐藏后按 ⌃⌥D 取用。")
+        .help("收起后短暂显示暂存文件，隐藏后可点击菜单栏图标取用。")
       Toggle("指针悬停在胶囊上时展开", isOn: $model.hoverExpand)
         .disabled(!model.capsuleEnabled)
       Toggle("全屏时隐藏自动提示", isOn: $model.avoidFullScreen)
@@ -298,21 +413,39 @@ struct PreferencesView: View {
   @ViewBuilder private var clipboard: some View {
     Section("剪贴板历史") {
       Toggle("记录新复制的内容", isOn: $model.recordClips)
-      Toggle("从屏幕底部调出历史     ⌘⇧V", isOn: $model.clipHotkey)
-      if model.clipKeyFailed {
-        Text("快捷键被占用。关闭冲突的快捷键后，重新开启此选项即可。")
-          .foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+      if let until = model.pausedUntil, until > Date() {
+        HStack {
+          Text("已暂停至 " + until.formatted(date: .omitted, time: .shortened))
+          Spacer()
+          Button("结束暂停") { model.pausedUntil = nil }
+        }
+      } else if model.recordClips {
+        HStack {
+          Button("暂停 10 分钟") { model.pausedUntil = Date().addingTimeInterval(600) }
+          Button("暂停 1 小时") { model.pausedUntil = Date().addingTimeInterval(3600) }
+        }
+      }
+      Toggle("本机加密备份，重启后恢复历史和分组", isOn: Binding(
+        get: { model.backupClips }, set: { if $0 { model.backupClips = true } else { confirmClips = true } }))
+        .alert("删除本机剪贴板备份？", isPresented: $confirmClips) {
+          Button("取消", role: .cancel) {}
+          Button("关闭并删除备份", role: .destructive) { model.backupClips = false }
+        } message: { Text("当前历史和分组将保留到退出。系统剪贴板不受影响。") }
+        .help("关闭会删除本机备份，当前历史保留到退出。")
+      if !model.clipBackupError.isEmpty {
+        Text(model.clipBackupError).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
       }
       if state.readBlocked {
         Text("系统已阻止读取。请在系统设置中允许Islet从其他 App 粘贴。")
           .foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
       }
-      Text("最多保留 50 条，仅存于本机内存，退出即清空。跳过带有保密标记的内容，普通文本中的敏感信息仍可能被记录。")
+      Text("最多保留 \(model.clipCapacity) 条，内容总量上限 96 MiB。关闭备份将删除本机备份，退出后清空历史。跳过带有保密标记的内容，普通文本中的敏感信息仍可能被记录。")
         .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
     }
+    if let clips = model.clipState { ClipManagement(model: model, state: clips) }
     Section("隐私") {
       Picker("未固定记录保留时间", selection: $model.clipLifetime) {
-        Text("直到退出").tag(0)
+        Text(model.backupClips ? "不自动过期" : "直到退出").tag(0)
         Text("10 分钟").tag(600)
         Text("1 小时").tag(3600)
         Text("24 小时").tag(86400)
