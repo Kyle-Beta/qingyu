@@ -2,6 +2,28 @@ import AppKit
 import Combine
 import SwiftUI
 
+private struct ClipSearchInput: Sendable {
+  let revision: UUID
+  let content: String
+  let source: String?
+
+  func match(_ term: String) -> ClipMatch {
+    if let range = content.localizedStandardRange(of: term) {
+      // Only send a short excerpt back to the card, even for multi-megabyte text.
+      let start = content.index(range.lowerBound, offsetBy: -36, limitedBy: content.startIndex)
+        ?? content.startIndex
+      let excerpt = (start == content.startIndex ? "" : "…") + content[start...].prefix(200)
+      return ClipMatch(found: true, excerpt: String(excerpt))
+    }
+    return ClipMatch(found: source?.localizedStandardContains(term) == true, excerpt: nil)
+  }
+}
+
+private struct ClipMatch: Sendable {
+  let found: Bool
+  let excerpt: String?
+}
+
 struct ClipGroup: Identifiable {
   let id = UUID()
   let name: String
@@ -13,14 +35,20 @@ final class ClipState: ObservableObject {
   let history: ClipHistory
   // Keyboard navigation and SwiftUI redraws share one search over the current history.
   private var cachedResults: [ClipItem]?
-  private var searchMatches: [UUID: Bool] = [:]
+  private var searchMatches: [UUID: ClipMatch] = [:]
+  private var searchTask: Task<Void, Never>?
+  private var pendingSearch = Set<UUID>()
+  @Published private(set) var searchingHistory = false
+  var searchTerm: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
   private var rangeAnchor: UUID?
   @Published private var entries: [ClipItem] = [] { didSet { cachedResults = nil } }
   @Published var query = "" {
     didSet {
       if !query.isEmpty && !searchEditing { searchEditing = true }
       cachedResults = nil
+      cancelSearch()
       searchMatches.removeAll(keepingCapacity: true)
+      refreshSearch()
       clearSelection()
     }
   }
@@ -47,19 +75,20 @@ final class ClipState: ObservableObject {
   var commit: ([ClipItem], Bool, Bool) -> Void = { _, _, _ in }
   var useSuggestion: (ClipItem) -> Void = { _ in }
   var collect: ([ClipItem]) -> Void = { _ in }
-  var previewImage: (ClipItem) -> Void = { _ in }
-  var endImagePreview: () -> Bool = { false }
+  var showPreview: (ClipItem) -> Void = { _ in }
+  var endPreview: () -> Bool = { false }
   private var pendingPreview: UUID?
 
   // A short press during the first decode should never type into the search field.
   func requestPreview(_ selection: ClipItem) {
     // The menu may have opened before the thumbnail finished.
     guard let item = filtered.first(where: { $0.id == selection.id }) else { return }
-    if item.isImagePreview {
+    if item.canPreview {
+      searchEditing = false
       pendingPreview = nil
-      previewImage(item)
+      showPreview(item)
     } else if item.isPreviewPending {
-      _ = endImagePreview()
+      _ = endPreview()
       selectedID = item.id
       pendingPreview = pendingPreview == item.id ? nil : item.id
     }
@@ -68,7 +97,7 @@ final class ClipState: ObservableObject {
   func cancelPreview() -> Bool {
     let waiting = pendingPreview != nil
     pendingPreview = nil
-    return endImagePreview() || waiting
+    return endPreview() || waiting
   }
 
   func cancelMultiSelection() {
@@ -112,6 +141,7 @@ final class ClipState: ObservableObject {
         let revisions = Set(items.map(\.searchRevision))
         self.searchMatches = self.searchMatches.filter { revisions.contains($0.key) }
       }
+      self.refreshSearch()
       let active = Set(items.map(\.id))
       for i in self.groups.indices where !self.groups[i].members.isSubset(of: active) {
         self.groups[i].members.formIntersection(active)
@@ -122,19 +152,65 @@ final class ClipState: ObservableObject {
       {
         self.pendingPreview = nil
         if item.isImagePreview && !self.creating && !self.confirmingClear {
-          self.previewImage(item)
+          self.showPreview(item)
         }
       }
     }
   }
 
-  private func matches(_ item: ClipItem, term: String) -> Bool {
-    if term.isEmpty { return true }
-    if let match = searchMatches[item.searchRevision] { return match }
-    let match = item.sourceName?.localizedStandardContains(term) == true
-      || item.searchable.localizedStandardContains(term)
-    searchMatches[item.searchRevision] = match
-    return match
+  private func cancelSearch() {
+    searchTask?.cancel()
+    searchTask = nil
+    pendingSearch.removeAll()
+    if searchingHistory { searchingHistory = false }
+  }
+
+  private func refreshSearch() {
+    let term = searchTerm
+    guard !term.isEmpty else { return }
+    let inputs = entries.compactMap { item -> ClipSearchInput? in
+      guard searchMatches[item.searchRevision] == nil else { return nil }
+      return ClipSearchInput(revision: item.searchRevision, content: item.searchable, source: item.sourceName)
+    }
+    let revisions = Set(inputs.map(\.revision))
+    guard revisions != pendingSearch else { return }
+    cancelSearch()
+    if inputs.reduce(0, { $0 + $1.content.utf8.count }) < 65_536 {
+      for input in inputs { searchMatches[input.revision] = input.match(term) }
+      return
+    }
+    pendingSearch = revisions
+    searchingHistory = true
+    searchTask = Task { [weak self] in
+      do { try await Task.sleep(for: .milliseconds(60)) } catch { return }
+      let worker = Task.detached(priority: .userInitiated) {
+        var results = [UUID: ClipMatch]()
+        for input in inputs {
+          if Task.isCancelled { break }
+          results[input.revision] = input.match(term)
+        }
+        return results
+      }
+      let results = await withTaskCancellationHandler {
+        await worker.value
+      } onCancel: { worker.cancel() }
+      guard let self, !Task.isCancelled else { return }
+      self.searchMatches.merge(results) { _, new in new }
+      self.cachedResults = nil
+      self.pendingSearch.removeAll()
+      self.searchTask = nil
+      self.searchingHistory = false
+      self.reconcileSelection()
+    }
+  }
+
+  func cardTitle(_ item: ClipItem) -> String {
+    guard !searchTerm.isEmpty, let match = searchMatches[item.searchRevision] else { return item.title }
+    if let excerpt = match.excerpt {
+      if item.kind == .text { return excerpt }
+      return item.title.localizedStandardContains(searchTerm) ? item.title : excerpt
+    }
+    return item.sourceName.map { $0 + " · " + item.title } ?? item.title
   }
 
   var filtered: [ClipItem] {
@@ -145,7 +221,7 @@ final class ClipState: ObservableObject {
     let results = entries.filter {
       (!pinnedOnly || $0.pinned) && (members?.contains($0.id) ?? true)
         && (filter == nil || filter == $0.kind || (filter == .image && $0.hasImageCard))
-        && matches($0, term: term)
+        && (term.isEmpty || searchMatches[$0.searchRevision]?.found == true)
     }
     cachedResults = results
     return results
@@ -293,6 +369,38 @@ final class ClipState: ObservableObject {
     if ids.isEmpty { clear() } else { removeVisible(ids) }
   }
 
+  var lifetime: () -> Int = { 0 }
+  private typealias UndoBatch = (cards: [(Int, ClipItem)], groups: [ClipGroup], deadline: Date)
+  @Published private var undoBatch: UndoBatch?
+  private var undoTimeout: Task<Void, Never>?
+  var canUndoRemoval: Bool { undoBatch != nil }
+  var deletedCount: Int { undoBatch?.cards.count ?? 0 }
+
+  func discardUndo() {
+    guard undoBatch != nil else { return }
+    undoTimeout?.cancel()
+    undoTimeout = nil
+    undoBatch = nil
+  }
+
+  func undoRemoval() {
+    guard let batch = undoBatch else { return }
+    discardUndo()
+    guard batch.deadline > Date() else { return }
+    let restored = history.restore(batch.cards, lifetime: lifetime())
+    guard !restored.isEmpty else {
+      feedback = "记录已过期、重复或空间不足"
+      return
+    }
+    for old in batch.groups {
+      guard let index = groups.firstIndex(where: { $0.id == old.id }) else { continue }
+      groups[index].members.formUnion(old.members.intersection(restored))
+    }
+    reconcileSelection()
+    if let first = filtered.first(where: { restored.contains($0.id) }) { selectedID = first.id }
+    feedback = "已恢复 \(restored.count) 条记录"
+  }
+
   private func removeVisible(_ ids: Set<UUID>) {
     let visible = filtered
     let actual = ids.intersection(visible.map(\.id))
@@ -301,13 +409,23 @@ final class ClipState: ObservableObject {
     let index = visible.firstIndex { actual.contains($0.id) } ?? 0
     let remaining = visible.filter { !actual.contains($0.id) }
     let next = survivor ?? (remaining.isEmpty ? nil : remaining[min(index, remaining.count - 1)].id)
+    discardUndo()
+    let removed = entries.enumerated().compactMap { index, item in
+      actual.contains(item.id) ? (index, item) : nil
+    }
+    undoBatch = (removed, groups, Date().addingTimeInterval(10))
+    undoTimeout = Task { [weak self] in
+      do { try await Task.sleep(for: .seconds(10)) } catch { return }
+      self?.discardUndo()
+    }
     history.remove(actual)
     marked.removeAll { actual.contains($0) }
     selectedID = next
-    feedback = "已删除 \(actual.count) 条记录"
+    feedback = ""
   }
 
   func clear() {
+    discardUndo()
     cancelRemoval()
     history.clear()
     groups.removeAll()
@@ -315,7 +433,15 @@ final class ClipState: ObservableObject {
   }
 }
 
+private struct ClipHost: View {
+  let state: ClipState?
+  var body: some View {
+    if let state { ClipStrip(state: state) }
+  }
+}
+
 private final class ClipWindow: NSPanel {
+  weak var host: NSHostingView<ClipHost>?
   override var canBecomeKey: Bool { true }
   override var canBecomeMain: Bool { false }
   var state: ClipState!
@@ -354,6 +480,10 @@ private final class ClipWindow: NSPanel {
         state.searchToken += 1
         return true
       }
+      if key == "z", !editingSearch {
+        if !event.isARepeat { state.undoRemoval() }
+        return true
+      }
       if key == "a", !editingSearch {
         if !event.isARepeat { state.markAllVisible() }
         return true
@@ -378,7 +508,7 @@ private final class ClipWindow: NSPanel {
         return true
       case 49 where mods.isEmpty && !editingSearch:
         guard let item = state.filtered.first(where: { $0.id == state.selectedID }),
-          item.isImagePreview || item.isPreviewPending
+          item.canPreview || item.isPreviewPending
         else { return false }
         if !event.isARepeat { state.requestPreview(item) }
         return true
@@ -452,9 +582,10 @@ final class ClipboardController: NSObject, NSWindowDelegate {
     self.board = board
     state = ClipState(ClipHistory(board: board))
     super.init()
+    state.lifetime = { [weak model] in model?.clipLifetime ?? 0 }
     state.close = { [weak self] in self?.cancel() }
-    state.endImagePreview = { [weak self] in self?.preview.close() ?? false }
-    state.previewImage = { [weak self] item in
+    state.endPreview = { [weak self] in self?.preview.close() ?? false }
+    state.showPreview = { [weak self] item in
       guard let self, let window = self.window, window.isVisible else { return }
       if self.preview.currentID == item.id {
         self.preview.close()
@@ -467,7 +598,7 @@ final class ClipboardController: NSObject, NSWindowDelegate {
     state.$selectedID.removeDuplicates().sink { [weak self] id in
       guard let self, let previous = self.preview.currentID, previous != id else { return }
       guard let window = self.window, let next = self.state.filtered.first(where: { $0.id == id }),
-        next.isImagePreview
+        next.canPreview
       else {
         self.preview.close()
         return
@@ -590,7 +721,8 @@ final class ClipboardController: NSObject, NSWindowDelegate {
     panel.isRestorable = false
     panel.delegate = self
     let container = NSView(frame: frame)
-    let host = NSHostingView(rootView: ClipStrip(state: state))
+    let host = NSHostingView(rootView: ClipHost(state: state))
+    panel.host = host
     host.sizingOptions = []
     container.embed(host, frame: frame, radius: 0)
     panel.contentView = container
@@ -631,6 +763,7 @@ final class ClipboardController: NSObject, NSWindowDelegate {
     let size = destination.size
     if window?.frame.size != size { window = makeWindow(size: size) }
     guard let window else { return }
+    window.host?.rootView = ClipHost(state: state)
     window.setFrame(destination, display: true)
     NSApp.activate(ignoringOtherApps: true)
     window.makeKeyAndOrderFront(nil)
@@ -667,7 +800,10 @@ final class ClipboardController: NSObject, NSWindowDelegate {
   func dismiss() {
     _ = state.cancelPreview()
     guard isVisible else { return }
+    state.discardUndo()
     window?.orderOut(nil)
+    // Keep recording copies, but detach the card views and their timelines while hidden.
+    window?.host?.rootView = ClipHost(state: nil)
     origin = nil
     localEditor = nil
     state.query = ""

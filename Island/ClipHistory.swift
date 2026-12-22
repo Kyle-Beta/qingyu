@@ -86,6 +86,7 @@ struct ClipItem: Identifiable {
   fileprivate var thumbnailIsFullSize = false
   fileprivate(set) var isImagePreview = false
   fileprivate(set) var isPreviewPending = false
+  var canPreview: Bool { isImagePreview || kind == .text || kind == .link }
   var hasImageCard: Bool { isImagePreview || isPreviewPending || kind == .image }
   fileprivate var previewFile: URL?
   fileprivate(set) var sourceIcon: NSImage? = nil
@@ -456,6 +457,31 @@ final class ClipHistory: ObservableObject {
     guard !ids.isEmpty else { return }
     for id in ids { previews.removeValue(forKey: id)?.cancel() }
     items.removeAll { ids.contains($0.id) }
+  }
+
+  // Never evict a newer copy or extend the original privacy deadline for undo.
+  func restore(_ cards: [(Int, ClipItem)], lifetime: Int) -> Set<UUID> {
+    let cutoff = lifetime > 0 ? Date().addingTimeInterval(-Double(lifetime)) : Date.distantPast
+    var updated = items
+    var bytes = items.reduce(0) { $0 + $1.byteCount }
+    var restored = Set<UUID>()
+    for (index, item) in cards {
+      guard item.pinned || item.date > cutoff, updated.count < 50,
+        bytes + item.byteCount <= 96 * Self.mib,
+        !updated.contains(where: { $0.id == item.id || $0.matches(item) }) else { continue }
+      let position = item.pinned ? min(index, updated.prefix(while: \.pinned).count)
+        : updated.firstIndex { !$0.pinned && $0.recency < item.recency } ?? updated.count
+      updated.insert(item, at: position)
+      bytes += item.byteCount
+      restored.insert(item.id)
+    }
+    if !restored.isEmpty {
+      items = updated
+      for item in updated where restored.contains(item.id) && item.isPreviewPending {
+        loadThumbnail(item.payload, id: item.id)
+      }
+    }
+    return restored
   }
 
   func clear() {

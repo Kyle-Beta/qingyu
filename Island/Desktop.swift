@@ -453,12 +453,19 @@ final class Desktop: NSObject, NSApplicationDelegate {
     model.pomodoro.changed = { [weak self] in
       guard let self else { return }
       if self.model.pomodoro.state == .finished {
-        self.model.live.recordCompletion(self.model.pomodoro.label + "结束")
+        self.model.live.recordCompletion(self.model.pomodoro.label + "结束", timerFinished: true)
       }
       self.refreshBadge()
     }
+    let soundEnabled = { UserDefaults.standard.object(forKey: "reminderSound") as? Bool ?? true }
+    model.pomodoro.playBeep = {
+      guard soundEnabled() else { return }
+      guard let tone = NSSound(named: "Tink") else { NSSound.beep(); return }
+      tone.stop()
+      tone.play()
+    }
     model.live.playReminder = {
-      guard UserDefaults.standard.object(forKey: "reminderSound") as? Bool ?? true else { return }
+      guard soundEnabled() else { return }
       NSSound(named: "Glass")?.play()
     }
     model.live.listen()
@@ -527,7 +534,7 @@ final class Desktop: NSObject, NSApplicationDelegate {
     }.store(in: &subscriptions)
     hotkey.pressed = { [weak self] in
       guard let self, !self.model.isChoosing else { return }
-      if self.panel.isVisible && self.panel.isKeyWindow { self.hide() } else { self.show() }
+      if self.panel.isVisible && self.panel.isKeyWindow { self.hide() } else { self.openPanel() }
     }
     model.$hotkeyEnabled.sink { [weak self] enabled in
       guard let self else { return }
@@ -578,7 +585,7 @@ final class Desktop: NSObject, NSApplicationDelegate {
       self.hide()
     }
     setInteractionRate(fast: false)
-    show()
+    openPanel()
     #if !INTEGRATION
     InstalledUpdate.acknowledgeLaunch(CommandLine.arguments, current: Bundle.main.bundleURL)
     #endif
@@ -825,7 +832,7 @@ final class Desktop: NSObject, NSApplicationDelegate {
     } else if panel.isVisible {
       hide()
     } else {
-      show()
+      openPanel()
     }
   }
 
@@ -843,7 +850,14 @@ final class Desktop: NSObject, NSApplicationDelegate {
   }
   @objc func openClips() { model.openHistory() }
   @objc func settings() { model.openSettings() }
-  @objc func openPanel() { show() }
+  // Normal launches and manual opens start on Live. Content-specific actions
+  // use show() directly so imports, drops and results keep their destination.
+  @objc func openPanel() {
+    if !panel.isVisible && model.archiveScreen == nil && !model.capture.selecting {
+      model.showingLive = true
+    }
+    show()
+  }
   @objc func pickFiles() {
     show()
     model.choose()
@@ -855,7 +869,7 @@ final class Desktop: NSObject, NSApplicationDelegate {
   }
   func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool
   {
-    show()
+    openPanel()
     return true
   }
   private var updateBlocker: String? {

@@ -261,13 +261,27 @@ struct ClipStrip: View {
     .background(Color.primary.opacity(open ? 0.07 : 0), in: Capsule())
   }
 
+  private var undoButton: some View {
+    HStack(spacing: 8) {
+      Text(state.feedback.isEmpty ? "已删除 \(state.deletedCount) 条记录" : state.feedback)
+      Button(state.searchEditing ? "撤销删除" : "撤销  ⌘Z") { state.undoRemoval() }.buttonStyle(.link)
+    }
+  }
+
   private var placeholder: some View {
     VStack(spacing: 10) {
       Image(systemName: "doc.on.clipboard").font(.system(size: 32))
         .foregroundStyle(.secondary).frame(height: 44)
-      if !state.feedback.isEmpty {
+      if state.searchingHistory {
+        ProgressView("正在搜索…").controlSize(.small)
+      } else if state.canUndoRemoval {
+        undoButton
+      } else if !state.feedback.isEmpty {
         Text(state.feedback)
-        Button("剪贴板设置") { state.settings() }
+        HStack {
+          Button("查看全部") { state.feedback = ""; state.showGroup() }
+          Button("剪贴板设置") { state.settings() }
+        }
       } else if state.filter != nil || !state.query.isEmpty {
         Text("没有匹配的内容").font(.headline)
         Button("查看全部") { state.showGroup() }
@@ -312,7 +326,9 @@ struct ClipStrip: View {
     }
     .id(state.focusToken)
     .overlay(alignment: .bottomTrailing) {
-      if !state.feedback.isEmpty {
+      if state.canUndoRemoval {
+        undoButton.font(.caption).padding(.trailing, 24).padding(.bottom, 2)
+      } else if !state.feedback.isEmpty {
         Text(state.feedback).font(.caption).padding(.trailing, 24).padding(.bottom, 2)
       }
     }
@@ -379,7 +395,7 @@ private struct ClipCard: View {
           } label: {
             Image(nsImage: IslandMark.template).frame(width: 24, height: 24)
           }.help("送到Islet  ⌘↩").accessibilityLabel("送到Islet")
-          if item.isImagePreview || item.isPreviewPending {
+          if item.canPreview || item.isPreviewPending {
             Button {
               state.requestPreview(item)
             } label: {
@@ -448,7 +464,7 @@ private struct ClipCard: View {
   }
 
   @ViewBuilder private func cardActions(_ pinTitle: String, shortcuts: Bool) -> some View {
-    if item.isImagePreview || item.isPreviewPending {
+    if item.canPreview || item.isPreviewPending {
       Button(shortcuts ? "快速查看    空格" : "快速查看") { state.requestPreview(item) }
     }
     if let tip = item.suggestion { Button(tip.title) { state.useSuggestion(item) } }
@@ -490,6 +506,23 @@ private struct ClipCard: View {
     .clipped()
     .accessibilityElement(children: .ignore)
     .accessibilityLabel(item.isPreviewPending ? "\(item.title)，正在载入" : item.title)
+  }
+
+  private var highlightedTitle: Text {
+    let term = state.searchTerm
+    guard !term.isEmpty else { return Text(item.title) }
+    let title = state.cardTitle(item)
+    var output = AttributedString()
+    var value = title
+    while let range = value.localizedStandardRange(of: term), !range.isEmpty {
+      output += AttributedString(value[..<range.lowerBound])
+      var marked = AttributedString(value[range])
+      marked.backgroundColor = Color.yellow.opacity(0.45)
+      output += marked
+      value = String(value[range.upperBound...])
+    }
+    output += AttributedString(value)
+    return Text(output)
   }
 
   private func card(image: NSImage?, showSuggestion: Bool) -> some View {
@@ -534,7 +567,7 @@ private struct ClipCard: View {
         Image(systemName: "safari").font(.system(size: 34, weight: .regular))
           .foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity)
           .background(Color.primary.opacity(0.035)).accessibilityHidden(true)
-        Text(item.title).lineLimit(2).truncationMode(.middle).font(.system(size: 12))
+        highlightedTitle.lineLimit(2).truncationMode(.middle).font(.system(size: 12))
           .foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading)
           .padding(.horizontal, 13).padding(.top, 7)
       } else {
@@ -552,7 +585,7 @@ private struct ClipCard: View {
   @ViewBuilder private var preview: some View {
     switch item.kind {
     case .text:
-      Text(item.title).font(.system(size: 13)).lineSpacing(1.5).lineLimit(8)
+      highlightedTitle.font(.system(size: 13)).lineSpacing(1.5).lineLimit(8)
         .multilineTextAlignment(.leading).truncationMode(.tail)
     case .link:
       VStack(spacing: 7) {
@@ -570,7 +603,7 @@ private struct ClipCard: View {
         if let image = item.thumbnail {
           Image(nsImage: image).resizable().scaledToFit().frame(width: 60, height: 60)
         }
-        Text(item.title).fontWeight(.medium).lineLimit(2)
+        highlightedTitle.fontWeight(.medium).lineLimit(2)
           .truncationMode(.middle).multilineTextAlignment(.center)
       }
     }

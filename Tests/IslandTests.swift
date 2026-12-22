@@ -53,6 +53,21 @@ struct IslandTests {
     desktop.mostRecentTrigger = .distantPast
     desktop.updateDrag(down: false, point: top)
     precondition(!panel.isVisible)
+    desktop.openPanel()
+    precondition(model.showingLive)
+    model.showingLive = false
+    desktop.openPanel()
+    precondition(!model.showingLive)
+    desktop.hide()
+    model.draft = "保留草稿"
+    desktop.openPanel()
+    precondition(model.showingLive && model.draft == "保留草稿")
+    desktop.hide()
+    desktop.show(on: screen, forDrop: true)
+    precondition(!model.showingLive && model.draft == "保留草稿")
+    desktop.hide()
+    model.draft = ""
+    print("PASS · manual opens default to Live, visible pages and shelf drops stay intact")
     let pb = NSPasteboard.withUniqueName()
     defer { pb.releaseGlobally() }
     let sample = "hello world - 你好"
@@ -97,8 +112,34 @@ struct IslandTests {
     precondition(sounds == 1)
     soundProbe.organizationNotice("test", failed: true)
     precondition(sounds == 1 && NSSound(named: "Glass") != nil)
+    let alarm = Pomodoro()
+    let reminder = IslandLive()
+    var beeps = 0
+    reminder.playReminder = { preconditionFailure("Unexpected ordinary reminder during timer alarm") }
+    alarm.playBeep = { beeps += 1 }
+    alarm.changed = { [weak alarm] in
+      guard let alarm, alarm.state == .finished else { return }
+      reminder.recordCompletion(alarm.label + "结束", timerFinished: true)
+    }
+    let start = Date()
+    alarm.toggle(now: start)
+    alarm.toggle(now: start.addingTimeInterval(1))
+    precondition(beeps == 0)
+    alarm.toggle(now: start)
+    alarm.tick(start.addingTimeInterval(1500))
+    alarm.tick(start.addingTimeInterval(1501))
+    reminder.soundReminder()
+    precondition(beeps == 1 && reminder.recent.count == 1)
+    try await Task.sleep(for: .milliseconds(900))
+    precondition(beeps == 3 && NSSound(named: "Tink") != nil)
+    alarm.toggle(now: start)
+    alarm.tick(start.addingTimeInterval(300))
+    precondition(beeps == 4 && reminder.recent.first?.message == "休息结束")
+    alarm.reset(resting: false)
     let live = model.live
     try await Task.sleep(for: .milliseconds(650))
+    precondition(beeps == 4)
+    print("PASS · three timer beeps, no extra reminder, reset cancels remaining beeps")
     try await snap("live")
     for n in 1...25 { live.recordCompletion("测试 \(n)") }
     precondition(live.recent.count == 20 && !live.active && live.recent.first?.message == "测试 25")
@@ -746,7 +787,13 @@ struct IslandTests {
     precondition(state.pendingDeletionCount == 3)
     key(36, "\r")
     precondition(history.items.map(\.title) == ["独立外部记录"])
-    precondition(state.filtered.isEmpty && state.marked.isEmpty)
+    precondition(state.filtered.isEmpty && state.marked.isEmpty && state.canUndoRemoval)
+    key(6, "z", .command)
+    precondition(history.items.map(\.id) == fullHistory && state.filtered.map(\.id) == matches)
+    precondition(!state.canUndoRemoval)
+    state.markAllVisible()
+    state.deleteSelection()
+    state.confirmRemoval()
     state.showGroup()
     try await Task.sleep(for: .milliseconds(120))
     record("单条删除测试")
@@ -754,6 +801,39 @@ struct IslandTests {
     key(117, "\u{F728}")
     precondition(history.items.map(\.title) == ["独立外部记录"] && !state.confirmingClear)
     precondition(state.selectedID == history.items.first?.id)
+    key(6, "z", .command)
+    precondition(history.items.first?.title == "单条删除测试")
+    state.groupName = "撤销检查"
+    state.addGroup()
+    let undoGroup = state.group!
+    let restoredItem = history.items[0]
+    state.toggleMembership(restoredItem, in: undoGroup)
+    state.remove(restoredItem)
+    precondition(state.filtered.isEmpty)
+    state.undoRemoval()
+    precondition(state.filtered.map(\.id) == [restoredItem.id])
+    state.clear()
+    let longText = String(repeating: "一段长文本和代码示例\n", count: 8000) + "末尾关键字"
+    record(longText)
+    record("短句")
+    state.query = "短句"
+    precondition(state.searchingHistory)
+    state.query = "末尾关键字"
+    for _ in 0..<100 where state.searchingHistory { try await Task.sleep(for: .milliseconds(20)) }
+    precondition(!state.searchingHistory && state.filtered.count == 1)
+    let longCard = state.filtered[0]
+    precondition(state.cardTitle(longCard).contains("末尾关键字") && state.selectedID == longCard.id)
+    key(125, "")
+    key(49, " ")
+    let scroll = strip.childWindows?.first(where: { $0.isVisible })?.contentView as? NSScrollView
+    precondition(clips.previewID == longCard.id && (scroll?.documentView as? NSTextView)?.string == longText)
+    key(53, "")
+    precondition(clips.previewID == nil && clips.isVisible)
+    state.remove(longCard)
+    precondition(state.canUndoRemoval)
+    clips.dismiss()
+    precondition(!state.canUndoRemoval && !state.searchingHistory)
+    print("PASS · undo, group restoration, latest search, full text preview and dismiss cleanup")
     clips.stop()
     print("PASS · clipboard keyboard select all, protected search editing, confirm/cancel batch, and single delete")
     print("PASS · bottom clipboard, search, filters, arrows, return, quick pick and escape")

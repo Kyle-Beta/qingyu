@@ -57,6 +57,17 @@ struct ClipTests {
     precondition(history.items.count == 2 && history.items[1].title == "new copy")
     history.clear()
     print("PASS · excluded source, expiration on display while paused, pinned and new copies")
+    text("undo expiry")
+    let expiredCard = history.items[0]
+    history.remove(expiredCard.id)
+    try await Task.sleep(for: .milliseconds(1050))
+    precondition(history.restore([(0, expiredCard)], lifetime: 1).isEmpty)
+    text("undo expiry")
+    let replacement = history.items[0]
+    precondition(history.restore([(0, expiredCard)], lifetime: 0).isEmpty)
+    precondition(history.items.map(\.id) == [replacement.id])
+    history.clear()
+    print("PASS · undo rejects expired cards and preserves newer copies")
     let sample = "  你好\nnew line\t🙂  "
     let formatted = NSPasteboardItem()
     let html = Data("<b>hello</b>".utf8)

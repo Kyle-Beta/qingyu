@@ -109,8 +109,14 @@ final class IslandLive: NSObject, ObservableObject {
   private func remember(_ row: Row) {
     recent = [row] + recent.prefix(19)
   }
-  func recordCompletion(_ title: String, result: URL? = nil, date: Date = Date()) {
-    soundReminder()
+  func recordCompletion(_ title: String, result: URL? = nil, date: Date = Date(),
+                        timerFinished: Bool = false) {
+    if timerFinished {
+      // Keep ordinary reminders out of the timer's three-beep sequence.
+      lastSound = ProcessInfo.processInfo.systemUptime
+    } else {
+      soundReminder()
+    }
     remember(Row(id: UUID().uuidString, message: title, phase: .completed,
                  detail: "", origin: nil, page: nil, date: date, result: result))
   }

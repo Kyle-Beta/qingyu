@@ -10,7 +10,9 @@ trap 'rm -rf "$work"' EXIT
 candidate="$work/$app"
 mkdir -p "$candidate/Contents/"{MacOS,Resources}
 export CLANG_MODULE_CACHE_PATH="${TMPDIR:-/tmp}/DropIsland-modules"
-cp Build/Islet.icns "$candidate/Contents/Resources/Islet.icns"
+cat Island/IslandMark.swift Build/Icon.swift > "$work/Icon.swift"
+swift "$work/Icon.swift" "$work/Islet.iconset"
+iconutil -c icns "$work/Islet.iconset" -o "$candidate/Contents/Resources/Islet.icns"
 swiftc -swift-version 5 -target "$(uname -m)-apple-macos15" -O Island/*.swift -o "$candidate/Contents/MacOS/DropIsland"
 cp Build/island-run "$candidate/Contents/Resources/island-run"
 cp Build/island-ai-hook "$candidate/Contents/Resources/island-ai-hook"

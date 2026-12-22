@@ -10,6 +10,8 @@ final class Pomodoro: ObservableObject {
   private var focus = 25, rest = 5
   private var deadline: Date?
   private var timer: Timer?
+  private var alarm: Task<Void, Never>?
+  var playBeep = {}
   var changed = {}
   var minutes: Int { resting ? rest : focus }
   var label: String { resting ? "休息" : "专注" }
@@ -21,6 +23,8 @@ final class Pomodoro: ObservableObject {
     seconds = value * 60
   }
   func reset(resting: Bool) {
+    alarm?.cancel()
+    alarm = nil
     timer?.invalidate()
     timer = nil
     deadline = nil
@@ -64,6 +68,14 @@ final class Pomodoro: ObservableObject {
       self.deadline = nil
       state = .finished
       if !resting { rounds += 1 }
+      playBeep()
+      alarm = Task { [weak self] in
+        for _ in 0..<2 {
+          do { try await Task.sleep(for: .milliseconds(320)) } catch { return }
+          guard let self, self.state == .finished else { return }
+          self.playBeep()
+        }
+      }
       changed()
     }
   }

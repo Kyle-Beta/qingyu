@@ -130,23 +130,15 @@ struct PreferencesView: View {
     Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String ?? "Islet"
   private static let version =
     Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
-  private static let icon: NSImage = {
-    if let file = Bundle.main.object(forInfoDictionaryKey: "CFBundleIconFile") as? String,
-      let url = Bundle.main.url(forResource: file, withExtension: "icns"),
-      let image = NSImage(contentsOf: url)
-    {
-      return image
-    }
-    return NSWorkspace.shared.icon(forFile: Bundle.main.bundlePath)
-  }()
 
   var body: some View {
     VStack(spacing: 0) {
       HStack(spacing: 10) {
-        Image(nsImage: Self.icon)
+        Image(nsImage: IslandMark.template)
           .resizable()
+          .scaledToFit()
           .frame(width: 48, height: 48)
-          .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+          .foregroundStyle(Mono.ink)
           .accessibilityHidden(true)
         VStack(alignment: .leading, spacing: 3) {
           Text(Self.name).font(.headline)
@@ -267,7 +259,7 @@ struct PreferencesView: View {
       }
       HStack {
         Toggle("提醒声音", isOn: $reminderSound)
-          .help("网页、任务和番茄钟共用。连续提醒在 1.5 秒内只响一次。")
+          .help("番茄钟到点连响三声。网页和任务提醒在 1.5 秒内只响一次。")
         Button("试听") { NSSound(named: "Glass")?.play() }
       }
       Toggle("重新启动时恢复暂存文件和草稿", isOn: $model.restoreShelf)
