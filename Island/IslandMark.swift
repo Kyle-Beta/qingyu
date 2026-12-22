@@ -38,7 +38,7 @@ enum IslandMark {
       return true
     }
     image.isTemplate = true
-    image.accessibilityDescription = "轻屿"
+    image.accessibilityDescription = "Islet"
     return image
   }()
 }

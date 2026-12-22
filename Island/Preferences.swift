@@ -127,7 +127,7 @@ struct PreferencesView: View {
   let chooseFolder: () -> Void
 
   private static let name =
-    Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String ?? "轻屿"
+    Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String ?? "Islet"
   private static let version =
     Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
   private static let icon: NSImage = {
@@ -143,7 +143,11 @@ struct PreferencesView: View {
   var body: some View {
     VStack(spacing: 0) {
       HStack(spacing: 10) {
-        Image(nsImage: Self.icon).resizable().frame(width: 48, height: 48).accessibilityHidden(true)
+        Image(nsImage: Self.icon)
+          .resizable()
+          .frame(width: 48, height: 48)
+          .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+          .accessibilityHidden(true)
         VStack(alignment: .leading, spacing: 3) {
           Text(Self.name).font(.headline)
           if !Self.version.isEmpty {
@@ -270,7 +274,7 @@ struct PreferencesView: View {
         .help("本机保存文件路径、草稿和暂存图片。关闭后会删除恢复副本，当前暂存内容仍可使用。")
       Toggle(isOn: $model.hotkeyEnabled) {
         HStack(spacing: 8) {
-          Text("全局显示或隐藏轻屿")
+          Text("全局显示或隐藏Islet")
           Text("⌃⌥D").font(.system(.body, design: .monospaced)).foregroundStyle(.secondary)
             .accessibilityLabel("Control Option D")
         }
@@ -308,7 +312,7 @@ struct PreferencesView: View {
           .foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
       }
       if state.readBlocked {
-        Text("系统已阻止读取。请在系统设置中允许轻屿从其他 App 粘贴。")
+        Text("系统已阻止读取。请在系统设置中允许Islet从其他 App 粘贴。")
           .foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
       }
       Text("最多保留 50 条，仅存于本机内存，退出即清空。跳过带有保密标记的内容，普通文本中的敏感信息仍可能被记录。")

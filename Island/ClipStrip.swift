@@ -145,10 +145,10 @@ struct ClipStrip: View {
         Button {
           state.island()
         } label: {
-          Label { Text("送到轻屿 \(state.marked.count) 项") } icon: { Image(nsImage: IslandMark.template) }
+          Label { Text("送到Islet \(state.marked.count) 项") } icon: { Image(nsImage: IslandMark.template) }
             .padding(.horizontal, 12).frame(height: 30)
             .foregroundStyle(Mono.inverse).background(Mono.ink, in: Capsule())
-        }.help("按选择顺序送到轻屿  ⌘↩")
+        }.help("按选择顺序送到Islet  ⌘↩")
         Button {
           state.useSelection()
         } label: {
@@ -377,7 +377,7 @@ private struct ClipCard: View {
             state.island(item)
           } label: {
             Image(nsImage: IslandMark.template).frame(width: 24, height: 24)
-          }.help("送到轻屿  ⌘↩").accessibilityLabel("送到轻屿")
+          }.help("送到Islet  ⌘↩").accessibilityLabel("送到Islet")
           if item.isImagePreview || item.isPreviewPending {
             Button {
               state.requestPreview(item)
@@ -451,7 +451,7 @@ private struct ClipCard: View {
       Button(shortcuts ? "快速查看    空格" : "快速查看") { state.requestPreview(item) }
     }
     if let tip = item.suggestion { Button(tip.title) { state.useSuggestion(item) } }
-    Button(shortcuts ? "送到轻屿    ⌘↩" : "送到轻屿") { state.island(item) }
+    Button(shortcuts ? "送到Islet    ⌘↩" : "送到Islet") { state.island(item) }
     Button(pinTitle) { state.pin(item) }
     ForEach(state.groups) { group in
       Button(group.members.contains(item.id) ? "移出「\(group.name)」" : "加入「\(group.name)」") {

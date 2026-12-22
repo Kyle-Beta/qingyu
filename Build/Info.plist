@@ -3,12 +3,12 @@
 <plist version="1.0"><dict>
 <key>CFBundleIdentifier</key><string>local.kyle.DropIsland</string>
 <key>CFBundleExecutable</key><string>DropIsland</string>
-<key>CFBundleName</key><string>轻屿</string>
-<key>CFBundleDisplayName</key><string>轻屿</string>
+<key>CFBundleName</key><string>Islet</string>
+<key>CFBundleDisplayName</key><string>Islet</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleIconFile</key><string>Qingyu</string>
-<key>CFBundleShortVersionString</key><string>2.10.8</string>
-<key>CFBundleVersion</key><string>38</string>
+<key>CFBundleIconFile</key><string>Islet</string>
+<key>CFBundleShortVersionString</key><string>2.10.9</string>
+<key>CFBundleVersion</key><string>39</string>
 <key>LSFileQuarantineEnabled</key><true/>
 <key>CFBundleDevelopmentRegion</key><string>zh_CN</string>
 <key>LSMinimumSystemVersion</key><string>15.0</string>

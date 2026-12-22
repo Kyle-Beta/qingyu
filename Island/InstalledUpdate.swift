@@ -6,7 +6,9 @@ import Security
 enum InstalledUpdate {
   static let helperFlag = "--qingyu-install-update"
   static let readyFlag = "--qingyu-update-ready"
+  // Preserve the archive entry name so installed older releases can still read future packages.
   static let bundleName = "轻屿.app"
+  private static let installedBundleNames: Set<String> = [bundleName, "Islet.app"]
   static let identifier = "local.kyle.DropIsland"
   private static let prefix = ".qingyu-update-"
   private static let maxArchive = 32 << 20
@@ -89,11 +91,11 @@ enum InstalledUpdate {
 
   private static func targetURL(_ input: URL) throws -> URL {
     let target = input.standardizedFileURL
-    guard target.isFileURL, target.lastPathComponent == bundleName,
+    guard target.isFileURL, installedBundleNames.contains(target.lastPathComponent),
       target.resolvingSymlinksInPath().path == target.path,
       ["/Applications", FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications").path]
         .contains(target.deletingLastPathComponent().path)
-    else { throw Failure("请在「应用程序」文件夹中运行轻屿，再试一次。") }
+    else { throw Failure("请在「应用程序」文件夹中运行Islet，再试一次。") }
     return target
   }
 
@@ -228,7 +230,7 @@ enum InstalledUpdate {
       $0.processIdentifier != getpid() && !$0.isTerminated && $0.bundleURL?.path == target.path
     }) else {
       prepared.discard()
-      showFailure("已有一个轻屿窗口重新打开，已取消替换。")
+      showFailure("已有一个Islet窗口重新打开，已取消替换。")
       return
     }
     switch await transact(prepared, checkLaunch: { await launchAndCheck(prepared) }) {
@@ -313,7 +315,7 @@ enum InstalledUpdate {
   private static func showFailure(_ message: String) {
     let alert = NSAlert()
     alert.alertStyle = .warning
-    alert.messageText = "轻屿更新未完成"
+    alert.messageText = "Islet更新未完成"
     alert.informativeText = message
     alert.addButton(withTitle: "好")
     NSApp.activate(ignoringOtherApps: true)

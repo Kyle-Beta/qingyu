@@ -102,7 +102,7 @@ struct IslandView: View {
         VStack(spacing: 12) {
           Image(systemName: "arrow.down.to.line").font(.system(size: 38, weight: .medium))
             .foregroundStyle(Mono.ink)
-          Text("松手放入轻屿").font(.title3.bold())
+          Text("松手放入Islet").font(.title3.bold())
         }.frame(maxWidth: .infinity, maxHeight: .infinity).background(.regularMaterial)
       }
     }
@@ -138,7 +138,7 @@ struct IslandView: View {
   var header: some View {
     HStack(spacing: 6) {
       Image(nsImage: IslandMark.template).resizable().frame(width: 25, height: 20).foregroundStyle(ink)
-      Text("轻屿").font(.system(size: 16, weight: .semibold))
+      Text("Islet").font(.system(size: 16, weight: .semibold))
       if model.empty && model.hotkeyEnabled && !model.hotkeyFailed {
         Text("⌃⌥D").font(.caption).foregroundStyle(soft).padding(.horizontal, 6).padding(
           .vertical, 3
@@ -197,7 +197,7 @@ struct IslandView: View {
         Toggle("拖到屏幕顶部时唤出", isOn: $model.automatic)
         Toggle("左右摇晃文件时唤出", isOn: $model.shakeEnabled)
         Divider()
-        Button("退出轻屿") { NSApp.terminate(nil) }.disabled(model.busy)
+        Button("退出Islet") { NSApp.terminate(nil) }.disabled(model.busy)
       } label: {
         Image(systemName: "ellipsis").font(.system(size: 13, weight: .bold))
           .frame(width: 28, height: 28).background(glass, in: Circle())
