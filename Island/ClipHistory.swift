@@ -79,6 +79,8 @@ struct ClipItem: Identifiable {
   // Pinning and thumbnail updates preserve this revision.
   let searchRevision = UUID()
   let date = Date()
+  // Reusing a card changes its position, never its copy time or expiry.
+  fileprivate var recency: UInt64 = 0
   fileprivate(set) var pinned = false
   fileprivate(set) var thumbnail: NSImage?
   fileprivate var thumbnailIsFullSize = false
@@ -308,6 +310,7 @@ final class ClipHistory: ObservableObject {
   @Published private(set) var items: [ClipItem] = []
   private let board: NSPasteboard
   private var generation: Int
+  private var recency: UInt64 = 0
   private var pendingRead: Task<Void, Never>?
   private var previews: [UUID: Task<Void, Never>] = [:]
   private static let mib = 1_048_576
@@ -427,6 +430,8 @@ final class ClipHistory: ObservableObject {
     case .files(let urls): next.isPreviewPending = urls.contains(where: ClipImages.candidate)
     case .text: break
     }
+    recency += 1
+    next.recency = recency
     updated.insert(next, at: next.pinned ? 0 : updated.prefix(while: \.pinned).count)
     var bytes = updated.reduce(0) { $0 + $1.byteCount }
     while updated.count > 50 || bytes > 96 * Self.mib {
@@ -468,7 +473,7 @@ final class ClipHistory: ObservableObject {
     if entry.pinned {
       updated.insert(entry, at: 0)
     } else {
-      let insertion = updated.firstIndex { !$0.pinned && $0.date < entry.date }
+      let insertion = updated.firstIndex { !$0.pinned && $0.recency < entry.recency }
       updated.insert(entry, at: insertion ?? updated.endIndex)
     }
     items = updated
@@ -484,7 +489,25 @@ final class ClipHistory: ObservableObject {
     guard let objects = Self.objects(for: items, plain: plain) else { return false }
     board.clearContents()
     defer { ignoreCurrent() }
-    return board.writeObjects(objects)
+    guard board.writeObjects(objects) else { return false }
+    promote(items)
+    return true
+  }
+
+  private func promote(_ selection: [ClipItem]) {
+    // Resolve current cards so a delayed action cannot restore deleted data or stale thumbnails.
+    var updated = items
+    let indices = Dictionary(uniqueKeysWithValues: updated.indices.map { (updated[$0].id, $0) })
+    for item in selection.reversed() {
+      guard let index = indices[item.id] else { continue }
+      recency += 1
+      updated[index].recency = recency
+    }
+    updated.sort {
+      if $0.pinned != $1.pinned { return $0.pinned }
+      return $0.recency > $1.recency
+    }
+    items = updated
   }
 
   @discardableResult

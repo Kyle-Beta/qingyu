@@ -528,12 +528,14 @@ struct IslandTests {
     history.remove(fileID)
     clips.toggle()
     state.query = "周五"
-    precondition(state.filtered.count == 1 && state.selectedID == history.items.last?.id)
+    let draftCard = history.items.last!
+    precondition(state.filtered.count == 1 && state.selectedID == draftCard.id)
     key(36, "\r")
     precondition(!clips.isVisible && pb.string(forType: .string)?.contains("周五") == true)
     precondition(!clips.containsClick(at: NSPoint(x: frame.minX + 120, y: frame.midY)))
     clips.toggle()
     precondition(state.query.isEmpty && state.selectedID == history.items[0].id)
+    precondition(history.items[0].pinned && history.items[1].id == draftCard.id)
     key(18, "1", .command)
     precondition(!clips.isVisible && pb.string(forType: .string) == phrase)
     clips.toggle()
@@ -543,7 +545,7 @@ struct IslandTests {
     let former = model.entries.count
     let draftBefore = model.draft
     let transaction = pb.changeCount
-    let ordered = [history.items.last!, history.items[0]]
+    let ordered = [draftCard, history.items[0]]
     ordered.forEach { state.choose($0, modifiers: .command) }
     precondition(state.marked == ordered.map(\.id))
     key(36, "\r", .command)
@@ -554,15 +556,15 @@ struct IslandTests {
     model.editing = false
     clips.toggle()
     state.choose(history.items[0], modifiers: .command)
-    state.choose(history.items.last!, modifiers: .command)
+    state.choose(draftCard, modifiers: .command)
     key(36, "\r")
     precondition(
-      !clips.isVisible && pb.string(forType: .string) == phrase + "\n" + history.items.last!.title)
+      !clips.isVisible && pb.string(forType: .string) == phrase + "\n" + draftCard.title)
     clips.toggle()
     key(3, "f", .command)
     precondition(state.searchToken > 0)
     state.choose(history.items[0], modifiers: .command)
-    state.choose(history.items[2], modifiers: .command)
+    state.choose(history.items.first { $0.id == screenshotID }!, modifiers: .command)
     let previous = pb.changeCount
     key(36, "\r")
     precondition(clips.isVisible && !state.feedback.isEmpty && pb.changeCount == previous)

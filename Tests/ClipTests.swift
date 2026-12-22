@@ -74,7 +74,8 @@ struct ClipTests {
     precondition(board.string(forType: .string) == sample)
     precondition(board.data(forType: .html) == html && board.data(forType: .rtf) == rtf)
     history.poll()
-    precondition(history.items.map(\.id) == [second.id, first.id])
+    precondition(history.items.map(\.id) == [first.id, second.id])
+    precondition(history.items[0].date == first.date)
     precondition(history.write(first, plain: true))
     precondition(board.string(forType: .string) == sample)
     precondition(board.data(forType: .html) == nil && board.data(forType: .rtf) == nil)
@@ -99,13 +100,12 @@ struct ClipTests {
     precondition(board.changeCount == originalChange)
     precondition(history.write([first]) && board.data(forType: .rtf) == rtf)
     precondition(history.write([first], plain: true) && board.data(forType: .rtf) == nil)
-    let beforeMerge = history.items.map(\.id)
     precondition(history.write([savedLink, first, second]))
     precondition(
       board.string(forType: .string) == [website, sample, second.title].joined(separator: "\n"))
     precondition(board.data(forType: .rtf) == nil)
     history.poll()
-    precondition(history.items.map(\.id) == beforeMerge)
+    precondition(history.items.map(\.id) == [savedLink.id, first.id, second.id])
     precondition(history.write([savedLink]))
     history.clear()
     precondition(board.string(forType: .URL) == website)
@@ -198,11 +198,13 @@ struct ClipTests {
     precondition(written.count == 2 && written[0].data(forType: .png) == pixels[0])
     precondition(written[1].data(forType: .tiff) == pixels[1])
     let unchanged = board.changeCount
+    let priorOrder = history.items.map(\.id)
     precondition(!history.write([]))
     precondition(!history.write([first, files]))
     precondition(!history.write([files, images[0]]))
     precondition(!history.write([images[0], first]))
     precondition(board.changeCount == unchanged && board.pasteboardItems?.count == 2)
+    precondition(history.items.map(\.id) == priorOrder)
     precondition(history.items.allSatisfy { $0.sourceIcon == nil })
     print(
       "PASS · multi-selection order, file deduplication, multiple images, mixed rejection and isolated staging"
@@ -385,6 +387,9 @@ struct ClipTests {
     let all = ClipItem.ordered(reverseIDs, in: history.items)!
     precondition(all.map(\.id) == reverseIDs && history.write(all))
     precondition(board.string(forType: .string) == all.map(\.title).joined(separator: "\n"))
+    precondition(history.items.map(\.id) == [pinned] + reverseIDs.dropLast())
+    history.togglePin(pinned)
+    precondition(history.items.map(\.id) == reverseIDs)
     history.remove(pinned)
     precondition(history.items.count == 49)
     precondition(ClipItem.ordered(reverseIDs, in: history.items) == nil)
