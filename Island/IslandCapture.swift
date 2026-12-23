@@ -11,9 +11,8 @@ final class IslandCapture: ObservableObject {
   @Published private(set) var reading = false
   @Published private(set) var failed = false
   private var selection: Task<Void, Never>?
-  private var process: Process?
   private var recognition: Task<Void, Never>?
-  private var editor: ScreenshotMarkupEditor?
+  private var editor: SnipCapture?
 
   let pictures = PinnedPictures()
 
@@ -43,7 +42,6 @@ final class IslandCapture: ObservableObject {
       guard let model else { return }
       var showPanel = true
       defer {
-        process = nil
         editor = nil
         selection = nil
         selecting = false
@@ -52,50 +50,21 @@ final class IslandCapture: ObservableObject {
       }
       do {
         try await Task.sleep(for: .milliseconds(180))
-        // The global shortcut contains Control, which switches screencapture to clipboard mode.
-        for _ in 0..<60 where NSEvent.modifierFlags.contains(.control) {
-          try await Task.sleep(for: .milliseconds(50))
-        }
-        guard !NSEvent.modifierFlags.contains(.control) else {
-          model.error = "请松开 Control 键后重新截图。"
-          return
-        }
-        try FileManager.default.createDirectory(
-          at: model.scratch, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        let tool = Process()
-        tool.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
-        tool.arguments = ["-i", "-x", "-t", "png", target.path]
-        process = tool
-        let status: Int32 = try await withCheckedThrowingContinuation { continuation in
-          tool.terminationHandler = { continuation.resume(returning: $0.terminationStatus) }
-          do { try tool.run() } catch { continuation.resume(throwing: error) }
-        }
-        try Task.checkCancellation()
-        // Escape returns a nonzero status without a file.
-        guard status == 0, let source = CGImageSourceCreateWithURL(target as CFURL, nil),
-          CGImageSourceGetCount(source) > 0 else {
-          try? FileManager.default.removeItem(at: target)
-          if !CGPreflightScreenCaptureAccess() { model.error = "请允许Islet录制屏幕后再试。" }
-          else if pin && status == 1 { showPanel = false }
-          else if status != 1 { model.error = "未能保存截图，请检查磁盘空间并松开 Control 键重试。" }
-          return
-        }
-        guard let data = try? Data(contentsOf: target),
-          let markup = ScreenshotMarkupEditor(data: data, preferPin: pin, folder: model.outputRoot)
-        else { throw CocoaError(.fileReadCorruptFile) }
-        editor = markup
-        guard let edited = await markup.edit() else {
-          try? FileManager.default.removeItem(at: target)
-          showPanel = !pin
+        let picker = SnipCapture(preferPin: pin, folder: model.outputRoot)
+        editor = picker
+        guard let edited = try await picker.capture() else {
+          showPanel = false
           return
         }
         try Task.checkCancellation()
         switch edited.destination {
         case .shelf:
-          if edited.data != data { try edited.data.write(to: target, options: .atomic) }
+          try FileManager.default.createDirectory(at: model.scratch, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+          try edited.data.write(to: target, options: .atomic)
           // Dismiss a previous export only on success, keeping its source entries.
           model.outcome = nil
           receive(target, model: model)
+          model.showingLive = false
         case .pin:
           defer { try? FileManager.default.removeItem(at: target) }
           guard let image = NSImage(data: edited.data), pictures.pin(image) else {
@@ -199,7 +168,6 @@ final class IslandCapture: ObservableObject {
     pictures.closeAll()
     selection?.cancel()
     editor?.abort()
-    if let process, process.isRunning { process.terminate() }
     resetOCR()
   }
 }
@@ -218,7 +186,7 @@ struct CaptureButton: View {
         Button("贴出剪贴板图片") { capture.pinClipboard(model) }
         Button("关闭全部贴图") { capture.pictures.closeAll() }
       }
-      .help("截图上岛 "+(model.captureKey ? model.profile.shortcuts.capture.title : "")+" · 框选区域或按空格选择窗口后标注，Esc 取消 · 右键贴图")
+      .help("截图上岛 "+(model.captureKey ? model.profile.shortcuts.capture.title : "")+" · 原地框选或点击窗口，选区旁标注，Esc 取消 · 右键贴图")
       .disabled(capture.selecting || model.busy || model.outcome != nil || model.archiveScreen != nil)
   }
 }

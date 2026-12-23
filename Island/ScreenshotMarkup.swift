@@ -7,14 +7,15 @@ import UniformTypeIdentifiers
 @MainActor
 final class ScreenshotMarkup {
   enum Tool: Int, CaseIterable {
-    case rectangle, arrow, pen, text, mosaic
-    var title: String { ["矩形", "箭头", "画笔", "文字", "马赛克"][rawValue] }
+    case rectangle, arrow, pen, text, mosaic, ellipse, highlighter
+    var title: String { ["矩形", "箭头", "画笔", "文字", "马赛克", "椭圆", "荧光笔"][rawValue] }
   }
   struct Mark {
     var tool: Tool
     var points: [CGPoint]
     var color: NSColor
     var text: String = ""
+    var lineWidth: CGFloat = 3
   }
 
   let source: CGImage
@@ -53,9 +54,9 @@ final class ScreenshotMarkup {
     guard let a = mark.points.first, let b = mark.points.last else { return }
     switch mark.tool {
     case .text: guard !mark.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-    case .rectangle, .mosaic: guard abs(a.x-b.x) >= 2 && abs(a.y-b.y) >= 2 else { return }
+    case .rectangle, .mosaic, .ellipse: guard abs(a.x-b.x) >= 2 && abs(a.y-b.y) >= 2 else { return }
     case .arrow: guard hypot(a.x-b.x, a.y-b.y) >= 2 else { return }
-    case .pen: break
+    case .pen, .highlighter: break
     }
     marks.append(mark)
   }
@@ -88,8 +89,8 @@ final class ScreenshotMarkup {
 
   private func draw(_ mark: Mark) {
     guard let a = mark.points.first, let b = mark.points.last else { return }
-    let width = 3 * pixelScale
-    mark.color.set()
+    let width = max(1, mark.lineWidth) * pixelScale * (mark.tool == .highlighter ? 4 : 1)
+    (mark.tool == .highlighter ? mark.color.withAlphaComponent(0.35) : mark.color).set()
     let path = NSBezierPath()
     path.lineWidth = width
     path.lineCapStyle = .round
@@ -97,6 +98,9 @@ final class ScreenshotMarkup {
     switch mark.tool {
     case .rectangle:
       path.appendRect(Self.rect(a, b))
+      path.stroke()
+    case .ellipse:
+      path.appendOval(in: Self.rect(a, b))
       path.stroke()
     case .arrow:
       let length = hypot(b.x - a.x, b.y - a.y)
@@ -111,7 +115,7 @@ final class ScreenshotMarkup {
                               y: b.y - head * sin(angle + sign * .pi/6)))
       }
       path.stroke()
-    case .pen:
+    case .pen, .highlighter:
       if mark.points.count == 1 {
         NSBezierPath(ovalIn: CGRect(x: a.x - width/2, y: a.y - width/2, width: width, height: width)).fill()
       } else {
@@ -215,7 +219,7 @@ final class ScreenshotMarkupCanvas: NSView {
   override func mouseDragged(with event: NSEvent) {
     guard var next = draft else { return }
     let p = document.imagePoint(convert(event.locationInWindow, from: nil), in: imageRect)
-    if next.tool == .pen { next.points.append(p) }
+    if next.tool == .pen || next.tool == .highlighter { next.points.append(p) }
     else { next.points = [next.points[0], p] }
     draft = next
     needsDisplay = true

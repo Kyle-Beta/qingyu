@@ -21,6 +21,8 @@ compile=(swiftc -swift-version 5 -target "$(uname -m)-apple-macos15")
 "$work/clips"
 "${compile[@]}" Island/ScreenshotMarkup.swift Tests/ScreenshotMarkupTests.swift -o "$work/markup"
 "$work/markup"
+"${compile[@]}" Island/ScreenshotMarkup.swift Island/SnipCapture.swift Tests/SnipCaptureTests.swift -o "$work/snip"
+"$work/snip"
 for module in File Media Video Archive; do
     source="$module"
     if [ "$module" = File ]; then source=FileTools; fi

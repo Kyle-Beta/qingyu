@@ -3,9 +3,25 @@ import ImageIO
 
 @main @MainActor
 struct ScreenshotMarkupTests {
-  static func main() async throws {
+  static func main() {
+    setbuf(stdout, nil)
     let app = NSApplication.shared
     app.setActivationPolicy(.accessory)
+    Task { @MainActor in
+      do {
+        try await run()
+        exit(0)
+      } catch {
+        print("Markup tests failed: \(error)")
+        exit(1)
+      }
+    }
+    // Native save panels need AppKit's real event loop, unlike a CLI async main.
+    app.run()
+    fatalError("AppKit loop stopped before test completed")
+  }
+
+  static func run() async throws {
     let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 640, pixelsHigh: 320,
       bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
       colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
@@ -111,9 +127,12 @@ struct ScreenshotMarkupTests {
       precondition(cancellation == nil)
       print("PASS · cancelling screenshot editor without output")
     }
-    if CommandLine.arguments.contains("--save-abort-ui") {
-      let saving = ScreenshotMarkupEditor(data: original, preferPin: false,
-        folder: FileManager.default.temporaryDirectory)!
+    if CommandLine.arguments.contains("--save-abort-ui") || CommandLine.arguments.contains("--save-ui") {
+      let abort = CommandLine.arguments.contains("--save-abort-ui")
+      let folder = FileManager.default.temporaryDirectory.appendingPathComponent("markup-smoke-" + UUID().uuidString)
+      try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+      defer { try? FileManager.default.removeItem(at: folder) }
+      let saving = ScreenshotMarkupEditor(data: original, preferPin: false, folder: folder)!
       let saveTask = Task { await saving.edit() }
       try await Task.sleep(for: .milliseconds(250))
       guard let saveWindow = NSApp.windows.first(where: { $0.title.hasPrefix("截图标注") && $0.isVisible }) else {
@@ -124,13 +143,40 @@ struct ScreenshotMarkupTests {
         for child in view.subviews { if let result = button(title, in: child) { return result } }
         return nil
       }
+      saving.document.append(.init(tool: .rectangle,
+        points: [.init(x: 10, y: 10), .init(x: 90, y: 80)], color: .red))
       button("保存", in: saveWindow.contentView!)!.performClick(nil)
-      try await Task.sleep(for: .milliseconds(200))
+      try await Task.sleep(for: .milliseconds(350))
       precondition(saveWindow.attachedSheet != nil, "Save panel did not attach")
-      saving.abort()
-      let saved = await saveTask.value
-      precondition(saved == nil)
-      print("PASS · terminating editor with save sheet open")
+      if abort {
+        saving.abort()
+        let saved = await saveTask.value
+        precondition(saved == nil)
+        print("PASS · terminating editor with save sheet open")
+      } else {
+        guard let panel = saveWindow.attachedSheet as? NSSavePanel else {
+          fatalError("Save panel is not directly addressable")
+        }
+        panel.nameFieldStringValue = "annotated-smoke.png"
+        // Optional manual UI smoke: confirm the temporary filename using the actual Save button.
+        print("Confirm the synthetic file in the native save panel: \(panel.nameFieldStringValue), \(String(describing: panel.directoryURL))")
+        let deadline = Task { try? await Task.sleep(for: .seconds(90)); if !Task.isCancelled { saving.abort() } }
+        defer { deadline.cancel() }
+        guard let saved = await saveTask.value, case .save(let url) = saved.destination else {
+          fatalError("Editor did not return save destination")
+        }
+        precondition(url.deletingLastPathComponent().standardizedFileURL == folder.standardizedFileURL)
+        precondition(url.lastPathComponent == "annotated-smoke.png")
+        precondition(saved.data != original)
+        try saved.data.write(to: url, options: .atomic)
+        let savedBytes = try Data(contentsOf: url)
+        precondition(savedBytes == saved.data)
+        let result = NSBitmapImageRep(data: savedBytes)!
+        precondition(result.pixelsWide == 640 && result.pixelsHigh == 320)
+        let red = result.colorAt(x: 10, y: 279)!.usingColorSpace(.deviceRGB)!
+        precondition(red.redComponent > 0.8 && red.greenComponent < 0.15)
+        print("PASS · real Save panel returns temporary destination and annotated PNG is written at native resolution")
+      }
     }
   }
 }
