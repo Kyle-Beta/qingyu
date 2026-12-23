@@ -85,8 +85,14 @@ final class SnipCapture: NSObject {
     return await withCheckedContinuation { continuation in
       pending = continuation
       for snapshot in snapshots {
-        let panel = SnipPanel(contentRect: snapshot.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        let panel = SnipPanel(contentRect: snapshot.frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         panel.level = .screenSaver
+        // A menu-bar/LSUIElement app may remain inactive. A nonactivating,
+        // keyable panel receives keyboard input after a click without stealing
+        // the foreground app or changing Dock visibility.
+        panel.becomesKeyOnlyIfNeeded = false
+        panel.isFloatingPanel = true
+        panel.worksWhenModal = true
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
         panel.isOpaque = true; panel.backgroundColor = .black; panel.hasShadow = false
         panel.isReleasedWhenClosed = false; panel.hidesOnDeactivate = false
@@ -112,7 +118,6 @@ final class SnipCapture: NSObject {
         name: NSApplication.didChangeScreenParametersNotification, object: nil)
       for panel in panels { panel.orderFrontRegardless() }
       let panel = panels.first { $0.frame.contains(NSEvent.mouseLocation) } ?? panels[0]
-      NSApp.activate(ignoringOtherApps: true)
       panel.makeKeyAndOrderFront(nil)
       panel.makeFirstResponder(panel.contentView)
     }
@@ -127,6 +132,7 @@ final class SnipCapture: NSObject {
     savePanel = panel
     // Avoid a save sheet underneath a level-screenSaver capture overlay.
     for window in panels { window.orderOut(nil) }
+    NSApp.activate(ignoringOtherApps: true) // Only when the user opens the native save dialog.
     panel.begin { [weak self, weak view] response in
       guard let self, self.savePanel === panel else { return }
       self.savePanel = nil
@@ -424,21 +430,44 @@ final class SnipView: NSView, NSTextFieldDelegate {
     let width = min(220,max(32,min(r.width,r.maxX-p.x)))
     let field = NSTextField(frame:CGRect(x:max(r.minX,min(p.x,r.maxX-width)),y:max(r.minY,p.y-23),width:width,height:26))
     field.placeholderString="输入文字"; field.font = .systemFont(ofSize:17,weight:.medium); field.textColor=selectedColor
+    field.isEditable=true; field.isSelectable=true
     field.delegate=self; field.target=self; field.action=#selector(commitText)
     addSubview(field); textInput=field
     textAnchor = document?.imagePoint(CGPoint(x:field.frame.minX+2,y:min(r.maxY,field.frame.maxY-1)),in:r) ?? imagePoint
+    window?.makeKeyAndOrderFront(nil)
     window?.makeFirstResponder(field)
   }
   @objc private func commitText() {
     guard let field=textInput,let point=textAnchor else { return }
     textInput=nil; textAnchor=nil
-    if let editor=field.currentEditor() as? NSTextView { field.stringValue=editor.string }
-    document?.append(.init(tool:.text,points:[point],color:selectedColor,text:field.stringValue,lineWidth:lineWidth))
+    let value = (field.currentEditor() as? NSTextView)?.string ?? field.stringValue
+    // Remove the field editor as first responder before detaching its owner.
+    window?.makeFirstResponder(self)
+    document?.append(.init(tool:.text,points:[point],color:selectedColor,text:value,lineWidth:lineWidth))
     field.removeFromSuperview(); refresh(); needsDisplay=true
   }
   func handleKey(_ event:NSEvent)->Bool {
-    if event.keyCode == 53 { if let input=textInput { input.removeFromSuperview(); textInput=nil; textAnchor=nil; window?.makeFirstResponder(self) } else { onCancel() }; return true }
-    if textInput != nil { return false }
+    if event.keyCode == 53 {
+      // IMEs own Escape while choosing a marked-text candidate; do not clear the annotation.
+      if let editor = textInput?.currentEditor() as? NSTextView, editor.hasMarkedText() { return false }
+      if let input=textInput { textInput=nil; textAnchor=nil; window?.makeFirstResponder(self); input.removeFromSuperview() }
+      else { onCancel() }
+      return true
+    }
+    if let input=textInput {
+      // The menu-bar app may not own the global Edit menu while this panel is key.
+      // Route standard text shortcuts to the actual focused field editor.
+      if event.modifierFlags.contains(.command), let editor=input.currentEditor() as? NSTextView {
+        switch event.charactersIgnoringModifiers?.lowercased() {
+        case "v": editor.paste(nil); return true
+        case "c": editor.copy(nil); return true
+        case "x": editor.cut(nil); return true
+        case "a": editor.selectAll(nil); return true
+        default: break
+        }
+      }
+      return false
+    }
     if event.modifierFlags.contains(.command) {
       switch event.charactersIgnoringModifiers?.lowercased() { case "z":undo();return true; case "c":copyResult();return true;case "s":save();return true;default:break }
     }

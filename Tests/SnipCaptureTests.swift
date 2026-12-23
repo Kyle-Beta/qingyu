@@ -85,13 +85,32 @@ struct SnipCaptureTests {
     findButton("文字",in:view)!.performClick(nil)
     view.mouseDown(with:event(.leftMouseDown,.init(x:200,y:300)))
     let field=view.subviews.compactMap{$0 as? NSTextField}.first!
-    field.stringValue="测试文字"
-    window.makeFirstResponder(view)
+    guard let editor=field.currentEditor() as? NSTextView else {fatalError("Text field did not obtain a native field editor")}
+    precondition(window.firstResponder === editor)
+    // Native AppKit key events, unlike directly assigning field.stringValue, verify the actual text entry route.
+    for (char,code) in [("I",UInt16(34)),("s",UInt16(1)),("l",UInt16(37)),("e",UInt16(14)),("t",UInt16(17)),(" ",UInt16(49))] {
+      let key=NSEvent.keyEvent(with:.keyDown,location:.zero,modifierFlags:[],timestamp:0,windowNumber:window.windowNumber,
+        context:nil,characters:char,charactersIgnoringModifiers:char,isARepeat:false,keyCode:code)!
+      precondition(!view.handleKey(key));window.sendEvent(key)
+    }
+    precondition(editor.string=="Islet ")
+    editor.setMarkedText("zhong",selectedRange:NSRange(location:5,length:0),replacementRange:NSRange(location:NSNotFound,length:0))
+    precondition(editor.hasMarkedText())
+    let esc=NSEvent.keyEvent(with:.keyDown,location:.zero,modifierFlags:[],timestamp:0,windowNumber:window.windowNumber,
+      context:nil,characters:"\u{1b}",charactersIgnoringModifiers:"\u{1b}",isARepeat:false,keyCode:53)!
+    precondition(!view.handleKey(esc),"Esc must be owned by an active IME")
+    editor.insertText("中文测试",replacementRange:NSRange(location:NSNotFound,length:0))
+    precondition(editor.string=="Islet 中文测试" && !editor.hasMarkedText())
+    let enter=NSEvent.keyEvent(with:.keyDown,location:.zero,modifierFlags:[],timestamp:0,windowNumber:window.windowNumber,
+      context:nil,characters:"\r",charactersIgnoringModifiers:"\r",isARepeat:false,keyCode:36)!
+    precondition(!view.handleKey(enter));window.sendEvent(enter)
+    precondition(view.document?.marks.last?.text == "Islet 中文测试", "Return did not commit annotation")
+    print("PASS · native keyboard typing, IME marked-text Escape and Chinese commit, Return in field editor")
     // Destination commits pending inline text as well as drawn marks.
     findButton("完成 Enter",in:view)!.performClick(nil)
     guard let done=await result.value else {fatalError("Missing completion")}
     if case .shelf=done.destination {} else { fatalError("Wrong default destination") }
-    precondition(view.document?.marks.last?.tool == .text && view.document?.marks.last?.text == "测试文字", "Inline text was not committed")
+    precondition(view.document?.marks.last?.tool == .text && view.document?.marks.last?.text == "Islet 中文测试", "Inline text was not committed")
     let exported=NSBitmapImageRep(data:done.data)!
     precondition(exported.pixelsWide==700 && exported.pixelsHigh==520)
     precondition(done.data != snapshot.document(CGRect(x:120,y:120,width:350,height:260))!.png()!)

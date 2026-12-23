@@ -10,13 +10,14 @@ final class ScreenRecorder: NSObject, ObservableObject, SCRecordingOutputDelegat
     case window = "指定窗口"
   }
 
-  enum Phase { case idle, starting, recording, saving }
+  enum Phase { case idle, configuring, starting, recording, saving }
   @Published private(set) var phase: Phase = .idle
   private weak var model: Model?
   private var stream: SCStream?
   private var output: SCRecordingOutput?
   private var target: URL?
   private var indicator: NSStatusItem?
+  private var options: RecordingOptionsPanel?
 
   static func dimensions(_ size: CGSize) -> (width: Int, height: Int) {
     // Fit H.264's frame limits while preserving the display aspect ratio.
@@ -74,6 +75,52 @@ final class ScreenRecorder: NSObject, ObservableObject, SCRecordingOutputDelegat
     !model.busy && !model.isChoosing && !model.sharing && !model.translating &&
       !model.renaming && model.archiveScreen == nil && model.outcome == nil
   }
+
+  // The first click only opens the controls. ScreenCaptureKit/permissions are
+  // untouched until the user confirms a recording mode and audio setting.
+  func configure(_ model: Model) {
+    configure(model) { [weak self, weak model] choice in
+      guard let self, let model else { return }
+      self.start(model, mode: choice.mode, audio: choice.audio)
+    }
+  }
+
+  private func configure(_ model: Model, confirmed: @escaping (RecordingOptionsPanel.Choice) -> Void) {
+    if phase == .configuring { options?.front(); return }
+    guard phase == .idle else { return }
+    guard Self.canImport(model) else {
+      model.present()
+      model.error = "请先完成当前操作并返回暂存，再开始录屏。"
+      return
+    }
+    guard let screen = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) ?? NSScreen.main else {
+      model.present()
+      model.error = "找不到要录制的显示器。"
+      return
+    }
+    phase = .configuring
+    model.isChoosing = true
+    model.closePreview()
+    model.hide()
+    let panel = RecordingOptionsPanel(screen: screen) { [weak self, weak model] choice in
+      guard let self, let model, self.phase == .configuring else { return }
+      self.options = nil
+      self.phase = .idle
+      model.isChoosing = false
+      if let choice { confirmed(choice) }
+      else { model.present() }
+    }
+    options = panel
+    panel.front()
+  }
+
+  func cancelConfiguration() { options?.cancel(nil) }
+
+  #if INTEGRATION
+  func configureFixture(_ model: Model, confirmed: @escaping (RecordingOptionsPanel.Choice) -> Void) {
+    configure(model, confirmed: confirmed)
+  }
+  #endif
 
   func start(_ model: Model, mode: Mode = .display, audio: Bool) {
     guard phase == .idle else { return }
@@ -326,20 +373,13 @@ struct RecordingButton: View {
   @ObservedObject var recorder: ScreenRecorder
 
   var body: some View {
-    if recorder.phase == .idle {
-      Menu {
-        ForEach(ScreenRecorder.Mode.allCases, id: \.self) { mode in
-          Menu(mode.rawValue) {
-            Button("静音录制") { recorder.start(model, mode: mode, audio: false) }
-            Button("录制系统声音") { recorder.start(model, mode: mode, audio: true) }
-          }
-        }
-      } label: {
+    if recorder.phase == .idle || recorder.phase == .configuring {
+      Button { recorder.configure(model) } label: {
         Image(systemName: "record.circle").font(.system(size: 15, weight: .medium))
           .frame(width: 28, height: 28).background(Color.primary.opacity(0.06), in: Circle())
-      }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-        .help("录屏 · 当前屏幕、框选区域或指定窗口").accessibilityLabel("录屏")
-        .disabled(!ScreenRecorder.canImport(model))
+      }.buttonStyle(.plain).fixedSize()
+        .help("录屏 · 打开录制选项").accessibilityLabel("录屏")
+        .disabled(recorder.phase == .idle && !ScreenRecorder.canImport(model))
     } else {
       Button { recorder.stop() } label: {
         if recorder.phase == .recording {

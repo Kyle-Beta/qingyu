@@ -1011,7 +1011,8 @@ final class Desktop: NSObject, NSApplicationDelegate {
       let menu = NSMenu()
       let recordingItem: (String, Selector?)
       switch model.screenRecorder.phase {
-      case .idle: recordingItem = ("录屏（静音）", nil)
+      case .idle: recordingItem = ("录屏…", #selector(openRecordingOptions))
+      case .configuring: recordingItem = ("录屏设置…", #selector(openRecordingOptions))
       case .starting: recordingItem = ("正在启动录屏…", nil)
       case .recording: recordingItem = ("停止录屏并保存", #selector(stopRecording))
       case .saving: recordingItem = ("正在保存录屏…", nil)
@@ -1027,15 +1028,6 @@ final class Desktop: NSObject, NSApplicationDelegate {
       ] {
         let item = menu.addItem(withTitle: title, action: action, keyEquivalent: "")
         item.target = self
-        if title == recordingItem.0, model.screenRecorder.phase == .idle {
-          let modes = NSMenu()
-          for mode in ScreenRecorder.Mode.allCases {
-            let choice = modes.addItem(withTitle: mode.rawValue, action: #selector(startRecording(_:)), keyEquivalent: "")
-            choice.representedObject = mode
-            choice.target = self
-          }
-          item.submenu = modes
-        }
       }
       status.menu = menu
       status.button?.performClick(nil)
@@ -1064,10 +1056,9 @@ final class Desktop: NSObject, NSApplicationDelegate {
     }
   }
 
-  @objc func startRecording(_ sender: NSMenuItem) {
-    guard let mode = sender.representedObject as? ScreenRecorder.Mode else { return }
+  @objc func openRecordingOptions() {
     clips.dismiss()
-    model.screenRecorder.start(model, mode: mode, audio: false)
+    model.screenRecorder.configure(model)
   }
 
   @objc func stopRecording() { model.screenRecorder.stop() }
@@ -1165,6 +1156,7 @@ final class Desktop: NSObject, NSApplicationDelegate {
       update.discard()
       return .terminateCancel
     }
+    if model.screenRecorder.phase == .configuring { model.screenRecorder.cancelConfiguration() }
     guard model.screenRecorder.phase == .idle else {
       show()
       model.error = "请先停止录屏，等待视频保存完成后再退出。"
