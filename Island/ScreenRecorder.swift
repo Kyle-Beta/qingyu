@@ -24,6 +24,52 @@ final class ScreenRecorder: NSObject, ObservableObject, SCRecordingOutputDelegat
     return (max(2, Int(size.width * scale) / 2 * 2), max(2, Int(size.height * scale) / 2 * 2))
   }
 
+  enum OutputError: LocalizedError {
+    case directory, filename, unreadable, invalidRegion
+
+    var errorDescription: String? {
+      switch self {
+      case .invalidRegion: return "录屏范围无效，请重新选择。"
+      case .directory: return "录屏导出目录不可写，请在设置中重新选择。"
+      case .filename: return "无法生成录屏文件名，请重试。"
+      case .unreadable: return "录屏文件不完整，未加入暂存。请检查保存目录。"
+      }
+    }
+  }
+
+  // A localized date display may contain "/" (e.g. zh_CN on macOS), which
+  // appendingPathComponent interprets as directories instead of one filename.
+  static func outputURL(in folder: URL, date: Date = .now,
+                        id: UUID = UUID()) throws -> URL {
+    let formatter = DateFormatter()
+    formatter.locale = Locale(identifier: "en_US_POSIX")
+    formatter.calendar = Calendar(identifier: .gregorian)
+    formatter.dateFormat = "yyyy-MM-dd_HH-mm-ss"
+    let name = "录屏-\(formatter.string(from: date))-\(id.uuidString.prefix(12)).mp4"
+    guard folder.isFileURL else { throw OutputError.directory }
+    let directory = folder.standardizedFileURL
+    let manager = FileManager.default
+    try manager.createDirectory(at: directory, withIntermediateDirectories: true)
+    guard (try directory.resourceValues(forKeys: [.isDirectoryKey])).isDirectory == true,
+          manager.isWritableFile(atPath: directory.path) else { throw OutputError.directory }
+    let file = directory.appendingPathComponent(name, isDirectory: false)
+    guard file.deletingLastPathComponent().path == directory.path,
+          !manager.fileExists(atPath: file.path) else { throw OutputError.filename }
+    return file
+  }
+
+  static func validateRecording(_ file: URL) async throws {
+    let values = try file.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+    guard values.isRegularFile == true, (values.fileSize ?? 0) > 0 else {
+      throw OutputError.unreadable
+    }
+    let asset = AVURLAsset(url: file)
+    let tracks = try await asset.loadTracks(withMediaType: .video)
+    let duration = try await asset.load(.duration)
+    guard !tracks.isEmpty, duration.isNumeric, duration.seconds > 0,
+          try await asset.load(.isPlayable) else { throw OutputError.unreadable }
+  }
+
   static func canImport(_ model: Model) -> Bool {
     !model.busy && !model.isChoosing && !model.sharing && !model.translating &&
       !model.renaming && model.archiveScreen == nil && model.outcome == nil
@@ -94,43 +140,71 @@ final class ScreenRecorder: NSObject, ObservableObject, SCRecordingOutputDelegat
             config.sourceRect = region.rect
           }
         }
-        let pixels = CGFloat(filter.pointPixelScale)
-        let area = mode == .region ? config.sourceRect : filter.contentRect
-        let size = Self.dimensions(CGSize(width: area.width * pixels, height: area.height * pixels))
-        config.width = size.width
-        config.height = size.height
-        config.minimumFrameInterval = CMTime(value: 1, timescale: 30)
-        config.showsCursor = true
-        config.capturesAudio = audio
-        config.excludesCurrentProcessAudio = true
-        config.captureMicrophone = false
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        let stamp = Date.now.formatted(.dateTime.year().month(.twoDigits).day().hour().minute().second()
-          .locale(Locale(identifier: "zh_CN"))).replacingOccurrences(of: ":", with: "-")
-        let url = folder.appendingPathComponent("录屏-\(stamp)-\(UUID().uuidString.prefix(6)).mp4")
-        let file = SCRecordingOutputConfiguration()
-        file.outputURL = url
-        file.outputFileType = .mp4
-        file.videoCodecType = .h264
-        let recording = SCRecordingOutput(configuration: file, delegate: self)
-        let capture = SCStream(filter: filter, configuration: config, delegate: self)
-        try capture.addRecordingOutput(recording)
-        target = url
-        stream = capture
-        output = recording
-        do {
-          try await capture.startCapture()
-          if stream === capture, phase == .starting {
-            await waitForOutput(capture, during: .starting, failure: "录屏启动超时，请重试。")
-          }
-        }
-        catch {
-          guard stream === capture else { return }
-          throw error
-        }
+        try await beginCapture(filter: filter, config: config, folder: folder, mode: mode, audio: audio)
       } catch { finish(error: "录屏启动失败，" + error.localizedDescription) }
     }
   }
+
+  private func beginCapture(filter: SCContentFilter, config: SCStreamConfiguration, folder: URL,
+                            mode: Mode, audio: Bool) async throws {
+    let pixels = CGFloat(filter.pointPixelScale)
+    let area = mode == .region ? config.sourceRect : filter.contentRect
+    guard pixels.isFinite, pixels > 0, area.width.isFinite, area.height.isFinite,
+          area.width > 0, area.height > 0 else {
+      throw OutputError.invalidRegion
+    }
+    let pixelSize = CGSize(width: area.width * pixels, height: area.height * pixels)
+    guard pixelSize.width.isFinite, pixelSize.height.isFinite,
+          pixelSize.width > 0, pixelSize.height > 0 else { throw OutputError.invalidRegion }
+    let size = Self.dimensions(pixelSize)
+    config.width = size.width
+    config.height = size.height
+    config.minimumFrameInterval = CMTime(value: 1, timescale: 30)
+    config.showsCursor = true
+    config.capturesAudio = audio
+    config.excludesCurrentProcessAudio = true
+    config.captureMicrophone = false
+    let url = try Self.outputURL(in: folder)
+    let file = SCRecordingOutputConfiguration()
+    file.outputURL = url
+    file.outputFileType = .mp4
+    file.videoCodecType = .h264
+    let recording = SCRecordingOutput(configuration: file, delegate: self)
+    let capture = SCStream(filter: filter, configuration: config, delegate: self)
+    try capture.addRecordingOutput(recording)
+    target = url
+    stream = capture
+    output = recording
+    do {
+      try await capture.startCapture()
+      if stream === capture, phase == .starting {
+        await waitForOutput(capture, during: .starting, failure: "录屏启动超时，请重试。")
+      }
+    }
+    catch {
+      guard stream === capture else { return }
+      throw error
+    }
+  }
+
+  #if INTEGRATION
+  // The smoke harness uses the exact production setup, recording callbacks,
+  // stop, MP4 validation and shelf delivery with a fixture-only filter.
+  func startFixture(_ model: Model, filter: SCContentFilter, folder: URL,
+                    mode: Mode, sourceRect: CGRect = .zero, audio: Bool) {
+    guard phase == .idle else { return }
+    phase = .starting
+    self.model = model
+    let config = SCStreamConfiguration()
+    config.ignoreShadowsSingleWindow = mode == .window
+    config.sourceRect = sourceRect
+    Task {
+      do {
+        try await beginCapture(filter: filter, config: config, folder: folder, mode: mode, audio: audio)
+      } catch { finish(error: "录屏启动失败，" + error.localizedDescription) }
+    }
+  }
+  #endif
 
   nonisolated func recordingOutputDidStartRecording(_ recordingOutput: SCRecordingOutput) {
     Task { @MainActor in
@@ -160,6 +234,7 @@ final class ScreenRecorder: NSObject, ObservableObject, SCRecordingOutputDelegat
       }
       catch {
         guard stream === capture else { return }
+        guard phase == .saving else { return }
         phase = .recording
         indicator?.button?.isEnabled = true
         indicator?.button?.toolTip = "点击重试停止录屏"
@@ -172,8 +247,24 @@ final class ScreenRecorder: NSObject, ObservableObject, SCRecordingOutputDelegat
   // stopCapture may return before the MP4 has been finalized.
   nonisolated func recordingOutputDidFinishRecording(_ recordingOutput: SCRecordingOutput) {
     Task { @MainActor in
-      guard output === recordingOutput else { return }
-      finish(error: nil)
+      guard output === recordingOutput, let file = target else { return }
+      let stopped = phase == .saving
+      phase = .saving
+      // As soon as the output is finalized, retire the stream identity so an
+      // old stop/error callback cannot finish or overwrite a new session.
+      let finishedStream = stream
+      stream = nil
+      if !stopped, let finishedStream { Task { try? await finishedStream.stopCapture() } }
+      indicator?.button?.isEnabled = false
+      indicator?.button?.toolTip = "正在验证录屏文件"
+      do {
+        try await Self.validateRecording(file)
+        guard output === recordingOutput else { return }
+        finish(error: nil)
+      } catch {
+        guard output === recordingOutput else { return }
+        finish(error: "录屏文件验证失败，" + error.localizedDescription)
+      }
     }
   }
 
@@ -189,6 +280,8 @@ final class ScreenRecorder: NSObject, ObservableObject, SCRecordingOutputDelegat
       guard self.stream === stream else { return }
       // A system stop can still deliver a valid recording through the output delegate.
       phase = .saving
+      indicator?.button?.isEnabled = false
+      indicator?.button?.toolTip = "正在保存录屏"
       await waitForOutput(stream, during: .saving, failure: "录屏中断，请检查保存目录。" + error.localizedDescription)
     }
   }

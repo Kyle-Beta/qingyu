@@ -46,6 +46,28 @@ struct IslandTests {
       precondition(size.width == 4096 && size.height == 2304)
       let portrait = ScreenRecorder.dimensions(CGSize(width: 1081, height: 1921))
       precondition(portrait.width == 1080 && portrait.height == 1920)
+      let outputFolder = scratch.appendingPathComponent("录屏输出 文件", isDirectory: true)
+      let date = Date(timeIntervalSince1970: 1_798_000_000)
+      let id = UUID(uuidString: "00112233-4455-6677-8899-AABBCCDDEEFF")!
+      let recording = try ScreenRecorder.outputURL(in: outputFolder, date: date, id: id)
+      precondition(recording.deletingLastPathComponent().path == outputFolder.path)
+      precondition(recording.lastPathComponent.range(of: #"^录屏-\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}-[A-Z0-9-]{12}\.mp4$"#,
+        options: .regularExpression) != nil)
+      precondition(!FileManager.default.fileExists(atPath: recording.path))
+      precondition(FileManager.default.isWritableFile(atPath: outputFolder.path))
+      try Data().write(to: recording)
+      precondition((try? ScreenRecorder.outputURL(in: outputFolder, date: date, id: id)) == nil)
+      precondition((try? ScreenRecorder.outputURL(in: recording, date: date)) == nil)
+      do {
+        try await ScreenRecorder.validateRecording(recording)
+        preconditionFailure("Empty MP4 must never be imported")
+      } catch { }
+      try Data("not a video".utf8).write(to: recording)
+      do {
+        try await ScreenRecorder.validateRecording(recording)
+        preconditionFailure("Corrupt MP4 must never be imported")
+      } catch { }
+      print("PASS · recording output paths, collisions, invalid folders and corrupt MP4 rejection")
       let shelf = Model()
       shelf.isChoosing = true
       precondition(!ScreenRecorder.canImport(shelf))
