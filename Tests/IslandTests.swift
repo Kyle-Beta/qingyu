@@ -4,9 +4,26 @@ import Vision
 
 @main @MainActor
 struct IslandTests {
-  static func main() async throws {
+  static func main() {
     let app = NSApplication.shared
     app.setActivationPolicy(.accessory)
+    // Match the menu-bar app's real AppKit event loop. Closing a native options
+    // window inside an async CLI main can otherwise silently end the process.
+    Task { @MainActor in
+      do {
+        try await run()
+        print("PASS · all integration tests completed")
+        exit(0)
+      } catch {
+        print("FAIL · integration: \(error)")
+        exit(1)
+      }
+    }
+    app.run()
+    fatalError("AppKit event loop stopped before integration tests completed")
+  }
+  static func run() async throws {
+    let app = NSApplication.shared
     let desktop = Desktop()
     desktop.applicationWillFinishLaunching(
       Notification(name: NSApplication.willFinishLaunchingNotification))

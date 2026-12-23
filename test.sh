@@ -33,4 +33,5 @@ done
 "${compile[@]}" -D PACK_INTEGRATION Island/ArchiveTool.swift Island/PackTool.swift Tests/PackTests.swift -o "$work/pack"
 "$work/pack"
 "${compile[@]}" -D INTEGRATION Island/*.swift Tests/IslandTests.swift Tests/AcceptTests.swift -o "$work/integration"
-"$work/integration" "$@"
+"$work/integration" "$@" | tee "$work/integration.log"
+grep -Fxq "PASS · all integration tests completed" "$work/integration.log"
