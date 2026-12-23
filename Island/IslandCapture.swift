@@ -13,6 +13,7 @@ final class IslandCapture: ObservableObject {
   private var selection: Task<Void, Never>?
   private var process: Process?
   private var recognition: Task<Void, Never>?
+  private var editor: ScreenshotMarkupEditor?
 
   let pictures = PinnedPictures()
 
@@ -43,6 +44,7 @@ final class IslandCapture: ObservableObject {
       var showPanel = true
       defer {
         process = nil
+        editor = nil
         selection = nil
         selecting = false
         model.isChoosing = false
@@ -78,19 +80,41 @@ final class IslandCapture: ObservableObject {
           else if status != 1 { model.error = "未能保存截图，请检查磁盘空间并松开 Control 键重试。" }
           return
         }
-        if pin {
+        guard let data = try? Data(contentsOf: target),
+          let markup = ScreenshotMarkupEditor(data: data, preferPin: pin, folder: model.outputRoot)
+        else { throw CocoaError(.fileReadCorruptFile) }
+        editor = markup
+        guard let edited = await markup.edit() else {
+          try? FileManager.default.removeItem(at: target)
+          showPanel = !pin
+          return
+        }
+        try Task.checkCancellation()
+        switch edited.destination {
+        case .shelf:
+          if edited.data != data { try edited.data.write(to: target, options: .atomic) }
+          // Dismiss a previous export only on success, keeping its source entries.
+          model.outcome = nil
+          receive(target, model: model)
+        case .pin:
           defer { try? FileManager.default.removeItem(at: target) }
-          guard let data = try? Data(contentsOf: target), let image = NSImage(data: data),
-                pictures.pin(image) else {
+          guard let image = NSImage(data: edited.data), pictures.pin(image) else {
             model.error = "未能贴出截图，请重试。"
             return
           }
           showPanel = false
-          return
+        case .copy:
+          defer { try? FileManager.default.removeItem(at: target) }
+          guard ScreenshotMarkup.copy(edited.data) else {
+            model.error = "无法复制截图，请重试。"
+            return
+          }
+          showPanel = false
+        case .save(let url):
+          try edited.data.write(to: url, options: .atomic)
+          try? FileManager.default.removeItem(at: target)
+          showPanel = false
         }
-        // Dismiss a previous export only on success, keeping its source entries.
-        model.outcome = nil
-        receive(target, model: model)
       } catch {
         try? FileManager.default.removeItem(at: target)
         if !Task.isCancelled { model.error = "截图失败，" + error.localizedDescription }
@@ -174,6 +198,7 @@ final class IslandCapture: ObservableObject {
   func stop() {
     pictures.closeAll()
     selection?.cancel()
+    editor?.abort()
     if let process, process.isRunning { process.terminate() }
     resetOCR()
   }
@@ -193,7 +218,7 @@ struct CaptureButton: View {
         Button("贴出剪贴板图片") { capture.pinClipboard(model) }
         Button("关闭全部贴图") { capture.pictures.closeAll() }
       }
-      .help("截图上岛 "+(model.captureKey ? model.profile.shortcuts.capture.title : "")+" · 框选区域或按空格选择窗口，Esc 取消 · 右键贴图")
+      .help("截图上岛 "+(model.captureKey ? model.profile.shortcuts.capture.title : "")+" · 框选区域或按空格选择窗口后标注，Esc 取消 · 右键贴图")
       .disabled(capture.selecting || model.busy || model.outcome != nil || model.archiveScreen != nil)
   }
 }
