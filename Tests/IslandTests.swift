@@ -68,6 +68,50 @@ struct IslandTests {
         preconditionFailure("Corrupt MP4 must never be imported")
       } catch { }
       print("PASS · recording output paths, collisions, invalid folders and corrupt MP4 rejection")
+      // Exercise real menu entry and native recording controls, using a fixture
+      // confirmation callback instead of capturing the user's displays/audio.
+      desktop.openRecordingOptions()
+      precondition(model.screenRecorder.phase == .configuring && model.isChoosing)
+      func recordingPanel() -> NSPanel {
+        NSApp.windows.compactMap { $0 as? NSPanel }.first { $0.title == "屏幕录制" && $0.isVisible }!
+      }
+      func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
+      let native = recordingPanel()
+      desktop.openRecordingOptions()
+      precondition(recordingPanel() === native)
+      let nativeControls = descendants(native.contentView!)
+      precondition(nativeControls.compactMap { $0 as? NSSegmentedControl }.first?.segmentCount == 3)
+      precondition(nativeControls.compactMap { $0 as? NSButton }.first { $0.title == "录制系统声音" }?.state == .off)
+      nativeControls.compactMap { $0 as? NSButton }.first { $0.title == "取消" }!.performClick(nil)
+      precondition(model.screenRecorder.phase == .idle && !model.isChoosing && !native.isVisible)
+      for (index, mode) in ScreenRecorder.Mode.allCases.enumerated() {
+        let optionsModel = Model()
+        var choices = [RecordingOptionsPanel.Choice]()
+        optionsModel.screenRecorder.configureFixture(optionsModel) { choices.append($0) }
+        let options = recordingPanel()
+        let controls = descendants(options.contentView!)
+        let segmented = controls.compactMap { $0 as? NSSegmentedControl }.first!
+        let audio = controls.compactMap { $0 as? NSButton }.first { $0.title == "录制系统声音" }!
+        segmented.selectedSegment = index
+        precondition(segmented.sendAction(segmented.action, to: segmented.target))
+        audio.performClick(nil)
+        precondition(choices.isEmpty && optionsModel.screenRecorder.phase == .configuring && optionsModel.isChoosing)
+        let start = controls.compactMap { $0 as? NSButton }.first { $0.keyEquivalent == "\r" }!
+        precondition(start.title == ["开始录屏", "选择区域", "选择窗口"][index])
+        start.performClick(nil)
+        precondition(choices == [.init(mode: mode, audio: true)])
+        precondition(!options.isVisible && optionsModel.screenRecorder.phase == .idle && !optionsModel.isChoosing)
+      }
+      let canceledModel = Model()
+      canceledModel.screenRecorder.configureFixture(canceledModel) { _ in preconditionFailure("Escape must not start capture") }
+      let canceledPanel = recordingPanel()
+      canceledPanel.cancelOperation(nil)
+      precondition(canceledModel.screenRecorder.phase == .idle && !canceledModel.isChoosing && !canceledPanel.isVisible)
+      canceledModel.screenRecorder.configureFixture(canceledModel) { _ in preconditionFailure("Close must not start capture") }
+      let closedPanel = recordingPanel()
+      closedPanel.performClose(nil)
+      precondition(canceledModel.screenRecorder.phase == .idle && !canceledModel.isChoosing && !closedPanel.isVisible)
+      print("PASS · one-click recording options: menu entry, default mute, three modes, confirmation only, Cancel, Esc and Close")
       let shelf = Model()
       shelf.isChoosing = true
       precondition(!ScreenRecorder.canImport(shelf))
