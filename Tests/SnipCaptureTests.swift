@@ -121,6 +121,13 @@ struct SnipCaptureTests {
     guard let moved=view.document?.mark(id:textMark.id) else { fatalError("Lost text annotation") }
     precondition(moved.id==textMark.id && moved.text==textMark.text && view.selectedMarkID==textMark.id)
     precondition(moved.points[0] == CGPoint(x:textMark.points[0].x+50,y:textMark.points[0].y-40),"Retina drag must transform pixel coordinates correctly")
+    for (flags,step) in [([ ] as NSEvent.ModifierFlags,CGFloat(1)),([.shift] as NSEvent.ModifierFlags,CGFloat(10))] {
+      let right=NSEvent.keyEvent(with:.keyDown,location:.zero,modifierFlags:flags,timestamp:0,windowNumber:window.windowNumber,
+        context:nil,characters:"\u{f703}",charactersIgnoringModifiers:"\u{f703}",isARepeat:false,keyCode:124)!
+      precondition(view.handleKey(right));precondition(view.document!.mark(id:textMark.id)!.points==moved.points.map{CGPoint(x:$0.x+step,y:$0.y)})
+      findButton("撤销 ⌘Z",in:view)!.performClick(nil);precondition(view.document!.mark(id:textMark.id)!.points==moved.points)
+    }
+    print("PASS · selected annotation arrow-key movement in exact pixels, Shift x10, undo")
     let exportedWhileSelected=view.document!.png()!
     precondition(view.handleKey(esc) && view.selectedMarkID==nil && view.document!.png() == exportedWhileSelected,"Selection UI must not be exported")
     // Move the same mark again, then undo the movement rather than deleting the mark.
