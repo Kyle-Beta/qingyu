@@ -48,12 +48,12 @@ struct SnipCaptureTests {
     try await Task.sleep(for:.milliseconds(250))
     guard let view = NSApp.windows.filter({ $0.isVisible }).compactMap({$0.contentView as? SnipView}).first,let window=view.window else { fatalError("Capture overlay not opened") }
     precondition(window.isVisible && !window.styleMask.contains(.titled))
-    func event(_ type:NSEvent.EventType,_ p:CGPoint,_ click:Int=1)->NSEvent {
-      NSEvent.mouseEvent(with:type,location:view.convert(p,to:nil),modifierFlags:[],timestamp:0,
+    func event(_ type:NSEvent.EventType,_ p:CGPoint,_ click:Int=1, modifiers:NSEvent.ModifierFlags=[])->NSEvent {
+      NSEvent.mouseEvent(with:type,location:view.convert(p,to:nil),modifierFlags:modifiers,timestamp:0,
         windowNumber:window.windowNumber,context:nil,eventNumber:1,clickCount:click,pressure:1)!
     }
-    func drag(_ a:CGPoint,_ b:CGPoint) {
-      view.mouseDown(with:event(.leftMouseDown,a));view.mouseDragged(with:event(.leftMouseDragged,b));view.mouseUp(with:event(.leftMouseUp,b))
+    func drag(_ a:CGPoint,_ b:CGPoint, modifiers:NSEvent.ModifierFlags=[]) {
+      view.mouseDown(with:event(.leftMouseDown,a,modifiers:modifiers));view.mouseDragged(with:event(.leftMouseDragged,b,modifiers:modifiers));view.mouseUp(with:event(.leftMouseUp,b,modifiers:modifiers))
     }
     view.mouseDown(with:event(.leftMouseDown,.init(x:150,y:100)));view.mouseUp(with:event(.leftMouseUp,.init(x:150,y:100)))
     precondition(view.selection == visibleWindow,"Click must select detected window")
@@ -71,7 +71,7 @@ struct SnipCaptureTests {
     }
     for tool in ["矩形","椭圆","箭头","画笔","荧光笔","马赛克"] {
       findButton(tool,in:view)!.performClick(nil)
-      drag(.init(x:150,y:160),.init(x:260,y:250))
+      drag(.init(x:150,y:160),.init(x:260,y:250),modifiers:[.option])
     }
     precondition(view.document?.marks.count == 6)
     findButton("撤销 ⌘Z",in:view)!.performClick(nil)
@@ -106,6 +106,34 @@ struct SnipCaptureTests {
     precondition(!view.handleKey(enter));window.sendEvent(enter)
     precondition(view.document?.marks.last?.text == "Islet 中文测试", "Return did not commit annotation")
     print("PASS · native keyboard typing, IME marked-text Escape and Chinese commit, Return in field editor")
+    // Lose focus to the selection tool and empty background, then grab the old text.
+    let textMark=view.document!.marks.last!
+    let sel=view.selection!
+    func screenPoint(_ p:CGPoint)->CGPoint { CGPoint(x:sel.minX+p.x/2,y:sel.minY+p.y/2) }
+    func center(_ b:CGRect)->CGPoint { CGPoint(x:b.midX,y:b.midY) }
+    findButton("选择/移动标记或选区",in:view)!.performClick(nil)
+    let blank=CGPoint(x:440,y:355)
+    view.mouseDown(with:event(.leftMouseDown,blank));view.mouseUp(with:event(.leftMouseUp,blank))
+    precondition(view.selectedMarkID==nil)
+    let textPoint=screenPoint(center(view.document!.markBounds(textMark)))
+    let movedPoint=CGPoint(x:textPoint.x+25,y:textPoint.y-20)
+    drag(textPoint,movedPoint)
+    guard let moved=view.document?.mark(id:textMark.id) else { fatalError("Lost text annotation") }
+    precondition(moved.id==textMark.id && moved.text==textMark.text && view.selectedMarkID==textMark.id)
+    precondition(moved.points[0] == CGPoint(x:textMark.points[0].x+50,y:textMark.points[0].y-40),"Retina drag must transform pixel coordinates correctly")
+    let exportedWhileSelected=view.document!.png()!
+    precondition(view.handleKey(esc) && view.selectedMarkID==nil && view.document!.png() == exportedWhileSelected,"Selection UI must not be exported")
+    // Move the same mark again, then undo the movement rather than deleting the mark.
+    drag(movedPoint,CGPoint(x:movedPoint.x-15,y:movedPoint.y+5))
+    precondition(view.document!.mark(id:textMark.id)!.points != moved.points)
+    findButton("撤销 ⌘Z",in:view)!.performClick(nil)
+    precondition(view.document!.mark(id:textMark.id)!.points==moved.points)
+    let del=NSEvent.keyEvent(with:.keyDown,location:.zero,modifierFlags:[],timestamp:0,windowNumber:window.windowNumber,
+      context:nil,characters:"\u{7f}",charactersIgnoringModifiers:"\u{7f}",isARepeat:false,keyCode:51)!
+    precondition(view.handleKey(del) && view.document!.mark(id:textMark.id)==nil)
+    findButton("撤销 ⌘Z",in:view)!.performClick(nil)
+    precondition(view.document!.marks.last?.id == textMark.id && view.document!.mark(id:textMark.id)!.points == moved.points)
+    print("PASS · refocus after deselect, move existing text twice, Retina displacement, undo movement and delete, selection chrome excluded")
     // Destination commits pending inline text as well as drawn marks.
     findButton("完成 Enter",in:view)!.performClick(nil)
     guard let done=await result.value else {fatalError("Missing completion")}
@@ -116,6 +144,41 @@ struct SnipCaptureTests {
     precondition(done.data != snapshot.document(CGRect(x:120,y:120,width:350,height:260))!.png()!)
     precondition(!window.isVisible)
     print("PASS · real overlay window, window selection, reverse drag, move/resize, six drawing tools, inline text, undo, default OCR destination and closed overlay")
+    // Each shape must remain editable after drawing, deselecting and changing tool.
+    let editController=SnipCapture(preferPin:false,folder:folder)
+    let editSession=Task { await editController.select([snapshot]) }
+    try await Task.sleep(for:.milliseconds(120))
+    let ev=NSApp.windows.filter{$0.isVisible}.compactMap{$0.contentView as? SnipView}.first!
+    let ew=ev.window!
+    func ee(_ kind:NSEvent.EventType,_ p:CGPoint)->NSEvent {
+      NSEvent.mouseEvent(with:kind,location:ev.convert(p,to:nil),modifierFlags:[],timestamp:0,windowNumber:ew.windowNumber,
+        context:nil,eventNumber:4,clickCount:1,pressure:1)!
+    }
+    func edrag(_ a:CGPoint,_ b:CGPoint) {
+      ev.mouseDown(with:ee(.leftMouseDown,a));ev.mouseDragged(with:ee(.leftMouseDragged,b));ev.mouseUp(with:ee(.leftMouseUp,b))
+    }
+    for (name,hit) in [("矩形",CGPoint(x:180,y:170)),("椭圆",CGPoint(x:220,y:170)),("箭头",CGPoint(x:220,y:205)),
+                       ("画笔",CGPoint(x:220,y:205)),("荧光笔",CGPoint(x:220,y:205)),("马赛克",CGPoint(x:220,y:205))] {
+      ev.resetSelection();edrag(CGPoint(x:100,y:100),CGPoint(x:500,y:420))
+      findButton(name,in:ev)!.performClick(nil)
+      edrag(CGPoint(x:180,y:170),CGPoint(x:260,y:240))
+      let originalMark=ev.document!.marks[0]
+      findButton("选择/移动标记或选区",in:ev)!.performClick(nil)
+      precondition(ev.selectedMarkID==nil)
+      let oldPNG=ev.document!.png()!
+      edrag(hit,CGPoint(x:hit.x+12,y:hit.y+8))
+      let moved=ev.document!.marks[0]
+      precondition(moved.id==originalMark.id && ev.selectedMarkID==originalMark.id && ev.document!.marks.count==1,"Failed to reselect \(name)")
+      precondition(moved.points==originalMark.points.map{CGPoint(x:$0.x+24,y:$0.y+16)},"Incorrect displacement for \(name)")
+      precondition(ev.document!.png() != oldPNG || name=="马赛克","Moved mark not rendered")
+      findButton("撤销 ⌘Z",in:ev)!.performClick(nil)
+      precondition(ev.document!.marks[0].points==originalMark.points,"Undo removed or failed to restore \(name)")
+      findButton("画笔",in:ev)!.performClick(nil) // switch to a different tool, then regrab the original mark
+      edrag(hit,CGPoint(x:hit.x+12,y:hit.y+8))
+      precondition(ev.document!.marks.count==1 && ev.document!.marks[0].points==moved.points,"Failed after changing drawing tool: \(name)")
+      print("PASS · native refocus, move and undo \(name)")
+    }
+    editController.abort();let edited=await editSession.value;precondition(edited==nil)
     let cancelController=SnipCapture(preferPin:true,folder:folder)
     let cancelled=Task { await cancelController.select([snapshot]) }
     try await Task.sleep(for:.milliseconds(100));cancelController.abort()
