@@ -23,11 +23,12 @@ final class RecordingOptionsPanel: NSObject, NSWindowDelegate {
     let center = CGPoint(x: screen.visibleFrame.midX, y: screen.visibleFrame.midY)
     panel = SetupPanel(contentRect: CGRect(x: center.x - size.width / 2, y: center.y - size.height / 2,
                                             width: size.width, height: size.height),
-                       styleMask: [.titled, .closable, .utilityWindow], backing: .buffered, defer: false)
+                       styleMask: [.titled, .closable, .utilityWindow, .nonactivatingPanel], backing: .buffered, defer: false)
     super.init()
     panel.title = "屏幕录制"
     panel.isReleasedWhenClosed = false
     panel.isFloatingPanel = true
+    panel.becomesKeyOnlyIfNeeded = false
     panel.hidesOnDeactivate = false
     panel.level = .floating
     panel.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
@@ -78,8 +79,9 @@ final class RecordingOptionsPanel: NSObject, NSWindowDelegate {
   }
 
   func front() {
-    // Normal level/titled panel obtains keyboard focus: Enter starts, Esc cancels.
-    NSApp.activate()
+    // An accessory app must receive keyboard events without activating itself
+    // or taking focus from the window to be recorded.
+    panel.orderFrontRegardless()
     panel.makeKeyAndOrderFront(nil)
     panel.makeFirstResponder(modes)
   }
