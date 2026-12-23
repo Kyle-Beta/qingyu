@@ -1,0 +1,172 @@
+import AppKit
+import ScreenCaptureKit
+
+@main @MainActor
+struct SnipCaptureTests {
+  static func main() {
+    let app = NSApplication.shared; app.setActivationPolicy(.accessory)
+    Task { @MainActor in
+      do { try await run(); exit(0) }
+      catch { print("FAIL · SnipCapture: \(error)"); exit(1) }
+    }
+    DispatchQueue.main.asyncAfter(deadline: .now() + 25) { print("FAIL · screenshot test timeout"); exit(1) }
+    app.run(); fatalError("AppKit event loop stopped before tests finished")
+  }
+  static func run() async throws {
+    // Fake 2× display: four distinguishable quadrants. No private screen capture.
+    let size = CGSize(width: 800, height: 550)
+    let bitmap = NSBitmapImageRep(bitmapDataPlanes:nil,pixelsWide:1600,pixelsHigh:1100,bitsPerSample:8,samplesPerPixel:4,
+      hasAlpha:true,isPlanar:false,colorSpaceName:.deviceRGB,bytesPerRow:0,bitsPerPixel:0)!
+    for row in 0..<1100 { for col in 0..<1600 {
+      let p = row*bitmap.bytesPerRow+col*4
+      let colors:[UInt8] = row<550 ? (col<800 ? [255,0,0,255]:[0,255,0,255]) : (col<800 ? [0,0,255,255]:[255,255,255,255])
+      for i in 0..<4 { bitmap.bitmapData![p+i]=colors[i] }
+    }}
+    let frame = CGRect(origin:CGPoint(x:40,y:40),size:size)
+    let visibleWindow = CGRect(x:90,y:80,width:320,height:180)
+    let snapshot = SnipCapture.Snapshot(frame:frame,image:bitmap.cgImage!,windows:[visibleWindow])
+    let pixelRect = SnipCapture.Snapshot.pixelRect(CGRect(x:100,y:50,width:300,height:100),points:size,pixels:CGSize(width:1600,height:1100))
+    precondition(pixelRect == CGRect(x:200,y:800,width:600,height:200))
+    let bottom = snapshot.document(CGRect(x:20,y:20,width:100,height:100))!
+    precondition(bottom.size == CGSize(width:200,height:200) && abs(bottom.pixelScale-2)<0.05)
+    let blue = NSBitmapImageRep(data:bottom.png()!)!.colorAt(x:100,y:100)!.usingColorSpace(.deviceRGB)!
+    precondition(blue.blueComponent > 0.9 && blue.redComponent < 0.1)
+    let top = snapshot.document(CGRect(x:20,y:430,width:100,height:100))!
+    let red = NSBitmapImageRep(data:top.png()!)!.colorAt(x:100,y:100)!.usingColorSpace(.deviceRGB)!
+    precondition(red.redComponent > 0.9 && red.blueComponent < 0.1)
+    let bounds = CGRect(origin:.zero,size:size)
+    for region in [CGRect(x:1,y:1,width:120,height:110),CGRect(x:720,y:490,width:80,height:60),bounds] {
+      let tool = SnipView.toolbarFrame(selection:region,in:bounds,size:CGSize(width:488,height:36))
+      precondition(bounds.contains(tool),"Toolbar off screen: \(tool)")
+    }
+    print("PASS · Retina pixel crop orientation, native dimensions and toolbar placement at every screen edge")
+
+    // Exercise the actual borderless capture session with synthetic display pixels.
+    let folder = FileManager.default.temporaryDirectory
+    let controller = SnipCapture(preferPin:false,folder:folder)
+    let result = Task { await controller.select([snapshot]) }
+    try await Task.sleep(for:.milliseconds(250))
+    guard let view = NSApp.windows.filter({ $0.isVisible }).compactMap({$0.contentView as? SnipView}).first,let window=view.window else { fatalError("Capture overlay not opened") }
+    precondition(window.isVisible && !window.styleMask.contains(.titled))
+    func event(_ type:NSEvent.EventType,_ p:CGPoint,_ click:Int=1)->NSEvent {
+      NSEvent.mouseEvent(with:type,location:view.convert(p,to:nil),modifierFlags:[],timestamp:0,
+        windowNumber:window.windowNumber,context:nil,eventNumber:1,clickCount:click,pressure:1)!
+    }
+    func drag(_ a:CGPoint,_ b:CGPoint) {
+      view.mouseDown(with:event(.leftMouseDown,a));view.mouseDragged(with:event(.leftMouseDragged,b));view.mouseUp(with:event(.leftMouseUp,b))
+    }
+    view.mouseDown(with:event(.leftMouseDown,.init(x:150,y:100)));view.mouseUp(with:event(.leftMouseUp,.init(x:150,y:100)))
+    precondition(view.selection == visibleWindow,"Click must select detected window")
+    view.resetSelection()
+    drag(.init(x:430,y:340),.init(x:100,y:100))
+    precondition(view.selection == CGRect(x:100,y:100,width:330,height:240));precondition(view.document?.size == CGSize(width:660,height:480))
+    drag(.init(x:200,y:200),.init(x:220,y:220))
+    precondition(view.selection == CGRect(x:120,y:120,width:330,height:240),"Move selection")
+    drag(.init(x:450,y:360),.init(x:470,y:380))
+    precondition(view.selection == CGRect(x:120,y:120,width:350,height:260),"Resize selection")
+    func findButton(_ name:String, in root:NSView)->NSButton? {
+      if let b=root as? NSButton,b.toolTip==name { return b }
+      for child in root.subviews { if let b=findButton(name,in:child) {return b} }
+      return nil
+    }
+    for tool in ["矩形","椭圆","箭头","画笔","荧光笔","马赛克"] {
+      findButton(tool,in:view)!.performClick(nil)
+      drag(.init(x:150,y:160),.init(x:260,y:250))
+    }
+    precondition(view.document?.marks.count == 6)
+    findButton("撤销 ⌘Z",in:view)!.performClick(nil)
+    precondition(view.document?.marks.count == 5)
+    if let option = CommandLine.arguments.firstIndex(of: "--preview"), CommandLine.arguments.count > option+1 {
+      view.layoutSubtreeIfNeeded(); view.displayIfNeeded()
+      let rep=view.bitmapImageRepForCachingDisplay(in:view.bounds)!
+      view.cacheDisplay(in:view.bounds,to:rep)
+      try rep.representation(using:.png,properties:[:])!.write(to:URL(fileURLWithPath:CommandLine.arguments[option+1]))
+    }
+    findButton("文字",in:view)!.performClick(nil)
+    view.mouseDown(with:event(.leftMouseDown,.init(x:200,y:300)))
+    let field=view.subviews.compactMap{$0 as? NSTextField}.first!
+    field.stringValue="测试文字"
+    window.makeFirstResponder(view)
+    // Destination commits pending inline text as well as drawn marks.
+    findButton("完成 Enter",in:view)!.performClick(nil)
+    guard let done=await result.value else {fatalError("Missing completion")}
+    if case .shelf=done.destination {} else { fatalError("Wrong default destination") }
+    precondition(view.document?.marks.last?.tool == .text && view.document?.marks.last?.text == "测试文字", "Inline text was not committed")
+    let exported=NSBitmapImageRep(data:done.data)!
+    precondition(exported.pixelsWide==700 && exported.pixelsHigh==520)
+    precondition(done.data != snapshot.document(CGRect(x:120,y:120,width:350,height:260))!.png()!)
+    precondition(!window.isVisible)
+    print("PASS · real overlay window, window selection, reverse drag, move/resize, six drawing tools, inline text, undo, default OCR destination and closed overlay")
+    let cancelController=SnipCapture(preferPin:true,folder:folder)
+    let cancelled=Task { await cancelController.select([snapshot]) }
+    try await Task.sleep(for:.milliseconds(100));cancelController.abort()
+    let value=await cancelled.value;precondition(value==nil)
+    print("PASS · cancellation cleans overlay and produces no image")
+
+    for (label, expected) in [("复制 ⌘C", "copy"), ("贴图", "pin")] {
+      let picker=SnipCapture(preferPin:true,folder:folder)
+      let work=Task { await picker.select([snapshot]) }
+      try await Task.sleep(for:.milliseconds(100))
+      let v=NSApp.windows.filter { $0.isVisible }.compactMap { $0.contentView as? SnipView }.first!
+      let w=v.window!
+      func e(_ kind:NSEvent.EventType,_ p:CGPoint)->NSEvent {
+        NSEvent.mouseEvent(with:kind,location:v.convert(p,to:nil),modifierFlags:[],timestamp:0,windowNumber:w.windowNumber,context:nil,eventNumber:0,clickCount:1,pressure:1)!
+      }
+      let p=CGPoint(x:150,y:100);v.mouseDown(with:e(.leftMouseDown,p));v.mouseUp(with:e(.leftMouseUp,p))
+      findButton(label,in:v)!.performClick(nil)
+      guard let output=await work.value else {fatalError("No destination: \(expected)")}
+      switch output.destination {
+      case .copy:precondition(expected=="copy")
+      case .pin:precondition(expected=="pin")
+      default:fatalError("Wrong destination")
+      }
+      precondition(NSBitmapImageRep(data:output.data)!.pixelsWide==640)
+    }
+    print("PASS · actual copy/pin toolbar actions return cropped PNG (no user clipboard changes)")
+
+    if CommandLine.arguments.contains("--save-smoke") {
+      let picker=SnipCapture(preferPin:false,folder:folder)
+      let work=Task { await picker.select([snapshot]) }
+      try await Task.sleep(for:.milliseconds(100))
+      let v=NSApp.windows.filter { $0.isVisible }.compactMap { $0.contentView as? SnipView }.first!
+      let w=v.window!
+      let p=CGPoint(x:150,y:100)
+      for type in [NSEvent.EventType.leftMouseDown,.leftMouseUp] {
+        let event=NSEvent.mouseEvent(with:type,location:v.convert(p,to:nil),modifierFlags:[],timestamp:0,
+          windowNumber:w.windowNumber,context:nil,eventNumber:0,clickCount:1,pressure:1)!
+        if type == .leftMouseDown { v.mouseDown(with:event) } else { v.mouseUp(with:event) }
+      }
+      findButton("保存",in:v)!.performClick(nil)
+      try await Task.sleep(for:.milliseconds(500))
+      guard let panel=NSApp.windows.compactMap({$0 as? NSSavePanel}).first(where:{$0.isVisible}) else {fatalError("Save panel not visible")}
+      precondition(!w.isVisible && panel.nameFieldStringValue.hasSuffix(".png"))
+      panel.cancel(nil)
+      try await Task.sleep(for:.milliseconds(400));precondition(w.isVisible && v.document != nil)
+      picker.abort();let output=await work.value;precondition(output==nil)
+      print("PASS · actual save picker opens, dismiss restores frozen selection and cancellation leaves no output")
+    }
+
+    // Optional real ScreenCaptureKit smoke uses only its own synthetic window.
+    if CommandLine.arguments.contains("--capture-smoke") {
+      guard CGPreflightScreenCaptureAccess() else { throw NSError(domain:"Screen capture not permitted",code:1) }
+      NSApp.setActivationPolicy(.regular)
+      let win=NSWindow(contentRect:CGRect(x:100,y:100,width:400,height:300),styleMask:[.titled],backing:.buffered,defer:false)
+      win.title="Islet Synthetic Screenshot QA";win.isReleasedWhenClosed=false;win.backgroundColor = .systemBlue;win.makeKeyAndOrderFront(nil)
+      NSApp.activate(ignoringOtherApps:true);defer{win.close()}
+      try await Task.sleep(for:.milliseconds(500))
+      let content=try await SCShareableContent.excludingDesktopWindows(true,onScreenWindowsOnly:true)
+      guard let own=content.windows.first(where:{$0.windowID==UInt32(win.windowNumber) && $0.owningApplication?.processID==ProcessInfo.processInfo.processIdentifier}) else { throw NSError(domain:"Synthetic window not shareable",code:2) }
+      let filter=SCContentFilter(desktopIndependentWindow:own), config=SCStreamConfiguration()
+      config.width=400;config.height=300;config.showsCursor=false
+      let image=try await SCScreenshotManager.captureImage(contentFilter:filter,configuration:config)
+      precondition(image.width==400 && image.height==300)
+      print("PASS · native ScreenCaptureKit screenshot of synthetic window only")
+      guard let display=content.displays.first(where:{$0.displayID == (win.screen?.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? UInt32)}) else {throw NSError(domain:"Fixture display missing",code:3)}
+      let displayFilter=SCContentFilter(display:display,including:[own]); displayFilter.includeMenuBar=false
+      let cfg=SCStreamConfiguration();cfg.width=display.width;cfg.height=display.height;cfg.showsCursor=false
+      let full=try await SCScreenshotManager.captureImage(contentFilter:displayFilter,configuration:cfg)
+      precondition(full.width==display.width && full.height==display.height)
+      print("PASS · native display screenshot filter restricted to synthetic content")
+    }
+  }
+}
