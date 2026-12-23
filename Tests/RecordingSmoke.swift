@@ -14,11 +14,11 @@ struct RecordingSmoke {
       exit(77)
     }
     let app = NSApplication.shared
-    app.setActivationPolicy(.accessory)
+    app.setActivationPolicy(.regular)
     app.finishLaunching()
     guard let screen = NSScreen.main else { throw NSError(domain: "fixture display missing", code: 1) }
     let rect = CGRect(x: screen.visibleFrame.midX - 160, y: screen.visibleFrame.midY - 120, width: 320, height: 240)
-    let window = NSPanel(contentRect: rect, styleMask: [.borderless], backing: .buffered, defer: false)
+    let window = NSWindow(contentRect: rect, styleMask: [.titled, .closable], backing: .buffered, defer: false)
     window.level = .floating
     window.isOpaque = true
     window.backgroundColor = .systemBlue
@@ -29,11 +29,13 @@ struct RecordingSmoke {
     label.textColor = .white
     label.frame = CGRect(x: 8, y: 102, width: 304, height: 30)
     window.contentView?.addSubview(label)
-    window.orderFrontRegardless()
+    window.sharingType = .readOnly
+    window.makeKeyAndOrderFront(nil)
+    app.activate()
     defer { window.close() }
 
-    try await Task.sleep(for: .milliseconds(450))
-    let contents = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
+    try await Task.sleep(for: .seconds(1))
+    let contents = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
     guard let fixture = contents.windows.first(where: { $0.windowID == UInt32(window.windowNumber) &&
         $0.owningApplication?.processID == ProcessInfo.processInfo.processIdentifier }),
         let displayNumber = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? UInt32,
