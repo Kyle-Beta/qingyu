@@ -10,11 +10,11 @@ final class RecordingOptionsPanel: NSObject, NSWindowDelegate {
   }
 
   private let panel: SetupPanel
-  private let modes = NSSegmentedControl(labels: ScreenRecorder.Mode.allCases.map(\.rawValue),
-                                         trackingMode: .selectOne, target: nil, action: nil)
-  private let audio = NSButton(checkboxWithTitle: "录制系统声音", target: nil, action: nil)
+  private let modes = RecordingModeControl(labels: ScreenRecorder.Mode.allCases.map(\.rawValue),
+                                             trackingMode: .selectOne, target: nil, action: nil)
+  private let audio = RecordingChoiceButton(title: "录制系统声音", target: nil, action: nil)
   private let detail = NSTextField(wrappingLabelWithString: "")
-  private let start = NSButton(title: "开始录屏", target: nil, action: nil)
+  private let start = RecordingActionButton(title: "开始录屏", target: nil, action: nil)
   private var completion: ((Choice?) -> Void)?
 
   init(screen: NSScreen, completion: @escaping (Choice?) -> Void) {
@@ -39,6 +39,7 @@ final class RecordingOptionsPanel: NSObject, NSWindowDelegate {
     let heading = NSTextField(labelWithString: "录制范围")
     heading.font = .systemFont(ofSize: 13, weight: .semibold)
     modes.segmentStyle = .rounded
+    modes.focusRingType = .none
     modes.segmentDistribution = .fillEqually
     modes.selectedSegment = 0
     modes.target = self
@@ -47,6 +48,8 @@ final class RecordingOptionsPanel: NSObject, NSWindowDelegate {
     detail.textColor = .secondaryLabelColor
     detail.font = .systemFont(ofSize: 12)
     detail.maximumNumberOfLines = 2
+    audio.setButtonType(.switch)
+    audio.focusRingType = .none
     audio.state = .off
     audio.setAccessibilityLabel("录制系统声音")
     let note = NSTextField(labelWithString: "默认静音，不录制麦克风。")
@@ -54,9 +57,12 @@ final class RecordingOptionsPanel: NSObject, NSWindowDelegate {
     note.textColor = .secondaryLabelColor
     let divider = NSBox()
     divider.boxType = .separator
-    let cancel = NSButton(title: "取消", target: self, action: #selector(cancel(_:)))
+    let cancel = RecordingActionButton(title: "取消", target: self, action: #selector(cancel(_:)))
+    cancel.focusRingType = .none
     cancel.bezelStyle = .rounded
     cancel.keyEquivalent = "\u{1b}"
+    start.primary = true
+    start.focusRingType = .none
     start.target = self
     start.action = #selector(confirm(_:))
     start.bezelStyle = .rounded
@@ -109,6 +115,12 @@ final class RecordingOptionsPanel: NSObject, NSWindowDelegate {
   }
   @objc func cancel(_ sender: Any?) { finish(nil) }
   func windowWillClose(_ notification: Notification) { finish(nil, close: false) }
+  func windowDidBecomeKey(_ notification: Notification) { refreshControlFocus() }
+  func windowDidResignKey(_ notification: Notification) { refreshControlFocus() }
+
+  private func refreshControlFocus() {
+    panel.contentView?.subviews.forEach { $0.needsDisplay = true }
+  }
 
   private func finish(_ choice: Choice?, close: Bool = true) {
     guard let callback = completion else { return }
@@ -124,4 +136,139 @@ final class RecordingOptionsPanel: NSObject, NSWindowDelegate {
     override var canBecomeMain: Bool { true }
     override func cancelOperation(_ sender: Any?) { onEscape?() }
   }
+}
+
+// AppKit counterparts of Mono / ChipStyle in Views.swift. Only draw the control
+// appearance; AppKit still handles action dispatch, tracking, keyboard navigation,
+// default button/escape shortcuts and accessibility roles/states.
+private struct RecordingControlPalette {
+  let ink: NSColor
+  let inverse: NSColor
+  let muted: NSColor
+  init(_ appearance: NSAppearance) {
+    let dark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+    ink = NSColor(white: dark ? 0.95 : 0.08, alpha: 1)
+    inverse = NSColor(white: dark ? 0.06 : 1, alpha: 1)
+    muted = NSColor(white: dark ? 0.72 : 0.36, alpha: 1)
+  }
+
+  func chip(_ rect: CGRect, selected: Bool, pressed: Bool, enabled: Bool = true) {
+    let box = pressed ? rect.insetBy(dx: 1, dy: 0.5) : rect
+    let color = selected ? ink : ink.withAlphaComponent(0.075)
+    color.withAlphaComponent(color.alphaComponent * (enabled ? (pressed ? 0.68 : 1) : 0.45)).setFill()
+    NSBezierPath(roundedRect: box, xRadius: box.height / 2, yRadius: box.height / 2).fill()
+  }
+
+  func title(_ value: String, in rect: CGRect, selected: Bool, enabled: Bool = true,
+             centered: Bool = true) {
+    let color = selected ? inverse : ink
+    let attrs: [NSAttributedString.Key: Any] = [
+      .font: NSFont.systemFont(ofSize: 13, weight: .medium),
+      .foregroundColor: color.withAlphaComponent(enabled ? 1 : 0.45),
+    ]
+    let text = NSAttributedString(string: value, attributes: attrs)
+    let size = text.size()
+    let x = centered ? rect.midX - size.width / 2 : rect.minX
+    text.draw(at: CGPoint(x: x, y: rect.midY - size.height / 2))
+  }
+
+  func focus(_ rect: CGRect) {
+    muted.setStroke()
+    let path = NSBezierPath(roundedRect: rect.insetBy(dx: 0.5, dy: 0.5),
+                            xRadius: rect.height / 2, yRadius: rect.height / 2)
+    path.lineWidth = 1
+    path.stroke()
+  }
+}
+
+private extension NSControl {
+  var recordingHasFocus: Bool { window?.isKeyWindow == true && window?.firstResponder === self }
+}
+
+private final class RecordingActionButton: NSButton {
+  var primary = false { didSet { needsDisplay = true } }
+  override func draw(_ dirtyRect: NSRect) {
+    let palette = RecordingControlPalette(effectiveAppearance)
+    let rect = bounds.insetBy(dx: 2, dy: 2)
+    palette.chip(rect, selected: primary, pressed: cell?.isHighlighted ?? false, enabled: isEnabled)
+    palette.title(title, in: rect, selected: primary, enabled: isEnabled)
+    if recordingHasFocus { palette.focus(bounds.insetBy(dx: 0.5, dy: 0.5)) }
+  }
+  override func becomeFirstResponder() -> Bool { defer { needsDisplay = true }; return super.becomeFirstResponder() }
+  override func resignFirstResponder() -> Bool { defer { needsDisplay = true }; return super.resignFirstResponder() }
+  override func viewDidChangeEffectiveAppearance() { super.viewDidChangeEffectiveAppearance(); needsDisplay = true }
+}
+
+private final class RecordingModeControl: NSSegmentedControl {
+  private var pressedSegment: Int? = nil
+  override func draw(_ dirtyRect: NSRect) {
+    guard segmentCount > 0 else { return }
+    let palette = RecordingControlPalette(effectiveAppearance)
+    palette.chip(bounds.insetBy(dx: 0, dy: 1), selected: false, pressed: false, enabled: isEnabled)
+    let width = bounds.width / CGFloat(segmentCount)
+    for index in 0..<segmentCount {
+      let rect = CGRect(x: bounds.minX + CGFloat(index) * width, y: bounds.minY, width: width, height: bounds.height)
+        .insetBy(dx: 2.5, dy: 3)
+      let selected = selectedSegment == index
+      let pressed = pressedSegment == index
+      let enabled = isEnabled && isEnabled(forSegment: index)
+      if selected || pressed { palette.chip(rect, selected: selected, pressed: pressed, enabled: enabled) }
+      palette.title(label(forSegment: index) ?? "", in: rect, selected: selected, enabled: enabled)
+    }
+    if recordingHasFocus { palette.focus(bounds) }
+  }
+  override func mouseDown(with event: NSEvent) {
+    let point = convert(event.locationInWindow, from: nil)
+    if bounds.width > 0, segmentCount > 0 {
+      pressedSegment = min(segmentCount - 1, max(0, Int((point.x - bounds.minX) / bounds.width * CGFloat(segmentCount))))
+    }
+    needsDisplay = true
+    displayIfNeeded()
+    super.mouseDown(with: event)
+    pressedSegment = nil
+    needsDisplay = true
+  }
+  override func becomeFirstResponder() -> Bool { defer { needsDisplay = true }; return super.becomeFirstResponder() }
+  override func resignFirstResponder() -> Bool { defer { needsDisplay = true }; return super.resignFirstResponder() }
+  override func viewDidChangeEffectiveAppearance() { super.viewDidChangeEffectiveAppearance(); needsDisplay = true }
+}
+
+private final class RecordingChoiceButton: NSButton {
+  override func draw(_ dirtyRect: NSRect) {
+    let palette = RecordingControlPalette(effectiveAppearance)
+    let checked = state == .on
+    let pressed = cell?.isHighlighted ?? false
+    let box = CGRect(x: bounds.minX + 2, y: bounds.midY - 7.5, width: 15, height: 15)
+    let path = NSBezierPath(roundedRect: box, xRadius: 4, yRadius: 4)
+    let alpha: CGFloat = isEnabled ? (pressed ? 0.68 : 1) : 0.45
+    if checked {
+      palette.ink.withAlphaComponent(alpha).setFill()
+      path.fill()
+      palette.inverse.withAlphaComponent(alpha).setStroke()
+      let check = NSBezierPath()
+      check.move(to: CGPoint(x: box.minX + 3.3, y: box.midY))
+      check.line(to: CGPoint(x: box.minX + 6.2, y: box.minY + 4.2))
+      check.line(to: CGPoint(x: box.maxX - 3.2, y: box.maxY - 4.0))
+      check.lineCapStyle = .round
+      check.lineJoinStyle = .round
+      check.lineWidth = 1.6
+      check.stroke()
+    } else {
+      palette.ink.withAlphaComponent(pressed ? 0.13 : 0.075).setFill()
+      path.fill()
+      palette.muted.withAlphaComponent(alpha * 0.70).setStroke()
+      path.lineWidth = 1
+      path.stroke()
+    }
+    let label = CGRect(x: box.maxX + 6, y: bounds.minY,
+                       width: max(0, bounds.maxX - box.maxX - 6), height: bounds.height)
+    palette.title(title, in: label, selected: false, enabled: isEnabled, centered: false)
+    if recordingHasFocus {
+      palette.muted.setStroke()
+      NSBezierPath(roundedRect: box.insetBy(dx: -2, dy: -2), xRadius: 6, yRadius: 6).stroke()
+    }
+  }
+  override func becomeFirstResponder() -> Bool { defer { needsDisplay = true }; return super.becomeFirstResponder() }
+  override func resignFirstResponder() -> Bool { defer { needsDisplay = true }; return super.resignFirstResponder() }
+  override func viewDidChangeEffectiveAppearance() { super.viewDidChangeEffectiveAppearance(); needsDisplay = true }
 }
