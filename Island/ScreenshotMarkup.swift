@@ -11,6 +11,7 @@ final class ScreenshotMarkup {
     var title: String { ["矩形", "箭头", "画笔", "文字", "马赛克", "椭圆", "荧光笔"][rawValue] }
   }
   struct Mark {
+    var id = UUID()
     var tool: Tool
     var points: [CGPoint]
     var color: NSColor
@@ -22,6 +23,9 @@ final class ScreenshotMarkup {
   let original: Data
   let logicalSize: CGSize
   private(set) var marks: [Mark] = []
+  // One history operation per gesture; do not save every drag event.
+  private enum Edit { case added(UUID), moved(Mark), deleted(Mark, Int) }
+  private var history: [Edit] = []
   var size: CGSize { CGSize(width: source.width, height: source.height) }
   var bounds: CGRect { CGRect(origin: .zero, size: size) }
   var pixelScale: CGFloat { max(1, size.width / max(1, logicalSize.width)) }
@@ -59,9 +63,114 @@ final class ScreenshotMarkup {
     case .pen, .highlighter: break
     }
     marks.append(mark)
+    history.append(.added(mark.id))
   }
 
-  func undo() { if !marks.isEmpty { marks.removeLast() } }
+  var canUndo: Bool { !history.isEmpty }
+  func mark(id: UUID?) -> Mark? { marks.first { $0.id == id } }
+  func delete(id: UUID) {
+    guard let index = marks.firstIndex(where: { $0.id == id }) else { return }
+    history.append(.deleted(marks[index], index)); marks.remove(at: index)
+  }
+  func undo() {
+    guard let edit = history.popLast() else { return }
+    switch edit {
+    case .added(let id): marks.removeAll { $0.id == id }
+    case .moved(let previous):
+      if let i = marks.firstIndex(where: { $0.id == previous.id }) { marks[i] = previous }
+    case .deleted(let previous, let index): marks.insert(previous, at: min(index, marks.count))
+    }
+  }
+
+  private func strokeWidth(_ mark: Mark) -> CGFloat {
+    max(1, mark.lineWidth) * pixelScale * (mark.tool == .highlighter ? 4 : 1)
+  }
+  private func textAttributes(_ mark: Mark) -> [NSAttributedString.Key: Any] {
+    [.font: NSFont.systemFont(ofSize: 17 * pixelScale, weight: .medium), .foregroundColor: mark.color]
+  }
+  private func arrowPoints(_ mark: Mark) -> [CGPoint] {
+    guard let a=mark.points.first, let b=mark.points.last else { return [] }
+    let length=hypot(b.x-a.x,b.y-a.y), angle=atan2(b.y-a.y,b.x-a.x)
+    let head=min(length*0.55,14*pixelScale)
+    return [a,b,CGPoint(x:b.x-head*cos(angle - .pi/6),y:b.y-head*sin(angle - .pi/6)),b,
+            CGPoint(x:b.x-head*cos(angle + .pi/6),y:b.y-head*sin(angle + .pi/6))]
+  }
+  func markBounds(_ mark: Mark) -> CGRect {
+    guard let a=mark.points.first, let b=mark.points.last else { return .zero }
+    if mark.tool == .text {
+      let extent=(mark.text as NSString).size(withAttributes:textAttributes(mark))
+      return CGRect(x:a.x,y:a.y-extent.height,width:extent.width,height:extent.height)
+    }
+    if mark.tool == .mosaic { return Self.rect(a,b) }
+    let points=mark.tool == .arrow ? arrowPoints(mark) : mark.points
+    let xs=points.map(\.x),ys=points.map(\.y)
+    let r=CGRect(x:xs.min() ?? a.x,y:ys.min() ?? a.y,width:(xs.max() ?? a.x)-(xs.min() ?? a.x),height:(ys.max() ?? a.y)-(ys.min() ?? a.y))
+    return r.insetBy(dx:-strokeWidth(mark)/2,dy:-strokeWidth(mark)/2)
+  }
+  private static func distance(_ p: CGPoint, to a: CGPoint, _ b: CGPoint) -> CGFloat {
+    let dx=b.x-a.x,dy=b.y-a.y, length=dx*dx+dy*dy
+    guard length>0 else { return hypot(p.x-a.x,p.y-a.y) }
+    let t=min(1,max(0,((p.x-a.x)*dx+(p.y-a.y)*dy)/length))
+    return hypot(p.x-a.x-t*dx,p.y-a.y-t*dy)
+  }
+  private func pathHit(_ points: [CGPoint], at p: CGPoint, tolerance: CGFloat) -> Bool {
+    guard let first=points.first else { return false }
+    if points.count==1 { return hypot(p.x-first.x,p.y-first.y)<=tolerance }
+    return zip(points,points.dropFirst()).contains { Self.distance(p,to:$0.0,$0.1)<=tolerance }
+  }
+  /// Reverse z-order first, with shape interior as fallback in pointer mode only.
+  func hitTestMark(at p: CGPoint, includeInterior: Bool) -> Mark? {
+    let margin=5*pixelScale
+    for mark in marks.reversed() {
+      guard let a=mark.points.first,let b=mark.points.last,
+        markBounds(mark).insetBy(dx:-margin,dy:-margin).contains(p) else { continue }
+      let tolerance=margin+strokeWidth(mark)/2
+      switch mark.tool {
+      case .text,.mosaic: return mark
+      case .arrow: if pathHit(arrowPoints(mark),at:p,tolerance:tolerance) { return mark }
+      case .pen,.highlighter: if pathHit(mark.points,at:p,tolerance:tolerance) { return mark }
+      case .rectangle:
+        let r=Self.rect(a,b)
+        let corners=[CGPoint(x:r.minX,y:r.minY),CGPoint(x:r.maxX,y:r.minY),CGPoint(x:r.maxX,y:r.maxY),CGPoint(x:r.minX,y:r.maxY),CGPoint(x:r.minX,y:r.minY)]
+        if pathHit(corners,at:p,tolerance:tolerance) { return mark }
+      case .ellipse:
+        let r=Self.rect(a,b)
+        let count=48
+        let oval=(0...count).map { i -> CGPoint in
+          let angle=CGFloat(i)*2*CGFloat.pi/CGFloat(count)
+          return CGPoint(x:r.midX+r.width/2*cos(angle),y:r.midY+r.height/2*sin(angle))
+        }
+        if pathHit(oval,at:p,tolerance:tolerance) { return mark }
+      }
+    }
+    if includeInterior {
+      return marks.reversed().first { mark in
+        guard let a=mark.points.first,let b=mark.points.last else { return false }
+        let r=Self.rect(a,b)
+        if mark.tool == .rectangle { return r.contains(p) }
+        if mark.tool == .ellipse, r.width>0,r.height>0 {
+          let x=(p.x-r.midX)/(r.width/2),y=(p.y-r.midY)/(r.height/2)
+          return x*x+y*y<=1
+        }
+        return false
+      }
+    }
+    return nil
+  }
+  func translated(_ mark: Mark, by delta: CGPoint) -> Mark {
+    let r=markBounds(mark)
+    // Keep new moves from clipping a mark. Marks already clipped by the original
+    // draw operation must not jump when the user clicks without dragging.
+    let minX=min(0,-r.minX),maxX=max(0,bounds.maxX-r.maxX)
+    let minY=min(0,-r.minY),maxY=max(0,bounds.maxY-r.maxY)
+    let dx=min(maxX,max(minX,delta.x)),dy=min(maxY,max(minY,delta.y))
+    var moved=mark; moved.points=mark.points.map { CGPoint(x:$0.x+dx,y:$0.y+dy) }
+    return moved
+  }
+  func move(_ mark: Mark) {
+    guard let index=marks.firstIndex(where: { $0.id == mark.id }), marks[index].points != mark.points else { return }
+    history.append(.moved(marks[index])); marks[index]=mark
+  }
 
   func png() -> Data? {
     if marks.isEmpty { return original }
@@ -78,18 +187,21 @@ final class ScreenshotMarkup {
     return bitmap.representation(using: .png, properties: [:])
   }
 
-  func draw(preview: Mark? = nil) {
+  func draw(preview: Mark? = nil, replacing replacement: Mark? = nil) {
     NSGraphicsContext.saveGraphicsState()
     NSBezierPath(rect: bounds).addClip()
     originalImage.draw(in: bounds, from: .zero, operation: .copy, fraction: 1)
-    for mark in marks { draw(mark) }
+    for mark in marks {
+      if let replacement, replacement.id == mark.id { draw(replacement) }
+      else { draw(mark) }
+    }
     if let preview { draw(preview) }
     NSGraphicsContext.restoreGraphicsState()
   }
 
   private func draw(_ mark: Mark) {
     guard let a = mark.points.first, let b = mark.points.last else { return }
-    let width = max(1, mark.lineWidth) * pixelScale * (mark.tool == .highlighter ? 4 : 1)
+    let width = strokeWidth(mark)
     (mark.tool == .highlighter ? mark.color.withAlphaComponent(0.35) : mark.color).set()
     let path = NSBezierPath()
     path.lineWidth = width
@@ -124,10 +236,7 @@ final class ScreenshotMarkup {
         path.stroke()
       }
     case .text:
-      let attrs: [NSAttributedString.Key: Any] = [
-        .font: NSFont.systemFont(ofSize: 17 * pixelScale, weight: .medium),
-        .foregroundColor: mark.color
-      ]
+      let attrs = textAttributes(mark)
       let string = mark.text as NSString
       let extent = string.size(withAttributes: attrs)
       string.draw(at: CGPoint(x: a.x, y: a.y - extent.height), withAttributes: attrs)

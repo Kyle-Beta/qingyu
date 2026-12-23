@@ -181,8 +181,11 @@ final class SnipView: NSView, NSTextFieldDelegate {
   private var anchor: CGPoint?
   private var originalSelection: CGRect?
   private var dragMode: Drag = .new
-  private enum Drag { case new, move, resize(Int), mark }
+  private enum Drag { case new, move, resize(Int), mark, moveMark }
   private var draft: ScreenshotMarkup.Mark?
+  private(set) var selectedMarkID: UUID?
+  private var originalMark: ScreenshotMarkup.Mark?
+  private var movedMark: ScreenshotMarkup.Mark?
   private var activeTool: ScreenshotMarkup.Tool?
   private var selectedColor = NSColor.systemRed
   private var lineWidth: CGFloat = 4
@@ -221,11 +224,25 @@ final class SnipView: NSView, NSTextFieldDelegate {
   private func clipped(_ rect: CGRect) -> CGRect { rect.standardized.intersection(bounds) }
   private func hoveredWindow(_ point: CGPoint) -> CGRect? { snapshot.windows.first { $0.contains(point) } }
   override func mouseMoved(with event: NSEvent) {
-    guard anchor == nil, selection == nil else { return }
-    hover = hoveredWindow(point(event)); needsDisplay = true
+    guard anchor == nil else { return }
+    if let selection,let document,selection.contains(point(event)) {
+      let p=document.imagePoint(point(event),in:selection)
+      if document.hitTestMark(at:p,includeInterior:activeTool==nil) != nil { NSCursor.openHand.set() }
+      else { (activeTool==nil ? NSCursor.arrow : NSCursor.crosshair).set() }
+      return
+    }
+    if selection == nil { hover=hoveredWindow(point(event)); needsDisplay=true }
   }
   override func mouseExited(with event: NSEvent) { if selection == nil { hover = nil; needsDisplay = true } }
-  override func rightMouseDown(with event: NSEvent) { if selection != nil { resetSelection() } else { onCancel() } }
+  override func rightMouseDown(with event: NSEvent) {
+    if selectedMarkID != nil { deselectMark() }
+    else if selection != nil { resetSelection() }
+    else { onCancel() }
+  }
+  private func deselectMark() {
+    selectedMarkID=nil; originalMark=nil; movedMark=nil; draft=nil; anchor=nil
+    refresh(); needsDisplay=true
+  }
 
   override func mouseDown(with event: NSEvent) {
     let p = point(event)
@@ -233,6 +250,17 @@ final class SnipView: NSView, NSTextFieldDelegate {
     window?.makeKey(); window?.makeFirstResponder(self)
     onSelect()
     if let selection, let document {
+      // An existing mark remains a separate editable object. The pointer tool
+      // selects any mark, and drawing tools can grab a mark on its stroke.
+      // Option-drag forces a fresh overlapping annotation.
+      let imagePoint=document.imagePoint(p,in:selection)
+      let selectedInterior=document.mark(id:selectedMarkID).flatMap { document.markBounds($0).contains(imagePoint) ? $0 : nil }
+      if selection.contains(p), !event.modifierFlags.contains(.option),
+        let mark=document.hitTestMark(at:imagePoint,includeInterior:activeTool==nil) ?? selectedInterior {
+        selectedMarkID=mark.id; originalMark=mark; movedMark=mark
+        dragMode = .moveMark; anchor=p; refresh(); needsDisplay=true; NSCursor.closedHand.set(); return
+      }
+      selectedMarkID=nil
       if event.clickCount == 2, selection.contains(p), activeTool == nil { complete(preferPin ? .pin : .copy); return }
       if let tool = activeTool, selection.contains(p) {
         let imagePoint = document.imagePoint(p, in: selection)
@@ -248,7 +276,7 @@ final class SnipView: NSView, NSTextFieldDelegate {
       if document.marks.isEmpty, activeTool == nil, selection.contains(p) {
         dragMode = .move; originalSelection = selection; anchor = p; return
       }
-      if !document.marks.isEmpty { NSSound.beep(); return }
+      if !document.marks.isEmpty { refresh(); needsDisplay=true; return }
     }
     resetSelection(); dragMode = .new; anchor = p; hover = hoveredWindow(p)
     needsDisplay = true
@@ -276,6 +304,11 @@ final class SnipView: NSView, NSTextFieldDelegate {
         if index == 3 || index == 7 { candidate.origin.y = rect.minY; candidate.size.height = rect.height }
         selection = clipped(candidate); document = nil; layoutToolbar(hide: true)
       }
+    case .moveMark:
+      guard let original=originalMark,let selection,let document else { return }
+      let dx=(p.x-anchor.x)*document.size.width/selection.width
+      let dy=(p.y-anchor.y)*document.size.height/selection.height
+      movedMark=document.translated(original,by:CGPoint(x:dx,y:dy))
     case .mark:
       guard var mark = draft, let selection, let document else { return }
       let pixel = document.imagePoint(p, in: selection)
@@ -291,7 +324,11 @@ final class SnipView: NSView, NSTextFieldDelegate {
       selection = hoveredWindow(point(event)) ?? bounds
     } else { mouseDragged(with: event) }
     switch dragMode {
-    case .mark: if let draft { document?.append(draft) }; self.draft = nil
+    case .mark:
+      if let draft { document?.append(draft); selectedMarkID=document?.mark(id:draft.id)?.id }; self.draft=nil
+    case .moveMark:
+      if let movedMark { document?.move(movedMark) }
+      originalMark=nil; movedMark=nil; NSCursor.openHand.set()
     default:
       if let selection, selection.width >= 4, selection.height >= 4 { document = snapshot.document(selection) }
       else { selection = originalSelection; if let selection { document = snapshot.document(selection) } }
@@ -303,7 +340,7 @@ final class SnipView: NSView, NSTextFieldDelegate {
 
   func resetSelection() {
     textInput?.removeFromSuperview(); textInput = nil; textAnchor = nil
-    anchor = nil; originalSelection = nil; draft = nil; selection = nil; document = nil
+    anchor = nil; originalSelection = nil; draft = nil; selectedMarkID=nil; originalMark=nil; movedMark=nil; selection = nil; document = nil
     activeTool = nil; hover = nil; refresh(); needsDisplay = true
   }
   private func handles(_ r: CGRect) -> [CGPoint] {
@@ -321,10 +358,18 @@ final class SnipView: NSView, NSTextFieldDelegate {
     if let r, !r.isEmpty {
       if let doc = document, let cg = NSGraphicsContext.current?.cgContext {
         cg.saveGState(); cg.translateBy(x: r.minX, y: r.minY)
-        cg.scaleBy(x:r.width/doc.size.width, y:r.height/doc.size.height); doc.draw(preview: draft); cg.restoreGState()
+        cg.scaleBy(x:r.width/doc.size.width, y:r.height/doc.size.height)
+        doc.draw(preview:draft,replacing:movedMark); cg.restoreGState()
+        if let mark=movedMark ?? doc.mark(id:selectedMarkID) {
+          let b=doc.markBounds(mark),scaleX=r.width/doc.size.width,scaleY=r.height/doc.size.height
+          let rect=CGRect(x:r.minX+b.minX*scaleX,y:r.minY+b.minY*scaleY,width:b.width*scaleX,height:b.height*scaleY).insetBy(dx:-4,dy:-4)
+          NSGraphicsContext.saveGraphicsState(); NSBezierPath(rect:r).addClip()
+          let path=NSBezierPath(rect:rect); path.lineWidth=1.3; path.setLineDash([4,3],count:2,phase:0)
+          border.setStroke(); path.stroke(); NSGraphicsContext.restoreGraphicsState()
+        }
       }
       border.setStroke(); let outline = NSBezierPath(rect: r.insetBy(dx: -0.5, dy: -0.5)); outline.lineWidth = 1.5; outline.stroke()
-      if selection != nil, activeTool == nil {
+      if selection != nil, activeTool == nil, document?.marks.isEmpty != false {
         border.setFill(); for p in handles(r) { NSBezierPath(rect: CGRect(x:p.x-3,y:p.y-3,width:6,height:6)).fill() }
       }
       let label = "\(Int(r.width * CGFloat(snapshot.image.width) / bounds.width)) × \(Int(r.height * CGFloat(snapshot.image.height) / bounds.height))" as NSString
@@ -341,7 +386,7 @@ final class SnipView: NSView, NSTextFieldDelegate {
     let symbols: [(ScreenshotMarkup.Tool,String)] = [(.rectangle,"rectangle"),(.ellipse,"circle"),(.arrow,"arrow.up.right"),(.pen,"pencil"),(.highlighter,"highlighter"),(.text,"textformat"),(.mosaic,"square.grid.3x3.fill")]
     configureBar(toolbar); configureBar(palette)
     var x: CGFloat = 5
-    selectionButton = button("cursorarrow", "移动/调整选区", #selector(selectTool(_:)), tag: -1)
+    selectionButton = button("cursorarrow", "选择/移动标记或选区", #selector(selectTool(_:)), tag: -1)
     install(selectionButton, in:toolbar, x:&x)
     for (tool,symbol) in symbols {
       let button = button(symbol,tool.title,#selector(selectTool(_:)),tag:tool.rawValue)
@@ -407,15 +452,15 @@ final class SnipView: NSView, NSTextFieldDelegate {
   private func refresh() {
     selectionButton?.layer?.backgroundColor = activeTool == nil ? border.withAlphaComponent(0.22).cgColor : NSColor.clear.cgColor
     for (tool,b) in toolButtons { b.layer?.backgroundColor = activeTool == tool ? border.withAlphaComponent(0.22).cgColor : NSColor.clear.cgColor }
-    undoButton?.isEnabled = document?.marks.isEmpty == false
+    undoButton?.isEnabled = document?.canUndo == true
     for (i,b) in colorButtons.enumerated() { b.layer?.borderWidth = selectedColor == colorChoices[i] ? 1.5 : 0; b.layer?.borderColor=border.cgColor }
     for (i,b) in widthButtons.enumerated() { b.wantsLayer=true; b.layer?.cornerRadius=3; b.layer?.backgroundColor = lineWidth == [CGFloat(2),4,7][i] ? border.withAlphaComponent(0.18).cgColor : NSColor.clear.cgColor }
     layoutToolbar()
   }
-  @objc private func selectTool(_ sender:NSButton) { commitText(); activeTool=ScreenshotMarkup.Tool(rawValue:sender.tag); refresh(); needsDisplay=true; window?.makeFirstResponder(self) }
+  @objc private func selectTool(_ sender:NSButton) { commitText(); activeTool=ScreenshotMarkup.Tool(rawValue:sender.tag); selectedMarkID=nil; refresh(); needsDisplay=true; window?.makeFirstResponder(self) }
   @objc private func changeColor(_ sender:NSButton) { selectedColor=colorChoices[sender.tag]; refresh() }
   @objc private func changeWidth(_ sender:NSButton) { lineWidth=[CGFloat(2),4,7][sender.tag]; refresh() }
-  @objc private func undo() { commitText(); document?.undo(); refresh(); needsDisplay=true }
+  @objc private func undo() { commitText(); document?.undo(); if document?.mark(id:selectedMarkID)==nil { selectedMarkID=nil }; refresh(); needsDisplay=true }
   @objc private func pin() { complete(.pin) }
   @objc private func shelf() { complete(.shelf) }
   @objc private func copyResult() { complete(.copy) }
@@ -443,7 +488,8 @@ final class SnipView: NSView, NSTextFieldDelegate {
     let value = (field.currentEditor() as? NSTextView)?.string ?? field.stringValue
     // Remove the field editor as first responder before detaching its owner.
     window?.makeFirstResponder(self)
-    document?.append(.init(tool:.text,points:[point],color:selectedColor,text:value,lineWidth:lineWidth))
+    let mark=ScreenshotMarkup.Mark(tool:.text,points:[point],color:selectedColor,text:value,lineWidth:lineWidth)
+    document?.append(mark); selectedMarkID=document?.mark(id:mark.id)?.id
     field.removeFromSuperview(); refresh(); needsDisplay=true
   }
   func handleKey(_ event:NSEvent)->Bool {
@@ -451,6 +497,7 @@ final class SnipView: NSView, NSTextFieldDelegate {
       // IMEs own Escape while choosing a marked-text candidate; do not clear the annotation.
       if let editor = textInput?.currentEditor() as? NSTextView, editor.hasMarkedText() { return false }
       if let input=textInput { textInput=nil; textAnchor=nil; window?.makeFirstResponder(self); input.removeFromSuperview() }
+      else if selectedMarkID != nil { deselectMark() }
       else { onCancel() }
       return true
     }
@@ -467,6 +514,17 @@ final class SnipView: NSView, NSTextFieldDelegate {
         }
       }
       return false
+    }
+    if (event.keyCode == 51 || event.keyCode == 117),let id=selectedMarkID {
+      document?.delete(id:id); selectedMarkID=nil; refresh(); needsDisplay=true; return true
+    }
+    if let document, let mark=document.mark(id:selectedMarkID), (123...126).contains(event.keyCode),
+       !event.modifierFlags.contains(.command), !event.modifierFlags.contains(.control) {
+      let step:CGFloat=event.modifierFlags.contains(.shift) ? 10 : 1
+      let delta:CGPoint
+      switch event.keyCode { case 123:delta=CGPoint(x:-step,y:0);case 124:delta=CGPoint(x:step,y:0)
+      case 125:delta=CGPoint(x:0,y:-step);default:delta=CGPoint(x:0,y:step) }
+      document.move(document.translated(mark,by:delta));refresh();needsDisplay=true;return true
     }
     if event.modifierFlags.contains(.command) {
       switch event.charactersIgnoringModifiers?.lowercased() { case "z":undo();return true; case "c":copyResult();return true;case "s":save();return true;default:break }

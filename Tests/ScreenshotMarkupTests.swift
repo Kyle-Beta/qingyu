@@ -74,6 +74,23 @@ struct ScreenshotMarkupTests {
     let relative = pixel(390, 230)
     let outside = pixel(391, 230)
     precondition(abs(relative.redComponent-outside.redComponent) > 0.5, "Mosaic exceeded selected bounds")
+    // A move is one undo action and the original mark keeps its identity/z-order.
+    let movable=ScreenshotMarkup(data:original)!
+    let rectMark=ScreenshotMarkup.Mark(tool:.rectangle,points:[.init(x:50,y:50),.init(x:150,y:150)],color:.red)
+    let arrow=ScreenshotMarkup.Mark(tool:.arrow,points:[.init(x:50,y:50),.init(x:150,y:150)],color:.blue)
+    movable.append(rectMark);movable.append(arrow)
+    precondition(movable.hitTestMark(at:CGPoint(x:50,y:50),includeInterior:true)?.id==arrow.id,"Topmost mark must win at overlapping strokes")
+    precondition(movable.hitTestMark(at:CGPoint(x:75,y:125),includeInterior:false)==nil)
+    precondition(movable.hitTestMark(at:CGPoint(x:75,y:125),includeInterior:true)?.id==rectMark.id,"Pointer mode should select inside shape")
+    let initial=movable.png()!
+    let shifted=movable.translated(arrow,by:CGPoint(x:20,y:30));movable.move(shifted)
+    precondition(movable.png() != initial && movable.marks[1].id == arrow.id)
+    let beyond=movable.translated(shifted,by:CGPoint(x:10_000,y:10_000))
+    precondition(movable.bounds.contains(movable.markBounds(beyond)),"Mark movement must be clamped to selection")
+    movable.undo();precondition(movable.marks[1].points==arrow.points && movable.png()==initial)
+    movable.delete(id:rectMark.id);precondition(movable.marks.count==1)
+    movable.undo();precondition(movable.marks.map(\.id)==[rectMark.id,arrow.id])
+    print("PASS · precise and interior hit testing, z-order, bounded movement, rendering, deletion and grouped undo")
     let board = NSPasteboard.withUniqueName()
     defer { board.releaseGlobally() }
     precondition(ScreenshotMarkup.copy(rendered, to: board))

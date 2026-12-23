@@ -7,8 +7,8 @@
 <key>CFBundleDisplayName</key><string>Islet</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleIconFile</key><string>Islet</string>
-<key>CFBundleShortVersionString</key><string>2.10.13</string>
-<key>CFBundleVersion</key><string>43</string>
+<key>CFBundleShortVersionString</key><string>2.10.14</string>
+<key>CFBundleVersion</key><string>44</string>
 <key>LSFileQuarantineEnabled</key><true/>
 <key>CFBundleDevelopmentRegion</key><string>zh_CN</string>
 <key>LSMinimumSystemVersion</key><string>15.0</string>
