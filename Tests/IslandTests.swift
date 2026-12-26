@@ -927,7 +927,11 @@ struct IslandTests {
     panel.appearance = appearance
     let isolated = NSPasteboard.withUniqueName()
     defer { isolated.releaseGlobally() }
+    let ocrHistory = ClipHistory(board: isolated)
     precondition(model.capture.copyText(to: isolated))
+    ocrHistory.poll()
+    precondition(isolated.types?.contains(.init("org.nspasteboard.TransientType")) == true)
+    precondition(ocrHistory.items.isEmpty)
     precondition(isolated.string(forType: .string) == model.capture.text && model.draft == sample)
     model.capture.appendText(to: model)
     precondition(model.draft.hasPrefix(sample) && model.draft.hasSuffix(model.capture.text) && model.editing)

@@ -101,6 +101,39 @@ struct CaptureEditorTests {
     print("PASS · file pins, mixed clipboard, replacement and restored pins preserve exclusions; malformed metadata blocks OCR")
   }
 
+  @MainActor private static func checkLongOCR() {
+    let w = 1440, h = 9000
+    let image = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
+      space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+    let frame = CGRect(x: 0, y: 0, width: w, height: h)
+    NSGraphicsContext.saveGraphicsState()
+    NSGraphicsContext.current = NSGraphicsContext(cgContext: image, flipped: false)
+    NSColor.white.setFill()
+    frame.fill()
+    let attributes: [NSAttributedString.Key: Any] = [
+      .font: NSFont.systemFont(ofSize: 52, weight: .bold), .foregroundColor: NSColor.black,
+    ]
+    // Include identical labels at distinct heights and one directly across a strip boundary.
+    for (y, text) in [(8800, "Public notice"), (6750, "Secret number"), (4500, "Center"),
+                      (2250, "Public notice"), (150, "Bottom")] {
+      (text as NSString).draw(at: CGPoint(x: 120, y: y - 31), withAttributes: attributes)
+    }
+    NSGraphicsContext.restoreGraphicsState()
+    let mask = CGPath(rect: CGRect(x: 200, y: 6680, width: 10, height: 140), transform: nil)
+    let lines = try! CaptureLine.read(image.makeImage()!, excluding: .init(paths: [mask], in: frame))
+    precondition(lines.map { $0.text.lowercased() } == ["public notice", "center", "public notice", "bottom"])
+    for (line, y) in zip(lines, [8800.0, 4500.0, 2250.0, 150.0]) {
+      precondition(abs(line.box.midY * CGFloat(h) - y) < 40)
+    }
+    let seam = CGPath(rect: CGRect(x: 0, y: 4300, width: w, height: 400), transform: nil)
+    let saved = CaptureRedactions(paths: [mask, seam], in: frame).savedBoxes
+    let restored = try! CaptureRedactions.restore(saved)
+    let visible = try! CaptureLine.read(image.makeImage()!, excluding: restored)
+    precondition(visible.map { $0.text.lowercased() } == ["public notice", "public notice", "bottom"],
+                 "A saved mask at the seam must remove the line from both overlapping strips")
+    print("PASS · long OCR preserves order, seam ownership, repeated labels and original mask coordinates")
+  }
+
   @MainActor private static func checkRedactions() {
     let bounds = CGRect(x: 0, y: 0, width: 1000, height: 560)
     let panel = TestPanel(
@@ -379,7 +412,25 @@ struct CaptureEditorTests {
         waitFor { !ocr.isTranslating }
         precondition(sent == ["Edited notice now!", "Edited notice"])
         precondition(ocr.translatedText == "公共通知\n\n修改后的通知" && !apply.isEnabled)
+        panel.makeFirstResponder(source)
+        holdAnswer = true
+        button("重新翻译", in: ocr).performClick(nil)
+        waitFor { pending != nil }
+        source.setSelectedRange(NSRange(location: 0, length: 6))
+        pending!.resume(returning: ["一", "二"])
+        pending = nil
+        holdAnswer = false
+        waitFor { !ocr.isTranslating }
+        precondition(panel.firstResponder === source)
+        key(8, "c", .command)
+        precondition(board.string(forType: .string) == "Edited")
         sent = nil
+        source.insertText(String(repeating: "中", count: 33_334),
+                          replacementRange: NSRange(location: 0, length: source.string.utf16.count))
+        button("重新翻译", in: ocr).performClick(nil)
+        precondition(!ocr.isTranslating && sent == nil)
+        precondition(ocr.subviews.compactMap { $0 as? NSTextField }.contains { $0.stringValue.contains("100 KB") })
+        print("PASS · pending translation preserves selection and rejects oversized UTF-8 before starting")
         print("PASS · shared dialog uses edited source, isolated undo, transient cut/copy and rejects stale answers")
       }
       key(53)
@@ -398,7 +449,12 @@ struct CaptureEditorTests {
       let apply = button("应用到截图", in: dialog)
       translated.insertText("第一行\n第二行", replacementRange: NSRange(location: 0, length: 4))
       precondition(!apply.isEnabled, "Do not silently discard extra rows when applying")
-      translated.insertText("公告", replacementRange: NSRange(location: 0, length: 7))
+      let overflow = String(repeating: "译文", count: 125)
+      translated.insertText(overflow, replacementRange: NSRange(location: 0, length: 7))
+      apply.performClick(nil)
+      precondition(CaptureOCRView.current(in: canvas) === dialog && dialog.translatedText == overflow)
+      precondition(dialog.subviews.compactMap { $0 as? NSTextField }.contains { $0.stringValue.contains("译文过长") })
+      translated.insertText("公告", replacementRange: NSRange(location: 0, length: overflow.utf16.count))
       precondition(apply.isEnabled)
       apply.performClick(nil)
       precondition(CaptureOCRView.current(in: canvas) == nil && pixels() != both)
@@ -459,6 +515,22 @@ struct CaptureEditorTests {
     precondition(!offline.toolsOpen && reading.isReading)
     offline.clearSelection()
     precondition(!reading.isReading && reading.recognizedText.isEmpty && reading.superview == nil)
+    var connected = false
+    CaptureOCRView.translationProvider = { connected ? available() : nil }
+    offline.editPin(canvas.recent[0], in: CGRect(x: 40, y: 25, width: 800, height: 320))
+    precondition(offline.performKeyEquivalent(with: shortcut))
+    let reconnect = CaptureOCRView.current(in: offline)!
+    waitFor { !reconnect.isReading }
+    let translate = button("AI 翻译", in: reconnect)
+    precondition(!translate.isEnabled)
+    connected = true
+    CaptureOCRView.translationAvailabilityChanged()
+    waitFor { translate.isEnabled }
+    connected = false
+    CaptureOCRView.translationAvailabilityChanged()
+    waitFor { !translate.isEnabled }
+    reconnect.dismiss()
+    print("PASS · OCR dialog updates availability in both directions without reopening")
     print("PASS · local OCR respects redactions, explicit copy, Esc, offline shortcut and cancellation")
     print("PASS · translation excludes covered and mosaicked lines, replay moves preserve undo/redo pixels")
   }
@@ -467,6 +539,7 @@ struct CaptureEditorTests {
     checkScrollViewports()
     _ = NSApplication.shared
     checkRedactions()
+    checkLongOCR()
     let bounds = CGRect(x: 0, y: 0, width: 1000, height: 560)
     let panel = TestPanel(
       contentRect: bounds, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered,
@@ -1419,7 +1492,7 @@ struct CaptureEditorTests {
     _ = track.append(withTrack(50))
     precondition(track.crop == CGRect(x: 20, y: 36, width: 120, height: 180))
     print("PASS · changing full-height scrollbar does not mask fixed bars")
-    func padded(_ offset: Int) -> CGImage {
+    func padded(_ offset: Int, padding: Int) -> CGImage {
       let view = bitmap(240)
       view.setFillColor(gray: 0.93, alpha: 1)
       view.fill(CGRect(x: 0, y: 0, width: 160, height: 240))
@@ -1428,14 +1501,19 @@ struct CaptureEditorTests {
       view.setFillColor(gray: 0.2, alpha: 1)
       view.fill(CGRect(x: 12, y: 90 + offset, width: 12, height: 12))
       view.draw(sourcePage.cropping(to: CGRect(x: 0, y: offset, width: 100, height: 240))!,
-                in: CGRect(x: 52, y: 0, width: 100, height: 240))
+                in: CGRect(x: 40 + padding, y: 0, width: 100, height: 240))
       return view.makeImage()!
     }
-    var paddedScroll = ScrollMosaic()
-    paddedScroll.refineEdges = true
-    _ = paddedScroll.append(padded(0))
-    _ = paddedScroll.append(padded(50))
-    precondition(paddedScroll.crop?.minX == 40, "sidebar and padding")
+    for padding in [0, 1, 2, 3, 4, 5, 6, 8, 10, 12, 16, 20] {
+      var paddedScroll = ScrollMosaic()
+      paddedScroll.refineEdges = true
+      _ = paddedScroll.append(padded(0, padding: padding))
+      _ = paddedScroll.append(padded(50, padding: padding))
+      // The 4 px margin on the right at padding=16 can stay. Verify the
+      // sidebar is gone and every column of the scrolling document survives.
+      precondition(paddedScroll.crop?.minX == 40 && paddedScroll.width >= 100 + padding,
+                   "sidebar and padding \(padding)")
+    }
     print("PASS · retain padding beside a repainted sidebar")
     func numberedPage(_ offset: Int) -> CGImage {
       let view = bitmap(200)

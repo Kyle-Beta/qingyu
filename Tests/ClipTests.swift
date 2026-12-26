@@ -132,6 +132,33 @@ struct ClipTests {
       precondition(ClipPayload.containsAPIKey("OK", url: nil, formats: [rtf: Data(bold.utf8)]))
       let safe = "{\\rtf1\\ansi " + hidden + "\\par {\\b " + suffix + "}}"
       precondition(!ClipPayload.containsAPIKey("OK", url: nil, formats: [rtf: Data(safe.utf8)]))
+      func check(_ format: String, _ raw: String, _ expected: Bool) {
+        let detected = ClipPayload.containsAPIKey("OK", url: nil, formats: [format: Data(raw.utf8)])
+        precondition(detected == expected)
+      }
+      for inline in ["</span><span>", "<!-- comment -->", "<b></b>", "<i title='>'></i>"] {
+        check(html, "<span>\(hidden)\(inline)\(suffix)</span>", true)
+      }
+      for separator in ["\n", "&Tab;", "<br>", "</p><p>", "</td><td>"] {
+        check(html, "<p>\(hidden)\(separator)\(suffix)</p>", false)
+      }
+      check(html, "<a title='\(hidden)&Tab;\(suffix)'>OK</a>", false)
+      check(html, "<a HREF = 'https://example.invalid/?id=\(hidden)&Tab;\(suffix)'>OK</a>", true)
+      for separator in [#"\~"#, #"\emspace "#, #"\enspace "#, #"\tab "#, #"\cell "#] {
+        check(rtf, "{\\rtf1\\ansi \(hidden)\(separator){\\b \(suffix)}}", false)
+      }
+      for field in [#"{\*\comment two words}"#, #"{\*\unknown (placeholder)}"#,
+                    #"{\*\unknown {\b nested} \u30?}"#] {
+        let raw = "{\\rtf1\\ansi \(hidden)\(field)\(suffix)}"
+        precondition(NSAttributedString(rtf: Data(raw.utf8), documentAttributes: nil)?.string == hidden + suffix)
+        check(rtf, raw, true)
+      }
+      check(rtf, #"{\rtf1{\field{\*\fldinst HYPERLINK "https://example.invalid/?id=sk\'2dXXXXXXXXXXXXXXXXXXXX"}{\fldrslt OK}}}"#, true)
+      for escaped in [#"\u90\'5a"#, #"\uc2\u90??"#, #"\'5a"#, #"\uc0\u90 "#] {
+        check(rtf, "{\\rtf1\\ansi \(hidden){\\b\(escaped)\(suffix.dropFirst())}}", true)
+      }
+      check(rtf, #"{\rtf1\ansi {\uc2\u115??\u107??}\u45?XXXXXXXXXXXXXXXXXXXX}"#, true)
+      print("PASS · inline HTML, URL attributes, RTF Unicode fallback counts and visible whitespace")
       print("PASS · HTML URL whitespace and RTF style splits are screened without joining paragraphs")
     }
     do {

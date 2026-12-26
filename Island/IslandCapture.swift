@@ -1,4 +1,5 @@
 import AppKit
+import ImageIO
 import SwiftUI
 import Translation
 import Vision
@@ -229,6 +230,20 @@ final class IslandCapture: ObservableObject {
 
   nonisolated static func recognize(_ url: URL, managed: Bool = false) async throws -> String {
     let redactions = managed ? try CaptureRedactions.load(from: url) : .empty
+    try Task.checkCancellation()
+    // Use the editor's tiled reader for tall screenshots. Preserve Vision's
+    // file-based orientation handling for rotated photos and ordinary inputs.
+    if let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+      let info = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+      let height = info[kCGImagePropertyPixelHeight] as? Int,
+      let width = info[kCGImagePropertyPixelWidth] as? Int,
+      height > 4096, height > width, width > 0, height <= 50_000_000 / width,
+      (info[kCGImagePropertyOrientation] as? Int ?? 1) == 1,
+      let pixels = CGImageSourceCreateImageAtIndex(source, 0, nil)
+    {
+      return try CaptureLine.read(pixels, excluding: redactions).map(\.text)
+        .joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
     let request = VNRecognizeTextRequest()
     request.recognitionLevel = .accurate
     request.recognitionLanguages = ["zh-Hans", "en-US", "zh-Hant"]
@@ -243,9 +258,7 @@ final class IslandCapture: ObservableObject {
   }
 
   func copyText(to board: NSPasteboard = .general) -> Bool {
-    guard !text.isEmpty else { return false }
-    board.clearContents()
-    return board.setString(text, forType: .string)
+    CaptureOCRView.copyTransient(text, to: board)
   }
 
   func appendText(to model: Model) {

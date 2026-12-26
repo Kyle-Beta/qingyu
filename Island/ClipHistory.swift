@@ -15,6 +15,22 @@ enum ClipPayload: Equatable, Codable {
   case files([URL])
   case image(Data, type: String)
 
+  // Classification only. Review and submit the exact original text, including
+  // long addresses and invisible characters before or within the scheme.
+  static func hasAddressPrefix(_ text: String) -> Bool {
+    let first = text.utf8.drop(while: { $0 <= 32 }).startIndex
+    var prefix = ""
+    for scalar in text.unicodeScalars[first...] {
+      if scalar.properties.isDefaultIgnorableCodePoint { continue }
+      if prefix.isEmpty && (scalar.properties.isWhitespace || scalar.value <= 32) { continue }
+      guard scalar.isASCII else { break }
+      prefix.unicodeScalars.append(scalar)
+      if prefix.utf8.count == 8 { break }
+    }
+    let scheme = prefix.lowercased()
+    return ["https://", "http://", "ftp://", "mailto:"].contains { scheme.hasPrefix($0) }
+  }
+
   // Look at each representation without rendering untrusted HTML or loading links.
   static func containsAPIKey(_ value: String, url: String?, formats: [String: Data] = [:]) -> Bool {
     func matches(_ text: String) -> Bool {
@@ -127,16 +143,6 @@ enum ClipPayload: Equatable, Codable {
           second = UInt8(ascii: "j")
           end += 6
         } else { value = htmlEntity(bytes, at: &end) }
-      case UInt8(ascii: "\\"):
-        if bytes[end] == UInt8(ascii: "'"), end + 2 < bytes.count {
-          value = hexByte(bytes[end + 1], bytes[end + 2])
-          end += 3
-        } else if bytes[end] == UInt8(ascii: "u") {
-          end += 1
-          value = number(bytes, at: &end)
-          guard end < bytes.count else { continue }
-          end += 1  // RTF Unicode fallback character.
-        } else { continue }
       default:
         guard end + 1 < bytes.count else { continue }
         value = hexByte(bytes[end], bytes[end + 1])
@@ -155,55 +161,161 @@ enum ClipPayload: Equatable, Codable {
     return decoded
   }
 
-  // Style changes can split a single word into several RTF runs. Scan a
-  // plain-byte projection too, without invoking an RTF or HTML renderer.
+  // Project RTF locally. A Unicode fallback counts RTF characters, so \'hh
+  // consumes one fallback slot. \uc is scoped to its enclosing group.
   private static func joinedRTF(_ bytes: UnsafeBufferPointer<UInt8>) -> [UInt8] {
     func letter(_ b: UInt8) -> Bool { (65...90).contains(b) || (97...122).contains(b) }
     var text = [UInt8]()
     text.reserveCapacity(bytes.count)
-    var i = 0
+    var i = 0, skip = 0, fallback = 1
+    var groups = [Int]()
+    // Ignorable destinations (e.g. comments) are absent from rendered words.
+    // Still screen their decoded content independently for hyperlink fields.
+    var destination: (depth: Int, start: Int)?
+    var fields = [UInt8]()
+    func emit(_ byte: UInt8) {
+      if skip > 0 { skip -= 1 } else { text.append(byte) }
+    }
     while i < bytes.count {
       let byte = bytes[i]
       i += 1
       switch byte {
-      case 10, 13, UInt8(ascii: "{"), UInt8(ascii: "}"): continue
+      case 10, 13: continue
+      case UInt8(ascii: "{"):
+        skip = 0
+        groups.append(fallback)
+      case UInt8(ascii: "}"):
+        skip = 0
+        if let field = destination, field.depth == groups.count {
+          fields.append(32)
+          fields.append(contentsOf: text[field.start...])
+          text.removeSubrange(field.start...)
+          destination = nil
+        }
+        fallback = groups.popLast() ?? 1
       case UInt8(ascii: "\\") where i < bytes.count:
         guard letter(bytes[i]) else {
-          // Escaped braces and backslashes are literal text.
           let symbol = bytes[i]
           i += 1
-          if symbol == 123 || symbol == 125 || symbol == 92 { text.append(symbol) }
+          if symbol == 42, destination == nil, !groups.isEmpty, i >= 3, bytes[i - 3] == 123 {
+            destination = (groups.count, text.count)
+          } else if symbol == 39, i + 1 < bytes.count, let hex = hexByte(bytes[i], bytes[i + 1]) {
+            emit(hex)
+            i += 2
+          } else if symbol == 123 || symbol == 125 || symbol == 92 || symbol == 126 {
+            emit(symbol == 126 ? 32 : symbol)  // \~ is a nonbreaking space.
+          } else if skip > 0 { skip -= 1 }
           continue
         }
         let start = i
         while i < bytes.count && letter(bytes[i]) { i += 1 }
         let control = bytes[start..<i]
-        if control.elementsEqual("par".utf8) || control.elementsEqual("line".utf8)
-          || control.elementsEqual("tab".utf8) { text.append(32) }
-        if i + 1 < bytes.count, bytes[i] == 45, (48...57).contains(bytes[i + 1]) { i += 1 }
-        while i < bytes.count && (48...57).contains(bytes[i]) { i += 1 }
+        let negative = i + 1 < bytes.count && bytes[i] == 45 && (48...57).contains(bytes[i + 1])
+        if negative { i += 1 }
+        var value = 0
+        while i < bytes.count && (48...57).contains(bytes[i]) {
+          value = min(65_536, value * 10 + Int(bytes[i]) - 48)
+          i += 1
+        }
         if i < bytes.count && bytes[i] == 32 { i += 1 }
-      default: text.append(byte)
+        if skip > 0 { skip -= 1; continue }
+        if control.elementsEqual("uc".utf8) {
+          fallback = negative ? 1 : value
+        } else if control.elementsEqual("u".utf8) {
+          text.append(!negative && value < 128 ? UInt8(value) : 32)
+          skip = fallback
+        } else if control.elementsEqual("par".utf8) || control.elementsEqual("line".utf8)
+          || control.elementsEqual("tab".utf8) || control.elementsEqual("emspace".utf8)
+          || control.elementsEqual("enspace".utf8) || control.elementsEqual("qmspace".utf8)
+          || control.elementsEqual("cell".utf8) || control.elementsEqual("row".utf8)
+        {
+          text.append(32)
+        }
+      default: emit(byte)
       }
     }
+    text.append(contentsOf: fields)
     return text
   }
 
-  private static func containsJoinedKey(_ bytes: UnsafeBufferPointer<UInt8>, format: String) -> Bool {
-    // Even after percent encoding, 's' and 'k' need a literal s/7 and k/6.
-    guard find(115, in: bytes) != nil || find(55, in: bytes) != nil,
-          find(107, in: bytes) != nil || find(54, in: bytes) != nil else { return false }
-    let joined: [UInt8]
-    if format == NSPasteboard.PasteboardType.rtf.rawValue {
-      joined = joinedRTF(bytes)
-    } else {
-      // URL parsing strips ASCII tabs and line breaks after HTML entity
-      // expansion, including inside percent escapes in the URL.
-      guard find(9, in: bytes) != nil || find(10, in: bytes) != nil || find(13, in: bytes) != nil
-      else { return false }
-      joined = bytes.filter { $0 != 9 && $0 != 10 && $0 != 13 }
+  // Read HTML text nodes without loading documents or external resources.
+  // Join inline runs and comments, but preserve block and whitespace boundaries.
+  private static let blocks: Set<String> = [
+    "address", "article", "aside", "blockquote", "br", "dd", "div", "dl", "dt", "fieldset",
+    "footer", "form", "h1", "h2", "h3", "h4", "h5", "h6", "header", "hr", "li", "main",
+    "nav", "ol", "p", "pre", "section", "table", "td", "th", "tr", "ul",
+  ]
+  private static let urlAttributes: Set<String> = [
+    "href", "src", "action", "formaction", "cite", "poster", "data", "xlink:href",
+  ]
+
+  private static func projectedHTMLHasKey(_ bytes: UnsafeBufferPointer<UInt8>) -> Bool {
+    func whitespace(_ c: UInt8) -> Bool { c == 32 || (9...13).contains(c) }
+    var text = [UInt8]()
+    var i = 0
+    func name() -> String {
+      let start = i
+      while i < bytes.count, !whitespace(bytes[i]), bytes[i] != 61,
+            bytes[i] != 47, bytes[i] != 62 { i += 1 }
+      guard i - start <= 16 else { return "" }
+      return String(decoding: bytes[start..<i], as: UTF8.self).lowercased()
     }
-    return joined.withUnsafeBufferPointer { containsKey($0) }
+    while let tag = find(60, in: bytes, from: i) {
+      text.append(contentsOf: bytes[i..<tag])
+      i = tag + 1
+      if bytes[i...].starts(with: "!--".utf8) {
+        i += 3
+        while let end = find(62, in: bytes, from: i) {
+          i = end + 1
+          if bytes[end - 1] == 45 && bytes[end - 2] == 45 { break }
+        }
+        continue
+      }
+      if i < bytes.count && bytes[i] == 47 { i += 1 }
+      guard i < bytes.count, (65...90).contains(bytes[i]) || (97...122).contains(bytes[i]) else {
+        text.append(60)
+        continue
+      }
+      if blocks.contains(name()) { text.append(32) }
+      while i < bytes.count && bytes[i] != 62 {
+        if whitespace(bytes[i]) || bytes[i] == 47 { i += 1; continue }
+        let attribute = name()
+        while i < bytes.count && whitespace(bytes[i]) { i += 1 }
+        guard i < bytes.count, bytes[i] == 61 else { continue }
+        i += 1
+        while i < bytes.count && whitespace(bytes[i]) { i += 1 }
+        guard i < bytes.count else { break }
+        let quote = bytes[i] == 34 || bytes[i] == 39 ? bytes[i] : nil
+        if quote != nil { i += 1 }
+        let start = i
+        if let quote { i = find(quote, in: bytes, from: i) ?? bytes.count }
+        else { while i < bytes.count && !whitespace(bytes[i]) && bytes[i] != 62 { i += 1 } }
+        if i - start >= 23 && urlAttributes.contains(attribute) {
+          let raw = UnsafeBufferPointer(rebasing: bytes[start..<i])
+          // Only URL attributes strip tabs/newlines after entity expansion.
+          if let decoded = decode(raw, marker: 38) {
+            if decoded.withUnsafeBufferPointer(urlHasKey) { return true }
+          } else if urlHasKey(raw) { return true }
+        }
+        if quote != nil && i < bytes.count { i += 1 }
+      }
+      if i < bytes.count { i += 1 }
+    }
+    guard i > 0 else { return false }
+    text.append(contentsOf: bytes[i...])
+    return text.withUnsafeBufferPointer { visible in
+      if let decoded = decode(visible, marker: 38) {
+        return decoded.withUnsafeBufferPointer { containsKey($0) }
+      }
+      return containsKey(visible)
+    }
+  }
+
+  private static func urlHasKey(_ bytes: UnsafeBufferPointer<UInt8>) -> Bool {
+    guard find(9, in: bytes) != nil || find(10, in: bytes) != nil || find(13, in: bytes) != nil
+    else { return false }
+    return bytes.filter { $0 != 9 && $0 != 10 && $0 != 13 }
+      .withUnsafeBufferPointer { containsKey($0) }
   }
 
   private static func containsKey(_ bytes: UnsafeBufferPointer<UInt8>, format: String? = nil) -> Bool {
@@ -211,17 +323,26 @@ enum ClipPayload: Equatable, Codable {
     if format != nil && find(0, in: bytes) != nil {
       return bytes.filter { $0 != 0 }.withUnsafeBufferPointer { containsKey($0, format: format) }
     }
+    let rtf = format == NSPasteboard.PasteboardType.rtf.rawValue
+    if format != nil {
+      // Avoid projecting multi-megabyte copies with no possible prefix.
+      // A nonliteral character must come from %, &, RTF hex or RTF Unicode.
+      let escaped = find(37, in: bytes) != nil || find(38, in: bytes) != nil
+        || (rtf && (find(39, in: bytes) != nil || find(117, in: bytes) != nil))
+      if !escaped && (find(45, in: bytes) == nil || find(115, in: bytes) == nil
+                      || find(107, in: bytes) == nil) { return false }
+    }
     if literalKey(bytes) { return true }
+    if format != nil {
+      if rtf {
+        if joinedRTF(bytes).withUnsafeBufferPointer({ containsKey($0) }) { return true }
+      } else if projectedHTMLHasKey(bytes) { return true }
+    }
+    // Also inspect raw attributes and up to two layers of percent encoding.
     var decoded: [UInt8]?
-    // Decode rich text first, then at most two percent-encoding layers.
     let percent = UInt8(ascii: "%")
-    let markers = format != nil ? [UInt8(ascii: "&"), UInt8(ascii: "\\"), percent, percent] : [percent, percent]
-    for (index, marker) in markers.enumerated() {
-      if index == 2, let format {
-        if let decoded {
-          if decoded.withUnsafeBufferPointer({ containsJoinedKey($0, format: format) }) { return true }
-        } else if containsJoinedKey(bytes, format: format) { return true }
-      }
+    let markers = format != nil ? [UInt8(ascii: "&"), percent, percent] : [percent, percent]
+    for marker in markers {
       let next: [UInt8]?
       if let decoded {
         next = decoded.withUnsafeBufferPointer { decode($0, marker: marker) }
@@ -1052,6 +1173,7 @@ final class ClipHistory: ObservableObject {
       address.utf8.count <= 8192 ? URL(string: address, encodingInvalidCharacters: false) : nil
     let isLink =
       url != nil || ["http", "https", "ftp", "mailto"].contains(link?.scheme?.lowercased() ?? "")
+      || ClipPayload.hasAddressPrefix(address)
     return ClipItem(
       kind: isLink ? .link : .text, title: String((isLink ? address : value).prefix(200)),
       detail: isLink ? (link?.host ?? "链接") : "\(value.count) 个字符",
@@ -1239,10 +1361,16 @@ struct ClipRecord: Codable {
 
   func item(at position: ClipPosition? = nil) -> ClipItem {
     let searchable: String
+    var kind = self.kind, detail = self.detail, title = self.title
     var suggestion: ClipSuggestion?
     switch payload {
     case .text(let value, let url, _):
       let address = url ?? value
+      if kind == .text && (url != nil || ClipPayload.hasAddressPrefix(address)) {
+        kind = .link
+        detail = "链接"
+        title = String(address.prefix(200))
+      }
       searchable = value == address ? value : value + "\n" + address
       suggestion = ClipSuggestion.classify(kind == .link ? address : value)
     case .files(let urls): searchable = urls.map(\.lastPathComponent).joined(separator: "\n")

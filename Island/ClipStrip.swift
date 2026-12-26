@@ -420,11 +420,15 @@ struct ClipStrip: View {
       if state.creating || state.confirmingClear {
         // While the header owns the keyboard, Return acts on the dialog.
         EmptyView()
-      } else if state.canUndoRemoval {
-        undoButton.font(.caption).padding(.horizontal, 22).padding(.bottom, 6)
-      } else if !state.feedback.isEmpty {
-        Text(state.feedback).font(.caption).lineLimit(1).help(state.feedback)
-          .padding(.horizontal, 22).padding(.bottom, 6)
+      } else if state.canUndoRemoval || !state.feedback.isEmpty {
+        HStack(spacing: 18) {
+          if state.canUndoRemoval { undoButton }
+          else { Text(state.feedback).help(state.feedback) }
+          if let hint = state.spaceHint(smart: smart) {
+            Text(hint).foregroundStyle(.secondary).layoutPriority(1)
+          }
+        }
+        .font(.caption).lineLimit(1).padding(.horizontal, 22).padding(.bottom, 6)
       } else {
         HStack(spacing: 18) {
           if state.searchEditing {
@@ -432,13 +436,7 @@ struct ClipStrip: View {
             Text("Esc  结束输入")
           } else {
             Text("← →  选择")
-            if let item = state.spaceTarget {
-              switch item.spaceAction(smart: smart) {
-              case .preview: Text("空格  预览图片")
-              case .suggestion(let tip): Text("空格  " + tip.title)
-              case .commands: Text(smart ? "空格  推荐操作" : "空格  可用操作")
-              }
-            }
+            if let hint = state.spaceHint(smart: smart) { Text(hint) }
           }
           Text(state.canPaste ? "↩  粘贴" : "↩  复制")
           Text("⌘↩  送到暂存区")
@@ -456,12 +454,7 @@ private extension ClipItem {
   var needsLinkReview: Bool {
     if kind == .link { return true }
     guard case .text(let text, let url, _) = payload else { return false }
-    if url != nil { return true }
-    // Skip large runs of ASCII whitespace without grapheme segmentation.
-    let first = text.utf8.drop(while: { $0 <= 32 }).startIndex
-    let scalars = text.unicodeScalars[first...].drop { $0.properties.isWhitespace || $0 == "\u{feff}" }
-    let start = String(scalars.prefix(8)).lowercased()
-    return ["https://", "http://", "ftp://", "mailto:"].contains { start.hasPrefix($0) }
+    return url != nil || ClipPayload.hasAddressPrefix(text)
   }
 }
 

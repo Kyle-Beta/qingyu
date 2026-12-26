@@ -122,6 +122,10 @@ func checkSearchRegression(in screenshots: URL) async throws {
   commands.execute(old)
   let copied = board.string(forType: .string)
   precondition(copied == capture.text)
+  desktop.clips.state.history.poll()
+  precondition(board.types?.contains(.init("org.nspasteboard.TransientType")) == true)
+  precondition(desktop.clips.state.history.items.isEmpty)
+  print("PASS · direct OCR copies from the shelf and search stay out of clipboard history")
   let current = try await read("rename.png")
   precondition(old.id != current.id && copied != capture.text)
   for keep in [false, true] {
@@ -189,7 +193,14 @@ func checkSearchRegression(in screenshots: URL) async throws {
 
   let api = try CommandAI(address: "https://example.invalid/v1", model: "test")
   let checked = try CommandAI.Input("public")
+  let sample = "sk-" + String(repeating: "K", count: 24)
   for secret in [
+    #"{"note":"密钥\uDB40\uDD00"# + sample + #""}"#,
+    #"{"note":"密钥\uDB40\uDC7F"# + sample + #""}"#,
+    #"{"note":"密钥\uDB40\uDC20"# + sample + #""}"#,
+    "密钥\u{200b}" + sample, "x\u{200b}" + #"\u0073k-abcdefghijk"#,
+    "eyJabc.defghijk", "prefix-eyJabc.defghijk", "x\u{e0100}eyJabc.defghijk",
+    "Authorization: Bearer secret_value", "-----BEGIN RSA PRIVATE KEY-----",
     "\u{feff}" + #"{"pa\u0073sword":"DEMO"}"#,
     "\u{feff} \n" + #"[{"child":{"Api\u005fKey":"DEMO"}}]"#,
     #"{"child":"\u0073k-abcdefghijk"}"#,
@@ -226,6 +237,35 @@ func checkSearchRegression(in screenshots: URL) async throws {
     precondition(!actions.contains { $0.route == .ai("总结") })
     precondition((try? api.request(text: secret, task: "总结", key: "test")) == nil)
   }
+  // Run the same asynchronous preflight used by the screenshot provider.
+  for rows in [
+    ["验证码", "123456"], ["Verification code", "123456"], ["Password", "private demo"],
+    ["短信验证\u{200b}码", "", "123456"], ["OTP", "123456"], ["API_KEY", "sample"],
+    ["title", "密码", "sensitive"], ["Password: example"],
+    ["API Key", "123456"], ["API Ke", "123456"], ["Access token", "123456"], ["OTP Code", "123456"],
+    ["Verification Code (OTP)", "123456"], ["验证码（6位）", "123456"],
+    ["Password *", "123456"], ["API\u{00a0}Key＊", "sample"],
+    ["验 证 码（6位）*", "", "123456"], ["Verifica\u{200b}tion Code (OTP)", "123456"],
+    [#"{"note":"密钥\uDB40\uDD00"# + sample + #""}"#],
+    [String(repeating: "a", count: 99_997)], [String(repeating: "\"", count: 50_000)],
+  ] {
+    let blocked = try? await CommandAI.captureInput(rows)
+    precondition(blocked == nil)
+  }
+  let ordinary = ["Report", "123456", "地区", "1234", "task-assignment", "👩‍🔬"]
+  let accepted = try await CommandAI.captureInput(ordinary)
+  let decoded = try JSONDecoder().decode([String].self, from: Data(accepted.text.utf8))
+  precondition(decoded == ordinary)
+  let atLimit = try await CommandAI.captureInput([String(repeating: "a", count: 99_996)])
+  precondition(atLimit.text.utf8.count == CommandAI.Input.byteLimit)
+  // A dot with too little trailing data used to rescan this same header
+  // thousands of times. A complete suffix must still trigger the detector.
+  let manyPrefixes = String(repeating: "eyJ-\u{200b}", count: 10_000)
+  precondition(!PaletteItem.sensitive(manyPrefixes + ".short"))
+  precondition(PaletteItem.sensitive(manyPrefixes + ".abcdefgh"))
+  precondition(!PaletteItem.sensitive(String(repeating: "a\u{200b}", count: 24_990)))
+  print("PASS · split OCR labels, invisible credential boundaries, encoded size and dense input")
+
   let publicText = #"{"description":"password","items":[{"name":"API key","count":1}]}"#
   precondition(!PaletteItem.sensitive(publicText))
   precondition(!PaletteItem.sensitive("https://example.invalid/a%20normal%20link"))
@@ -236,6 +276,7 @@ func checkSearchRegression(in screenshots: URL) async throws {
   let flags = #"{"items":[{"has\u0050assword": true,"需要验证码": false,"isAccessToken":true}]}"#
   precondition(!PaletteItem.sensitive(flags))
   _ = try api.request(text: flags, task: "总结", key: "test")
+  _ = try await CommandAI.captureInput([publicText, metadata, flags, "Order number (6 digits)", "123456"])
   let harmless = "{\"hasPassword\u{200b}\":false,\"note\":\"👩‍🔬\"}"
   let original = try CommandAI.Input(harmless)
   precondition(original.text.utf8.elementsEqual(harmless.utf8))

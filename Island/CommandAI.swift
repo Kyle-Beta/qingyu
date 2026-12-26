@@ -86,13 +86,14 @@ struct CommandAI: Codable, Equatable {
   // Carry the exact bytes that passed screening from the palette to the request.
   // A changed selection, even if canonically equivalent, needs its own check.
   struct Input {
+    static let byteLimit = 100_000
     let text: String
     init(_ text: String, reusing checked: Input? = nil) throws {
       if let checked, checked.matches(text) {
         self = checked
         return
       }
-      guard text.utf8.count <= 100_000 else { throw IslandError("文字超过 100 KB，请分段处理。") }
+      guard text.utf8.count <= Self.byteLimit else { throw IslandError("文字超过 100 KB，请分段处理。") }
       guard !PaletteItem.sensitive(text) else { throw IslandError("检测到可能的敏感信息，请先移除。") }
       self.text = text
     }

@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import NaturalLanguage
 import Vision
 
@@ -13,14 +14,61 @@ struct CaptureLine: Sendable {
     request.recognitionLanguages = ["en-US", "zh-Hans"]
     request.automaticallyDetectsLanguage = true
     request.recognitionLevel = .accurate
-    try VNImageRequestHandler(cgImage: image).perform([request])
-    try Task.checkCancellation()
-    return try (request.results ?? []).compactMap { obs in
-      try Task.checkCancellation()
-      guard !redactions.overlaps(obs.boundingBox),
-        let text = obs.topCandidates(1).first?.string else { return nil }
-      return CaptureLine(text: text, box: obs.boundingBox)
+    let height = image.height
+    // Vision scales a very tall frame down until normal text is no longer legible.
+    // Process overlapping strips serially so only one request is working at a time.
+    // Use the same dimensions for every crop (including both ends) so Vision
+    // can reuse its prepared model. Extend each side by at least 160 pixels.
+    let span = 2560, margin = 160
+    let count = height > 4096 && height > image.width ? (height + span - 1) / span : 1
+    let stripHeight = count == 1 ? height : span + 2 * margin
+    var result = [CaptureLine]()
+    var pending = [CaptureLine]()
+    for index in 0..<count {
+      let start = index * height / count
+      let top = min(height - stripHeight, max(0, start - margin))
+      let bottom = top + stripHeight
+      var current: [CaptureLine] = try autoreleasepool {
+        try Task.checkCancellation()
+        let rect = CGRect(x: 0, y: top, width: image.width, height: bottom - top)
+        guard let strip = count == 1 ? image : image.cropping(to: rect) else {
+          throw CocoaError(.fileReadCorruptFile)
+        }
+        try VNImageRequestHandler(cgImage: strip).perform([request])
+        try Task.checkCancellation()
+        return try (request.results ?? []).compactMap { obs in
+          try Task.checkCancellation()
+          // CGImage crops from the top. Vision and saved masks refer to the bottom.
+          var box = obs.boundingBox
+          if count > 1 {
+            box.origin.y = (CGFloat(height - bottom) + box.minY * rect.height) / CGFloat(height)
+            box.size.height *= rect.height / CGFloat(height)
+          }
+          guard !redactions.overlaps(box), let text = obs.topCandidates(1).first?.string else { return nil }
+          return CaptureLine(text: text, box: box)
+        }
+      }
+      if index > 0 {
+        // Prefer a gap observed by both strips to absorb small box shifts at a seam.
+        // Ownership is geometric: identical lines at different heights are distinct.
+        let center = CGFloat(height - start)
+        let bands = (pending + current).map { $0.box }.filter {
+          $0.minY * CGFloat(height) < center + 80 && $0.maxY * CGFloat(height) > center - 80
+        }
+        let seam = (0...80).lazy.compactMap { distance -> CGFloat? in
+          for offset in [distance, -distance] {
+            let y = (center + CGFloat(offset)) / CGFloat(height)
+            if !bands.contains(where: { $0.minY <= y && y <= $0.maxY }) { return y }
+          }
+          return nil
+        }.first ?? center / CGFloat(height)
+        result.append(contentsOf: pending.filter { $0.box.midY >= seam })
+        current.removeAll { $0.box.midY >= seam }
+      }
+      pending = current
     }
+    result.append(contentsOf: pending)
+    return result
   }
 }
 
@@ -30,7 +78,21 @@ final class CaptureOCRView: NSView {
     let name: String
     let translate: @MainActor ([String], String) async throws -> [String]
   }
-  static var translationProvider: () -> TranslationProvider? = { nil }
+  static var translationProvider: () -> TranslationProvider? = { nil } {
+    didSet { translationAvailabilityChanged() }
+  }
+  private static let availability = Notification.Name("IsletCaptureTranslationChanged")
+  static func translationAvailabilityChanged() {
+    NotificationCenter.default.post(name: availability, object: nil)
+  }
+
+  static func copyTransient(_ value: String, to board: NSPasteboard) -> Bool {
+    let item = NSPasteboardItem()
+    guard !value.isEmpty, item.setString(value, forType: .string),
+      item.setData(Data(), forType: .init("org.nspasteboard.TransientType")) else { return false }
+    board.clearContents()
+    return board.writeObjects([item])
+  }
   typealias ApplyTranslation = ([CaptureLine], [String]) -> Void
 
   static func current(in host: NSView) -> CaptureOCRView? {
@@ -64,9 +126,11 @@ final class CaptureOCRView: NSView {
   private let applyButton = NSButton()
   private var copyBoard: NSPasteboard = .general
   private var apply: ApplyTranslation?
+  var canApply: (([CaptureLine], [String]) -> Bool)?
   private var lines: [CaptureLine] = []
   private var translatedSource: String?
   private var service = CaptureOCRView.translationProvider()
+  private var availabilityObserver: AnyCancellable?
   private var job: Task<Void, Never>?
   private(set) var isReading = false
   private(set) var isTranslating = false
@@ -102,12 +166,26 @@ final class CaptureOCRView: NSView {
     for view in [original, translation, close, status, spinner, note, translateButton, applyButton] {
       addSubview(view)
     }
+    let center = NotificationCenter.default
+    availabilityObserver = center.publisher(for: Self.availability)
+      .merge(with: center.publisher(for: UserDefaults.didChangeNotification))
+      .receive(on: RunLoop.main)
+      .sink { [weak self] _ in
+        guard let self, self.superview != nil else { return }
+        let provider = Self.translationProvider()
+        let changed = self.service?.name != provider?.name
+        self.service = provider
+        if changed { self.refresh() }
+      }
   }
 
   required init?(coder: NSCoder) { fatalError() }
   deinit { job?.cancel() }
 
   private func read(_ pixels: CGImage, excluding redactions: CaptureRedactions, translate: Bool) {
+    // Pin an explicit translation to the provider chosen before OCR began.
+    // A network/configuration notification can update the button while we wait.
+    let requestedService = translate ? service : nil
     isReading = true
     refresh()
     let request = VNRecognizeTextRequest()
@@ -138,33 +216,68 @@ final class CaptureOCRView: NSView {
       self.refresh()
       if !self.lines.isEmpty {
         self.original.focus()
-        if translate { self.translateResult() }
+        if let requestedService { self.startTranslation(using: requestedService) }
       }
     }
   }
 
-  private static func rows(_ value: String) -> [String] {
+  nonisolated private static func rows(_ value: String) -> [String] {
     value.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).map(String.init)
   }
 
-  @objc private func translateResult() {
-    guard !isReading, !isTranslating, !lines.isEmpty, !original.editor.hasMarkedText(),
-      !translation.editor.hasMarkedText(), let service else { return }
-    let source = recognizedText
-    var rows = Self.rows(source)
-    // Keep user-inserted paragraph breaks locally. The service expects nonempty lines.
+  // Keep user-inserted blank rows locally. Language detection and splitting can
+  // both be expensive for long or heavily formatted input.
+  nonisolated private static func prepare(_ source: String) async throws
+    -> (rows: [String], indices: [Int], texts: [String], target: String)
+  {
+    try Task.checkCancellation()
+    let rows = rows(source)
     let indices = rows.indices.filter { !rows[$0].trimmingCharacters(in: .whitespaces).isEmpty }
-    guard !indices.isEmpty else { return }
+    try Task.checkCancellation()
     let language = NLLanguageRecognizer.dominantLanguage(for: source)
     let target = language?.rawValue.hasPrefix("zh") == true ? "英文" : "简体中文"
+    return (rows, indices, indices.map { rows[$0] }, target)
+  }
+
+  @objc private func translateResult() {
+    guard let service else { return }
+    startTranslation(using: service)
+  }
+
+  private func startTranslation(using service: TranslationProvider) {
+    guard !isReading, !isTranslating, !lines.isEmpty, !original.editor.hasMarkedText(),
+      !translation.editor.hasMarkedText(), service.name == self.service?.name else { return }
+    // UTF-16 units are a cheap lower bound on UTF-8 bytes. Reject huge pastes
+    // without copying the entire NSTextStorage or recomputing every control.
+    let tooLong = "文字超过 100 KB，请分段处理。"
+    guard (original.editor.textStorage?.length ?? 0) <= 100_000 else {
+      setNote(tooLong)
+      return
+    }
+    let source = recognizedText
+    guard source.utf8.count <= 100_000 else {
+      setNote(tooLong)
+      return
+    }
     if window?.firstResponder === translation.editor { window?.makeFirstResponder(original.editor) }
+    let selection = original.editor.selectedRange()
     isTranslating = true
-    status.stringValue = "正在翻译为" + target + "…"
+    status.stringValue = "正在准备翻译…"
     refresh()
     job = Task { [weak self] in
       do {
+        let prepared = try await Self.prepare(source)
         try Task.checkCancellation()
-        let values = try await service.translate(indices.map { rows[$0] }, target)
+        guard self?.superview != nil else { return }
+        guard !prepared.indices.isEmpty, self?.original.editor.hasMarkedText() == false else {
+          self?.isTranslating = false
+          self?.job = nil
+          self?.refresh()
+          return
+        }
+        let target = prepared.target
+        self?.status.stringValue = "正在翻译为" + target + "…"
+        let values = try await service.translate(prepared.texts, target)
         guard !Task.isCancelled, let self, self.superview != nil else { return }
         self.isTranslating = false
         self.job = nil
@@ -173,16 +286,21 @@ final class CaptureOCRView: NSView {
           self.refresh("原文已修改，请重新翻译")
           return
         }
-        guard values.count == indices.count else {
+        guard values.count == prepared.indices.count else {
           self.refresh("翻译行数不匹配，请重试")
           return
         }
-        for (index, value) in zip(indices, values) { rows[index] = value }
+        var rows = prepared.rows
+        for (index, value) in zip(prepared.indices, values) { rows[index] = value }
         self.translatedSource = source
         self.translation.title.stringValue = "译文 · " + target
         self.translation.load(rows.joined(separator: "\n"))
         self.refresh()
-        self.translation.focus()
+        // Don't steal a selection or caret the user moved while waiting.
+        if self.window?.firstResponder === self.original.editor,
+           selection.length == 0, self.original.editor.selectedRange() == selection {
+          self.translation.focus()
+        }
       } catch {
         guard !Task.isCancelled, let self, self.superview != nil else { return }
         self.job = nil
@@ -203,6 +321,10 @@ final class CaptureOCRView: NSView {
 
   @objc private func applyResult() {
     guard let apply, let rows = applicableRows, !translation.editor.hasMarkedText() else { return }
+    guard canApply?(lines, rows) != false else {
+      refresh("译文过长，请缩短后再应用")
+      return
+    }
     apply(lines, rows)
     dismiss()
   }
@@ -231,7 +353,7 @@ final class CaptureOCRView: NSView {
     if busy { spinner.startAnimation(nil) } else { spinner.stopAnimation(nil) }
     translateButton.title = hasTranslation ? "重新翻译" : "AI 翻译"
     translateButton.isEnabled = !busy && service != nil
-      && !recognizedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+      && (recognizedText as NSString).rangeOfCharacter(from: CharacterSet.whitespacesAndNewlines.inverted).location != NSNotFound
     translateButton.toolTip = service.map { "仅将当前原文发送给 " + $0.name + "，不发送截图" }
       ?? "请在设置中测试 AI 连接"
     applyButton.isHidden = !hasTranslation || apply == nil
@@ -245,18 +367,24 @@ final class CaptureOCRView: NSView {
     else if !applyButton.isHidden && !applyButton.isEnabled { hint = "应用需保留 \(lines.count) 行译文" }
     else if service == nil { hint = "AI 未连接" }
     else { hint = hasTranslation ? "原文和译文均可编辑" : "本机识别 · 可编辑" }
-    note.stringValue = hint
-    note.toolTip = hint
+    setNote(hint)
     needsLayout = true
   }
 
+  private func setNote(_ hint: String) {
+    note.stringValue = hint
+    note.toolTip = hint
+  }
+
   private func clearResult() {
+    availabilityObserver = nil
     job?.cancel()
     job = nil
     isReading = false
     isTranslating = false
     spinner.stopAnimation(nil)
     apply = nil
+    canApply = nil
     lines = []
     translatedSource = nil
     original.load("")
@@ -344,12 +472,8 @@ final class CaptureOCRView: NSView {
       guard let owner, owner.superview != nil, copyButton.isEnabled else { return false }
       let range = editor.selectedRange()
       let value = range.length > 0 ? (editor.string as NSString).substring(with: range) : editor.string
-      let item = NSPasteboardItem()
       // Also mark cuts and edited translations as transient, just like local OCR.
-      guard !value.isEmpty, item.setString(value, forType: .string),
-        item.setData(Data(), forType: .init("org.nspasteboard.TransientType")) else { return false }
-      owner.copyBoard.clearContents()
-      let copied = owner.copyBoard.writeObjects([item])
+      let copied = CaptureOCRView.copyTransient(value, to: owner.copyBoard)
       owner.refresh(copied ? "已复制" : "复制失败，请重试")
       return copied
     }

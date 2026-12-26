@@ -8,9 +8,53 @@ enum ClipboardRegressionTests {
     precondition(!backup.isRestoring)
   }
 
+  private static func checkLinkAndSpaceHint(_ board: NSPasteboard) {
+    let state = ClipState(ClipHistory(board: board))
+    func copyText(_ text: String) -> ClipItem {
+      board.clearContents()
+      precondition(board.setString(text, forType: .string))
+      state.history.poll()
+      return state.history.items.first { CommandInput($0.payload).text == text }!
+    }
+    let address = "https://example.invalid/" + String(repeating: "x", count: 250) + "?id=synthetic"
+    var sent = [String]()
+    state.quickAI = { item, _ in sent.append(CommandInput(item.payload).text!) }
+    for prefix in ["\u{200B}", "\u{200E}", "\u{2060}", "\u{200C}", " \t\u{200B}", "\u{E0100}"] {
+      let text = prefix + address
+      let card = copyText(text)
+      precondition(card.kind == .link)
+      state.requestQuickAI(card, task: "翻译")
+      precondition(sent.isEmpty && state.pendingLinkItem?.id == card.id)
+      precondition(CommandInput(state.pendingLinkItem!.payload).text!.utf8.elementsEqual(text.utf8))
+      state.pendingLinkPrompt = nil
+    }
+    let text = "htt\u{200D}ps://example.invalid/"
+    let legacy = ClipItem(kind: .text, title: text, detail: "", searchable: text,
+                          payload: .text(text, url: nil, formats: [:]), byteCount: text.utf8.count)
+    precondition(ClipRecord(legacy).item().kind == .link)
+    state.history.clear()
+    let link = copyText(address), color = copyText("#33aaff")
+    state.hoveredID = color.id
+    state.useSuggestion = { [weak state] _ in state?.feedback = "已复制转换结果" }
+    state.performSpace(on: color, smart: true)
+    state.hoveredID = link.id
+    precondition(!state.feedback.isEmpty && state.spaceHint(smart: true) == "空格  打开网页")
+    state.markAllVisible()
+    state.hoveredID = color.id
+    state.performSpace(on: color, smart: true)
+    state.hoveredID = link.id
+    precondition(state.marked.count == 2 && state.spaceHint(smart: true) == "空格  打开网页")
+    precondition(state.spaceHint(smart: false) == "空格  可用操作")
+    state.searchEditing = true
+    precondition(state.spaceHint(smart: true) == nil)
+    board.clearContents()
+    print("PASS · hidden URL prefixes require confirmation and conversion feedback keeps the current space hint")
+  }
+
   static func run() async throws {
     let board = NSPasteboard.withUniqueName()
     defer { board.releaseGlobally() }
+    checkLinkAndSpaceHint(board)
     let history = ClipHistory(board: board)
     let state = ClipState(history)
     func copy(_ value: String?, url: String? = nil, html: String? = nil, rtf: String? = nil) {
@@ -40,8 +84,14 @@ enum ClipboardRegressionTests {
       let hidden = "sk-" + String(repeating: "K", count: 10) + separator + String(repeating: "Z", count: 18)
       return #"<a href="\#(safeURL)?id=\#(hidden)">Preview</a>"#
     }
-    let split = ["{\\b \(token.suffix(12))}", "{\(token.suffix(12))}", "\\i \(token.suffix(12))"]
+    var split = ["{\\b \(token.suffix(12))}", "{\(token.suffix(12))}", "\\i \(token.suffix(12))"]
       .map { "{\\rtf1\\ansi " + token.dropLast(12) + $0 + "}" }
+    for escaped in [#"\u88\'58"#, #"\uc2\u88??"#, #"\'58"#] {
+      split.append("{\\rtf1\\ansi " + token.dropLast(12) + "{\\b" + escaped + token.suffix(11) + "}}")
+    }
+    let inline = ["</span><span>", "<!-- note -->", "<b></b>"].map {
+      "<span>" + token.dropLast(12) + $0 + token.suffix(12) + "</span>"
+    }
     for raw in split {
       precondition(NSAttributedString(rtf: Data(raw.utf8), documentAttributes: nil)?.string == token)
     }
@@ -51,7 +101,7 @@ enum ClipboardRegressionTests {
       searchable: sensitiveURL, payload: .text("Preview", url: sensitiveURL, formats: [:]),
       byteCount: sensitiveURL.utf8.count + 7)
     let formats = [(NSPasteboard.PasteboardType.html, html), (.rtf, rtf)]
-      + entities.map { (.html, $0) } + split.map { (.rtf, $0) }
+      + (entities + inline).map { (.html, $0) } + split.map { (.rtf, $0) }
     let rich = formats.map { type, value in
       ClipItem(kind: .text, title: "Preview", detail: "", searchable: "Preview",
                payload: .text("Preview", url: nil, formats: [type.rawValue: Data(value.utf8)]),
@@ -76,7 +126,7 @@ enum ClipboardRegressionTests {
     copy("Preview", url: encodedURL)
     copy(encodedURL)
     copy("Preview", html: html)
-    for value in entities { copy("Preview", html: value) }
+    for value in entities + inline { copy("Preview", html: value) }
     for raw in split { copy("Preview", rtf: raw) }
     copy("Preview", rtf: rtf)
     copy("Preview", html: html.replacingOccurrences(of: "%2D", with: "&#x2d;"))

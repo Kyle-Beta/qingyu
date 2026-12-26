@@ -652,6 +652,26 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
       self.applyTranslations(lines, values, image: pixels)
       self.refreshTips()
     }
+    let size = CGSize(width: pixels.width, height: pixels.height)
+    CaptureOCRView.current(in: self)?.canApply = { lines, values in
+      Self.translationsFit(lines, values, pixels: size)
+    }
+  }
+  // Measure at a fixed scale. A long capture may only be a few points wide
+  // in the preview. Readability depends on exported pixels, not that zoom.
+  private static func translationSize(_ text: NSString, in size: CGSize) -> CGFloat {
+    let width = text.size(withAttributes: [.font: NSFont.systemFont(ofSize: 16)]).width
+    return min(size.height * 0.8, size.width * 16 / max(1, width))
+  }
+
+  static func translationsFit(_ lines: [CaptureLine], _ values: [String], pixels: CGSize) -> Bool {
+    guard lines.count == values.count else { return false }
+    return zip(lines, values).allSatisfy { line, value in
+      let size = CGSize(width: line.box.width * pixels.width, height: line.box.height * pixels.height)
+      // Tiny originals can keep their size, but never shrink any further.
+      return size.width > 0 && size.height > 0 && value.utf8.count <= 100_000
+        && translationSize(value as NSString, in: size) >= min(10, size.height * 0.8)
+    }
   }
   // The median resists foreground glyphs and avoids sampling adjacent lines.
   static func translationBackground(_ image: CGImage, box: CGRect) -> NSColor {
@@ -1278,9 +1298,7 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
         mark.translationFill.setFill()
         r.fill()
         let text = mark.text as NSString
-        let font = NSFont.systemFont(ofSize: r.height * 0.8)
-        let width = text.size(withAttributes: [.font: font]).width
-        let fit = NSFont.systemFont(ofSize: font.pointSize * min(1, r.width / max(1, width)))
+        let fit = NSFont.systemFont(ofSize: Self.translationSize(text, in: r.size))
         let size = text.size(withAttributes: [.font: fit])
         text.draw(
           at: CGPoint(x: r.minX, y: r.midY - size.height / 2),

@@ -7,7 +7,12 @@ import Network
   @Published private(set) var online = false
   private init() {
     monitor.pathUpdateHandler = { [weak self] path in
-      Task { @MainActor in self?.online = path.status == .satisfied }
+      let online = path.status == .satisfied
+      Task { @MainActor in
+        guard let self, self.online != online else { return }
+        self.online = online
+        CaptureOCRView.translationAvailabilityChanged()
+      }
     }
     monitor.start(queue: DispatchQueue(label: "islet.network.status"))
   }
@@ -45,18 +50,41 @@ extension CommandAI {
   @MainActor static func captureProvider() -> CaptureOCRView.TranslationProvider? {
     guard AIAvailability.shared.online, let api = verified else { return nil }
     return .init(name: (api.endpoint.host ?? "") + " · " + api.model) { texts, target in
+      let payload = try await captureInput(texts)
+      try Task.checkCancellation()
+      guard AIAvailability.shared.online else { throw IslandError("AI 未连接") }
       guard verified == api else { throw IslandError("AI 服务已变更，请重新测试连接。") }
-      let text = texts.joined(separator: "\n")
-      guard !PaletteItem.sensitive(text) else { throw IslandError("检测到敏感内容，请缩小选区。") }
-      let payload = String(decoding: try JSONEncoder().encode(texts), as: UTF8.self)
       let result = try await api.run(
         payload,
         task: "将 JSON 字符串数组逐项翻译为" + target + "，仅输出合法 JSON 字符串数组，保留原顺序和元素数量，不合并行，不添加 Markdown 标记")
-      guard let values = try? JSONDecoder().decode([String].self, from: Data(result.utf8)),
-        values.count == texts.count,
-        values.allSatisfy({ !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })
-      else { throw IslandError("翻译行数不匹配，请缩小选区重试。") }
-      return values
+      return try await captureResponse(result, count: texts.count)
     }
+  }
+
+  // Nonisolated async work uses the generic executor, outside the OCR panel's
+  // main-actor callback. Check both the visible rows and the final JSON bytes.
+  static func captureInput(_ texts: [String]) async throws -> Input {
+    try Task.checkCancellation()
+    // A JSON array costs at least two quotes per item and one separator.
+    var bytes = 1
+    for row in texts {
+      bytes += row.utf8.count + 3
+      guard bytes <= Input.byteLimit else { throw IslandError("文字超过 100 KB，请分段处理。") }
+    }
+    guard !PaletteItem.sensitive(texts.joined(separator: "\n"), forOCR: true) else {
+      throw IslandError("检测到敏感内容，请缩小选区。")
+    }
+    try Task.checkCancellation()
+    let payload = try JSONEncoder().encode(texts)
+    return try Input(String(decoding: payload, as: UTF8.self))
+  }
+
+  private static func captureResponse(_ result: String, count: Int) async throws -> [String] {
+    try Task.checkCancellation()
+    guard let values = try? JSONDecoder().decode([String].self, from: Data(result.utf8)),
+      values.count == count,
+      values.allSatisfy({ !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })
+    else { throw IslandError("翻译行数不匹配，请缩小选区重试。") }
+    return values
   }
 }

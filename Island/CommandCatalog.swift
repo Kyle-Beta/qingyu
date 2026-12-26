@@ -179,11 +179,38 @@ struct PaletteItem: Identifiable {
   // Match suffixes too (db_password, smtpPassword, 数据库密码). A JSON
   // boolean such as "hasPassword": false is metadata, not a string secret.
   private static let marker: NSRegularExpression = {
-    let name = #"(?:密码|验证码|password|api[_-]?key|access[_-]?token)"#
+    let name = #"(?:密码|验证码|password|api[_-]?key|access[_-]?token|verification\h*code|one[- ]time\h*(?:code|password)|passcode|otp)"#
     let assignment = #"(?:[:=：]|["']\s*[=：]|["']\s*:(?!\s*(?:true|false)\s*[,}]))"#
+    // OCR often puts a field label on a line of its own. Keep the label
+    // requirement so unrelated table rows containing a number stay public.
+    let adjacent = #"\h*\R\s*\S"#
     return try! NSRegularExpression(
-      pattern: #"(?i)\b(?:bearer\s+|sk-|ghp_|github_pat_|eyJ[\w-]+\.)[\w.\-]{8,}|-----BEGIN [A-Z ]*PRIVATE KEY|\#(name)[\s+]*\#(assignment)"#)
+      pattern: #"(?i)\#(name)(?:[\s+]*\#(assignment)|\#(adjacent))"#)
   }()
+
+  // Form labels in screenshots can have a required-field asterisk, a
+  // parenthesized hint, or spaces inserted by Vision. Require an adjacent
+  // nonempty line and keep this extra heuristic out of general JSON input.
+  // Vision can also drop the final descender in “API Key”, yielding “API Ke”.
+  private static let captureLabel: NSRegularExpression = {
+    let name = #"(?:密\h*码|验\h*证\h*码|password|api[\h_-]*key?|access[\h_-]*token|verification\h*code|one[- ]time\h*(?:code|password)|passcode|otp(?:\h*code)?)"#
+    let suffix = #"[\h*＊:：]*+(?:[(（][^)\r\n）]{1,48}[)）][\h*＊:：]*+)?"#
+    return try! NSRegularExpression(pattern: #"(?i)\#(name)\#(suffix)\R\s*\S"#)
+  }()
+
+  // Check the inexpensive literal prefixes before doing Unicode boundary work.
+  // An invisible separator may itself be a word character (e.g. a variation
+  // selector). Treat it as a boundary too, before removing it inside names.
+  private static let separators = CharacterSet.newlines.union(CharacterSet(charactersIn: ":=："))
+  private static let prefix = try! NSRegularExpression(pattern: #"(?i)sk-|ghp_|github_pat_|bearer\s|-----BEGIN "#)
+  private static let credential = try! NSRegularExpression(
+    pattern: #"(?i)(?:\b|(?<=\p{Default_Ignorable_Code_Point}))(?:bearer\s+|sk-|ghp_|github_pat_)[\w.\-]{8}|-----BEGIN [A-Z ]*PRIVATE KEY"#)
+  // Try only once per header run. Hyphens are word boundaries, so matching
+  // eyJ[\w-]+ at each boundary would rescan the same suffix quadratically.
+  // Commit to the first candidate, since all candidates share the same dot.
+  private static let jwt = try! NSRegularExpression(
+    pattern: #"(?i)(?<![\w-])(?>[\w-]*?(?:\b|(?<=\p{Default_Ignorable_Code_Point}))eyJ)[\w-]++\.[\w.\-]{8}"#)
+
   // Keeping the whole-input check separate lets ICU skip unrelated characters
   // when searching for the other markers in large texts.
   private static let passcode = try! NSRegularExpression(pattern: #"^\s*\d{4,8}\s*$"#)
@@ -244,32 +271,47 @@ struct PaletteItem: Identifiable {
     return result.count < bytes.count ? String(decoding: result, as: UTF8.self) : nil
   }
 
-  static func sensitive(_ text: String) -> Bool {
+  static func sensitive(_ text: String, forOCR: Bool = false) -> Bool {
     func containsMarker(_ value: String) -> Bool {
-      Self.marker.firstMatch(in: value, range: NSRange(value.startIndex..., in: value)) != nil
-        || (value.utf8.contains(UInt8(ascii: "%")) && ClipPayload.containsAPIKey(value, url: nil))
+      let range = NSRange(location: 0, length: value.utf16.count)
+      if value.rangeOfCharacter(from: separators) != nil {
+        if marker.firstMatch(in: value, range: range) != nil { return true }
+        if forOCR, captureLabel.firstMatch(in: value, range: range) != nil { return true }
+      }
+      if prefix.firstMatch(in: value, range: range) != nil,
+        credential.firstMatch(in: value, range: range) != nil { return true }
+      if value.utf8.contains(UInt8(ascii: ".")),
+        value.utf8.contains(UInt8(ascii: "J")) || value.utf8.contains(UInt8(ascii: "j")),
+        jwt.firstMatch(in: value, range: range) != nil
+      {
+        return true
+      }
+      return value.utf8.contains(UInt8(ascii: "%")) && ClipPayload.containsAPIKey(value, url: nil)
     }
-    var value = text
-    // Bound repeated decoding for nested JSON strings and double-encoded links.
-    for layer in 0...2 {
-      if containsMarker(value) { return true }
-      // ICU whitespace misses invisible characters such as U+200B, including
-      // ones inside names or introduced by JSON and URL decoding. Screen both
-      // forms so removing a separator cannot hide an existing token boundary.
-      // Only this local copy is normalized. The request uses the original bytes.
+
+    // Keep the original separators through decoding too. For example a JSON
+    // escape may introduce the first letter of a token after a zero-width mark.
+    // Check at most two decoding layers, including the compact form of escapes
+    // split by invisible characters. Never alter the actual request bytes.
+    func check(_ value: String, depth: Int) -> Bool {
+      var compact = value
       if value.utf8.contains(where: { $0 >= 0x80 }),
         value.unicodeScalars.contains(where: { $0.properties.isDefaultIgnorableCodePoint })
       {
-        value = String(value.unicodeScalars.filter { !$0.properties.isDefaultIgnorableCodePoint })
+        compact = String(value.unicodeScalars.filter { !$0.properties.isDefaultIgnorableCodePoint })
+        if compact.isEmpty { return false }
         if containsMarker(value) { return true }
+        if depth < 2, let decoded = decodedMarkers(value), check(decoded, depth: depth + 1) {
+          return true
+        }
       }
-      if passcode.firstMatch(in: value, options: .anchored, range: NSRange(value.startIndex..., in: value)) != nil {
-        return true
-      }
-      guard layer < 2, let decoded = decodedMarkers(value) else { break }
-      value = decoded
+      if containsMarker(compact) { return true }
+      let range = NSRange(location: 0, length: compact.utf16.count)
+      if passcode.firstMatch(in: compact, options: .anchored, range: range) != nil { return true }
+      guard depth < 2, let decoded = decodedMarkers(compact) else { return false }
+      return check(decoded, depth: depth + 1)
     }
-    return false
+    return check(text, depth: 0)
   }
 
   static func context(_ input: CommandInput, smart: Bool, ai: Bool) -> (String, [Self]) {

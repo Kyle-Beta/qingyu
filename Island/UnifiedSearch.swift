@@ -212,7 +212,8 @@ import AppKit
       } else if process {
         palette.load(.text(value))
       } else {
-        palette.copy(value)
+        let copied = CaptureOCRView.copyTransient(value, to: desktop.clips.state.history.board)
+        palette.feedback = copied ? "已复制" : "复制失败"
       }
       return
     case .pins:

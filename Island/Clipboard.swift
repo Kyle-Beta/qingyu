@@ -115,6 +115,15 @@ final class ClipState: ObservableObject {
   var endPreview: () -> Bool = { false }
   private var pendingPreview: UUID?
 
+  func spaceHint(smart: Bool) -> String? {
+    guard !searchEditing, let target = spaceTarget else { return nil }
+    switch target.spaceAction(smart: smart) {
+    case .preview: return "空格  预览图片"
+    case .suggestion(let tip): return "空格  " + tip.title
+    case .commands: return smart ? "空格  推荐操作" : "空格  可用操作"
+    }
+  }
+
   func performSpace(on item: ClipItem, smart: Bool) {
     switch item.spaceAction(smart: smart) {
     case .preview:

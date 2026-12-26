@@ -92,6 +92,67 @@ enum FolderRulesTests {
     precondition(folder.apply(fresh, undo: true, protected: []).isEmpty)
     try verify("文档/新建.pdf", "整理后编辑")
 
+    // A stable shelf path can change file type underneath a batch. Exercise
+    // both the short-list and indexed checks, including default APFS casing.
+    let reference = root.appendingPathComponent("held")
+    func replaceWithLink(_ target: String) throws {
+      try fm.removeItem(at: reference)
+      try fm.createSymbolicLink(at: reference, withDestinationURL: file(target))
+    }
+    for n in [0, 80] {
+      let name = "保护\(n).pdf"
+      try write(name)
+      let move = folder.plan([name], rules: rules)[0]
+      let paths = Set([reference.path] + (0..<n).map { root.appendingPathComponent("empty-\($0)").path })
+      try Data([1]).write(to: reference)
+      let forward = SortFolder.Protection(paths)
+      try replaceWithLink(name)
+      precondition(!folder.apply(move, undo: false, protection: forward))
+      precondition(exists(name) && fm.fileExists(atPath: reference.path))
+      try fm.removeItem(at: reference)
+      let missing = SortFolder.Protection(paths)
+      let alternate = root.appendingPathComponent("HELD")
+      try fm.createSymbolicLink(at: alternate, withDestinationURL: file(name))
+      if fm.fileExists(atPath: reference.path) {
+        precondition(!folder.apply(move, undo: false, protection: missing))
+      }
+      try fm.removeItem(at: alternate)
+      precondition(folder.apply([move], undo: false, protected: []) == [move])
+      try Data([2]).write(to: reference)
+      let back = SortFolder.Protection(paths)
+      try replaceWithLink(move.target)
+      precondition(!folder.apply(move, undo: true, protection: back))
+      precondition(exists(move.target) && fm.fileExists(atPath: reference.path))
+      try fm.removeItem(at: reference)
+      precondition(folder.apply([move], undo: true, protected: []) == [move])
+    }
+    print("PASS · ordinary and missing shelf paths becoming links protect both move and undo")
+
+    // Unrelated writes make this directory hot. Replacing a watched entry,
+    // or the destination of a chain, must still invalidate the index.
+    let many = (0..<64).map { root.appendingPathComponent("held-\($0)") }
+    for url in many { try Data([3]).write(to: url) }
+    try write("后续.pdf")
+    let candidate = folder.plan(["后续.pdf"], rules: rules)[0]
+    for chain in [false, true] {
+      if chain {
+        try fm.createSymbolicLink(atPath: reference.path, withDestinationPath: many[0].lastPathComponent)
+      } else { try Data([0]).write(to: reference) }
+      let index = SortFolder.Protection(Set([reference.path] + many.dropFirst().map(\.path)))
+      for iteration in 0...3 {
+        let file = root.appendingPathComponent("touch-\(chain)-\(iteration)")
+        try Data([4]).write(to: file)
+        precondition(!index.contains(candidate.stamp, at: "candidate"))
+      }
+      let changed = chain ? many[0] : reference
+      try fm.removeItem(at: changed)
+      try fm.createSymbolicLink(at: changed, withDestinationURL: file(candidate.name))
+      precondition(!folder.apply(candidate, undo: false, protection: index))
+      precondition(exists(candidate.name) && fm.fileExists(atPath: reference.path))
+      try fm.removeItem(at: reference)
+    }
+    print("PASS · hot directory rechecks file replacement and chained symlink targets")
+
     // A stale preview must not modify either the old or the replacement folder.
     try write("原始.pdf")
     let stale = folder.plan(["原始.pdf"], rules: rules)

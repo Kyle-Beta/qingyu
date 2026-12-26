@@ -165,16 +165,20 @@ struct ScrollMosaic {
         outside += counts[outer]
         if outside > limit { break }
         guard distance >= 8, counts[outer] < across.count / 10 else { continue }
-        // A moving picture can fill the page right up to a thin separator.
-        // Otherwise a jump at the first moving pixel is not a fixed divider.
+        // Do not replace an established boundary with the first moving
+        // column of the document. Even a 1–4 px strip may be page padding.
+        // With no padding, a repainted sidebar ends directly at dense motion.
+        // The active-row check below rules out a scrolling line-number gutter.
+        let movingEdge = !rows && result == nil && outside > 0 && counts[inner] > across.count / 2
         let thinLine = result.map { distance - $0 <= 4 } ?? false
-        guard thinLine || counts[inner] < across.count / 10 else { continue }
+        guard movingEdge || (rows && thinLine) || counts[inner] < across.count / 10 else { continue }
         var stable = 0
         for j in samples {
           let i = rows ? boundary * w + j : j * w + boundary
           let oldDelta = Int(p[i]) - Int(p[i - step])
           let newDelta = Int(q[i]) - Int(q[i - step])
-          if abs(oldDelta) >= 6 && abs(newDelta) >= 6 && (thinLine || oldDelta * newDelta > 0) {
+          if abs(oldDelta) >= 6 && abs(newDelta) >= 6
+            && (movingEdge || thinLine || oldDelta * newDelta > 0) {
             stable += 1
           }
         }
