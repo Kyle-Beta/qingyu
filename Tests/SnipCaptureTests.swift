@@ -9,7 +9,8 @@ struct SnipCaptureTests {
       do { try await run(); exit(0) }
       catch { print("FAIL · SnipCapture: \(error)"); exit(1) }
     }
-    DispatchQueue.main.asyncAfter(deadline: .now() + 25) { print("FAIL · screenshot test timeout"); exit(1) }
+    // The first Vision request may compile its local recognition model.
+    DispatchQueue.main.asyncAfter(deadline: .now() + 60) { print("FAIL · screenshot test timeout"); exit(1) }
     app.run(); fatalError("AppKit event loop stopped before tests finished")
   }
   static func run() async throws {
@@ -35,11 +36,7 @@ struct SnipCaptureTests {
     let red = NSBitmapImageRep(data:top.png()!)!.colorAt(x:100,y:100)!.usingColorSpace(.deviceRGB)!
     precondition(red.redComponent > 0.9 && red.blueComponent < 0.1)
     let bounds = CGRect(origin:.zero,size:size)
-    for region in [CGRect(x:1,y:1,width:120,height:110),CGRect(x:720,y:490,width:80,height:60),bounds] {
-      let tool = SnipView.toolbarFrame(selection:region,in:bounds,size:CGSize(width:488,height:36))
-      precondition(bounds.contains(tool),"Toolbar off screen: \(tool)")
-    }
-    print("PASS · Retina pixel crop orientation, native dimensions and toolbar placement at every screen edge")
+    print("PASS · Retina pixel crop orientation and native dimensions")
 
     // Exercise the actual borderless capture session with synthetic display pixels.
     let folder = FileManager.default.temporaryDirectory
@@ -69,6 +66,17 @@ struct SnipCaptureTests {
       for child in root.subviews { if let b=findButton(name,in:child) {return b} }
       return nil
     }
+    let ocrTitle = "识别文字 ⇧⌘O"
+    let toolbar = findButton(ocrTitle,in:view)!.superview!
+    for region in [CGRect(x:1,y:1,width:120,height:110),CGRect(x:720,y:490,width:80,height:60),bounds] {
+      let tool = SnipView.toolbarFrame(selection:region,in:bounds,size:toolbar.frame.size)
+      precondition(bounds.contains(tool),"Toolbar off screen: \(tool)")
+    }
+    for button in toolbar.subviews.compactMap({ $0 as? NSButton }) {
+      precondition(toolbar.bounds.contains(button.frame))
+    }
+    precondition(findButton("上岛 / OCR",in:view) != nil)
+    print("PASS · OCR and shelf remain separate actions and the full toolbar fits at screen edges")
     for tool in ["矩形","椭圆","箭头","画笔","荧光笔","马赛克"] {
       findButton(tool,in:view)!.performClick(nil)
       drag(.init(x:150,y:160),.init(x:260,y:250),modifiers:[.option])
@@ -96,6 +104,11 @@ struct SnipCaptureTests {
     precondition(editor.string=="Islet ")
     editor.setMarkedText("zhong",selectedRange:NSRange(location:5,length:0),replacementRange:NSRange(location:NSNotFound,length:0))
     precondition(editor.hasMarkedText())
+    func ocrShortcut(in window:NSWindow) -> NSEvent {
+      NSEvent.keyEvent(with:.keyDown,location:.zero,modifierFlags:[.command,.shift],timestamp:0,
+        windowNumber:window.windowNumber,context:nil,characters:"O",charactersIgnoringModifiers:"O",isARepeat:false,keyCode:31)!
+    }
+    precondition(!view.handleKey(ocrShortcut(in:window)) && editor.hasMarkedText(), "OCR must leave active IME input alone")
     let esc=NSEvent.keyEvent(with:.keyDown,location:.zero,modifierFlags:[],timestamp:0,windowNumber:window.windowNumber,
       context:nil,characters:"\u{1b}",charactersIgnoringModifiers:"\u{1b}",isARepeat:false,keyCode:53)!
     precondition(!view.handleKey(esc),"Esc must be owned by an active IME")
@@ -145,6 +158,7 @@ struct SnipCaptureTests {
     findButton("完成 Enter",in:view)!.performClick(nil)
     guard let done=await result.value else {fatalError("Missing completion")}
     if case .shelf=done.destination {} else { fatalError("Wrong default destination") }
+    precondition(controller.redactions.savedBoxes.count == 1, "Only the pen exclusion remains after undoing mosaic")
     precondition(view.document?.marks.last?.tool == .text && view.document?.marks.last?.text == "Islet 中文测试", "Inline text was not committed")
     let exported=NSBitmapImageRep(data:done.data)!
     precondition(exported.pixelsWide==700 && exported.pixelsHigh==520)
@@ -152,7 +166,9 @@ struct SnipCaptureTests {
     precondition(!window.isVisible)
     print("PASS · real overlay window, window selection, reverse drag, move/resize, six drawing tools, inline text, undo, default OCR destination and closed overlay")
     // Each shape must remain editable after drawing, deselecting and changing tool.
-    let editController=SnipCapture(preferPin:false,folder:folder)
+    let textBoard = NSPasteboard.withUniqueName()
+    defer { textBoard.releaseGlobally() }
+    let editController=SnipCapture(preferPin:false,folder:folder,board:textBoard)
     let editSession=Task { await editController.select([snapshot]) }
     try await Task.sleep(for:.milliseconds(120))
     let ev=NSApp.windows.filter{$0.isVisible}.compactMap{$0.contentView as? SnipView}.first!
@@ -185,15 +201,78 @@ struct SnipCaptureTests {
       precondition(ev.document!.marks.count==1 && ev.document!.marks[0].points==moved.points,"Failed after changing drawing tool: \(name)")
       print("PASS · native refocus, move and undo \(name)")
     }
+    // Use just the white quadrant. All text comes from the editor, so reading
+    // the unannotated crop instead of the rendered selection cannot pass.
+    ev.resetSelection()
+    edrag(CGPoint(x:420,y:20),CGPoint(x:780,y:260))
+    let crop = ev.document!, region = ev.selection!
+    for (label,y) in [("PUBLIC NOTICE",CGFloat(420)),("PRIVATE BALANCE",CGFloat(270)),("PRIVATE ACCOUNT",CGFloat(120))] {
+      crop.append(.init(tool:.text,points:[CGPoint(x:40,y:y)],color:.black,text:label))
+    }
+    // Thin strokes leave the words readable. Exclude each intersecting line.
+    findButton("马赛克",in:ev)!.performClick(nil)
+    edrag(CGPoint(x:464,y:125),CGPoint(x:466,y:160))
+    findButton("画笔",in:ev)!.performClick(nil)
+    edrag(CGPoint(x:465,y:50),CGPoint(x:465,y:85))
+    precondition(crop.marks.suffix(2).map(\.tool) == [.mosaic,.pen])
+    let oldClipboard = textBoard.changeCount
+    findButton(ocrTitle,in:ev)!.performClick(nil)
+    guard let ocr = CaptureOCRView.current(in:ev) else { fatalError("Missing OCR results") }
+    while ocr.isReading { try await Task.sleep(for:.milliseconds(25)) }
+    precondition(ocr.recognizedText.lowercased() == "public notice", "OCR must exclude both pen and mosaic lines")
+    guard let ocrEditor = ew.firstResponder as? NSTextView, ocrEditor.isEditable else {
+      fatalError("The OCR result must focus its editable text view")
+    }
+    func resultKey(_ code:UInt16, _ characters:String, _ flags:NSEvent.ModifierFlags = []) -> NSEvent {
+      NSEvent.keyEvent(with:.keyDown,location:.zero,modifierFlags:flags,timestamp:0,
+        windowNumber:ew.windowNumber,context:nil,characters:characters,charactersIgnoringModifiers:characters,
+        isARepeat:false,keyCode:code)!
+    }
+    let original = ocr.recognizedText
+    ocrEditor.setSelectedRange(NSRange(location:original.utf16.count,length:0))
+    let newline = resultKey(36,"\r")
+    precondition(!ev.handleKey(newline), "Return must reach the editor without submitting the crop")
+    ew.sendEvent(newline)
+    precondition(ocr.recognizedText == original + "\n" && ew.isVisible)
+    let resultEscape = resultKey(53,"\u{1b}")
+    let atCursor = NSRange(location:NSNotFound,length:0)
+    ocrEditor.setMarkedText("zhong",selectedRange:NSRange(location:5,length:0),replacementRange:atCursor)
+    precondition(ocrEditor.hasMarkedText() && !ev.handleKey(resultEscape))
+    precondition(CaptureOCRView.current(in:ev) === ocr && ocrEditor.hasMarkedText())
+    ocrEditor.insertText("中文修订",replacementRange:atCursor)
+    precondition(ocr.recognizedText == original + "\n中文修订" && !ocrEditor.hasMarkedText())
+    precondition(textBoard.changeCount == oldClipboard, "Editing OCR text must not copy automatically")
+    let copyKey = resultKey(8,"c",.command)
+    ocrEditor.setSelectedRange((ocr.recognizedText as NSString).range(of:"中文"))
+    precondition(ev.handleKey(copyKey) && textBoard.string(forType:.string) == "中文")
+    precondition(textBoard.types?.contains(.init("org.nspasteboard.TransientType")) == true)
+    ocrEditor.setSelectedRange(NSRange(location:ocr.recognizedText.utf16.count,length:0))
+    precondition(ev.handleKey(copyKey) && textBoard.string(forType:.string) == ocr.recognizedText)
+    precondition(textBoard.types?.contains(.init("org.nspasteboard.TransientType")) == true)
+    precondition(textBoard.data(forType:.png) == nil && ew.isVisible)
+    precondition(ev.handleKey(resultEscape) && CaptureOCRView.current(in:ev) == nil)
+    precondition(ocr.recognizedText.isEmpty && ev.document === crop && ev.selection == region && ew.firstResponder === ev)
+    findButton("撤销 ⌘Z",in:ev)!.performClick(nil)
+    precondition(crop.marks.count == 4)
+    let ocrKey = ocrShortcut(in:ew)
+    precondition(ev.handleKey(ocrKey) && CaptureOCRView.current(in:ev) != nil)
+    ev.resetSelection()
+    precondition(CaptureOCRView.current(in:ev) == nil && ev.document == nil)
+    edrag(CGPoint(x:420,y:20),CGPoint(x:780,y:260))
+    precondition(ev.handleKey(ocrKey) && CaptureOCRView.current(in:ev) != nil)
     editController.abort();let edited=await editSession.value;precondition(edited==nil)
+    precondition(CaptureOCRView.current(in:ev) == nil && !ew.isVisible)
+    print("PASS · classic OCR filters annotations, edits multiline text with IME, copies selection or full text and restores editing")
     let cancelController=SnipCapture(preferPin:true,folder:folder)
     let cancelled=Task { await cancelController.select([snapshot]) }
     try await Task.sleep(for:.milliseconds(100));cancelController.abort()
     let value=await cancelled.value;precondition(value==nil)
     print("PASS · cancellation cleans overlay and produces no image")
 
-    for (label, expected) in [("复制 ⌘C", "copy"), ("贴图", "pin")] {
-      let picker=SnipCapture(preferPin:true,folder:folder)
+    let board = NSPasteboard.withUniqueName()
+    defer { board.releaseGlobally() }
+    for (label, expected) in [("复制 ⌘C", "copy"), ("贴图", "pin"), ("保存", "save")] {
+      let picker=SnipCapture(preferPin:true,folder:folder,board:board)
       let work=Task { await picker.select([snapshot]) }
       try await Task.sleep(for:.milliseconds(100))
       let v=NSApp.windows.filter { $0.isVisible }.compactMap { $0.contentView as? SnipView }.first!
@@ -202,16 +281,35 @@ struct SnipCaptureTests {
         NSEvent.mouseEvent(with:kind,location:v.convert(p,to:nil),modifierFlags:[],timestamp:0,windowNumber:w.windowNumber,context:nil,eventNumber:0,clickCount:1,pressure:1)!
       }
       let p=CGPoint(x:150,y:100);v.mouseDown(with:e(.leftMouseDown,p));v.mouseUp(with:e(.leftMouseUp,p))
-      findButton(label,in:v)!.performClick(nil)
+      let generation = board.changeCount
+      let url = folder.appendingPathComponent("test-\(UUID()).png")
+      if expected == "save" {
+        // Simulate the save panel accepting a URL. No event loop turn is
+        // needed to inject a screen change during the pending encoding task.
+        v.onFinish(.save(url))
+        NotificationCenter.default.post(name: NSApplication.didChangeScreenParametersNotification, object: NSApp)
+      } else {
+        findButton(label,in:v)!.performClick(nil)
+      }
+      if expected == "copy" {
+        board.clearContents()
+        precondition(board.setString("newer", forType: .string))
+      }
       guard let output=await work.value else {fatalError("No destination: \(expected)")}
       switch output.destination {
-      case .copy:precondition(expected=="copy")
-      case .pin:precondition(expected=="pin")
+      case .copy:
+        precondition(expected=="copy" && output.tiff != nil && output.copyGeneration == generation)
+        precondition(!ScreenshotMarkup.write(png: output.data, tiff: output.tiff, to: board,
+                                             ifUnchangedSince: output.copyGeneration))
+        precondition(board.string(forType: .string) == "newer")
+      case .save(let target): precondition(expected == "save" && target == url)
+      case .pin:precondition(expected=="pin" && output.tiff == nil)
       default:fatalError("Wrong destination")
       }
       precondition(NSBitmapImageRep(data:output.data)!.pixelsWide==640)
     }
     print("PASS · actual copy/pin toolbar actions return cropped PNG (no user clipboard changes)")
+    print("PASS · submitted save survives screen changes, delayed copy preserves newer content")
 
     if CommandLine.arguments.contains("--save-smoke") {
       let picker=SnipCapture(preferPin:false,folder:folder)

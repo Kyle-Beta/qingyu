@@ -125,6 +125,11 @@ final class IslandPanel: NSPanel {
     return board.availableType(from: [.string]) != nil
   }
   override func performKeyEquivalent(with event: NSEvent) -> Bool {
+    if event.modifierFlags.intersection(Shortcut.mask) == .command, event.keyCode == 40,
+       (firstResponder as? NSTextView)?.hasMarkedText() != true {
+      model.openCommands(nil)
+      return true
+    }
     if handleFileKey(event) { return true }
     if model.fileSearch != nil {
       let global = event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command
@@ -183,30 +188,6 @@ final class IslandPanel: NSPanel {
   }
 }
 
-extension NSView {
-  func embed(_ content: NSView, frame: NSRect, radius: CGFloat) {
-    content.frame = NSRect(origin: .zero, size: frame.size)
-    content.autoresizingMask = [.width, .height]
-    if #available(macOS 26.0, *) {
-      let effect = NSGlassEffectView(frame: frame)
-      effect.cornerRadius = radius
-      effect.style = .regular
-      effect.contentView = content
-      addSubview(effect)
-    } else {
-      let material = NSVisualEffectView(frame: frame)
-      material.blendingMode = .behindWindow
-      material.material = .popover
-      material.state = .active
-      material.wantsLayer = true
-      material.layer?.cornerRadius = radius
-      material.layer?.masksToBounds = true
-      material.addSubview(content)
-      addSubview(material)
-    }
-  }
-}
-
 final class DropArea: NSView {
   let model: Model
   var compact = false
@@ -216,16 +197,19 @@ final class DropArea: NSView {
     compact = true
     let badge = NSHostingView(
       rootView: VStack(spacing: 7) {
-        Label("松手放入Islet", systemImage: "tray.and.arrow.down.fill")
+        Label("松手放入轻屿", systemImage: "tray.and.arrow.down.fill")
           .font(.system(size: 17, weight: .semibold)).foregroundStyle(.primary)
         Image(systemName: "chevron.compact.down").font(.system(size: 28, weight: .semibold))
-          .foregroundStyle(Mono.ink)
+          .foregroundStyle(ButtonTheme.current.color)
       }.padding(.bottom, 26).frame(width: size.width, height: size.height)
         .overlay(
           RoundedRectangle(cornerRadius: 30, style: .continuous).strokeBorder(
-            Mono.ink.opacity(0.65), lineWidth: 2)))
+            ButtonTheme.current.color.opacity(0.65), lineWidth: 2)))
     badge.sizingOptions = []
-    embed(badge, frame: NSRect(origin: .zero, size: size), radius: 30)
+    let frame = NSRect(origin: .zero, size: size)
+    addSubview(IslandGlass(frame: frame, radius: 30))
+    badge.frame = frame
+    addSubview(badge)
   }
   init(model: Model, sensor: Bool = false) {
     self.model = model
@@ -234,13 +218,14 @@ final class DropArea: NSView {
     if !sensor {
       let hosting = NSHostingView(rootView: IslandView(model: model))
       hosting.sizingOptions = []
-      // The SwiftUI panel owns its opaque shape. Leave the drag gap transparent.
+      // Keep the drag gap above the glass card transparent.
       // Animate a child layer, independent of AppKit's window backing and SwiftUI layout.
       let card = NSView(frame: frame)
       card.wantsLayer = true
       card.autoresizingMask = []
       hosting.frame = card.bounds
       hosting.autoresizingMask = [.width, .height]
+      card.addGlass(radius: 22)
       card.addSubview(hosting)
       addSubview(card)
     }
@@ -300,6 +285,10 @@ final class DropArea: NSView {
 @MainActor
 final class Desktop: NSObject, NSApplicationDelegate {
   let model = Model()
+  private var editingCapture: some Publisher<Bool, Never> {
+    model.capture.$selecting.combineLatest(model.capture.pictures.$annotating)
+      .map { $0 || $1 }.removeDuplicates()
+  }
   let recovery = ShelfRecovery()
   let screenEvents = ScreenEvents()
   var foldResultAt: TimeInterval?
@@ -312,6 +301,8 @@ final class Desktop: NSObject, NSApplicationDelegate {
   var foldAfterDrop = false
   var localInput: Any?
   let quickLook = IslandPreview()
+  lazy var commands = CommandPalette(self)
+  lazy var split = SplitController(self)
   lazy var preferences = IslandPreferences(model: model)
   private var checkingInstall = false
   private var pendingUpdate: InstalledUpdate.Prepared?
@@ -319,7 +310,8 @@ final class Desktop: NSObject, NSApplicationDelegate {
   let hotkey = IslandHotkey()
   let extras: [ShortcutAction:IslandHotkey] = [
     .live: IslandHotkey(extra: 4), .pause: IslandHotkey(extra: 5),
-    .clear: IslandHotkey(extra: 6), .draft: IslandHotkey(extra: 7), .pinCapture: IslandHotkey(extra: 8)
+    .clear: IslandHotkey(extra: 6), .draft: IslandHotkey(extra: 7), .pinCapture: IslandHotkey(extra: 8),
+    .commands: IslandHotkey(extra: 9), .split: IslandHotkey(extra: 10)
   ]
   let clipboardHotkey = IslandHotkey(clipboard: true)
   let captureHotkey = IslandHotkey(capture: true)
@@ -434,6 +426,24 @@ final class Desktop: NSObject, NSApplicationDelegate {
       self.hide()
       self.preferences.show(clipboard: true)
     }
+    model.quickAI = { [weak self] text,task in self?.commands.startAI(text,task:task) }
+    model.openCommands = { [weak self] input in self?.commands.toggle(input) }
+    model.runStatusAction = { [weak self] action in
+      guard let self else { return }
+      if action == .split {
+        self.split.show(localWindow: self.preferences.visibleWindow)
+        return
+      }
+      if action == .capture || action == .pin || (action == .recording && self.model.screenRecorder.phase == .idle) {
+        self.preferences.hideForCapture()
+      }
+      self.runStatusAction(action)
+    }
+    model.openAppearance = { [weak self] in
+      self?.clips.dismiss()
+      self?.hide()
+      self?.preferences.show(pane: .appearance)
+    }
     model.openSettings = { [weak self] in
       guard let self else { return }
       self.clips.dismiss()
@@ -512,15 +522,28 @@ final class Desktop: NSObject, NSApplicationDelegate {
       guard let model else { return true }
       return model.busy || model.sharing || model.capture.selecting || model.renaming
     }
+    // A batch re-reads the snapshot before each move. Normalize the shelf
+    // only once per change, even with thousands of protected files.
+    var held: Set<String>?
+    var pending: [URL] = []
+    model.$entries.combineLatest(model.$parked, model.$outcome, model.$clearNotice)
+      .sink { _ in held = nil }
+      .store(in: &subscriptions)
     model.organizer.protectedPaths = { [weak self] in
       guard let self else { return [] }
-      let urls = self.model.referencedFiles + self.screenEvents.pending
-      return Set(urls.map { $0.standardizedFileURL.path })
+      if let held, pending == self.screenEvents.pending { return held }
+      pending = self.screenEvents.pending
+      let paths = Set((self.model.referencedFiles + pending).map { $0.standardizedFileURL.path })
+      held = paths
+      return paths
     }
     model.organizer.notify = { [weak model] message, failed in
       model?.live.organizationNotice(message, failed: failed)
     }
     installBadge()
+    model.$profile.map(\.buttonTheme).removeDuplicates().sink { theme in
+      ButtonTheme.current = theme
+    }.store(in: &subscriptions)
     model.$profile.map(\.theme).removeDuplicates().sink { theme in
       NSApp.appearance = theme == .system ? nil : NSAppearance(named: theme == .light ? .aqua : .darkAqua)
     }.store(in: &subscriptions)
@@ -540,6 +563,10 @@ final class Desktop: NSObject, NSApplicationDelegate {
     }.store(in: &subscriptions)
     recovery.start(model)
     #endif
+    // Both shelf clear buttons depend on the nested capture and pin editors.
+    editingCapture.dropFirst().sink { [weak model] _ in
+      model?.objectWillChange.send()
+    }.store(in: &subscriptions)
     model.capture.$selecting.dropFirst().receive(on: RunLoop.main).sink { [weak self] _ in
       self?.refreshBadge()
     }.store(in: &subscriptions)
@@ -569,6 +596,10 @@ final class Desktop: NSObject, NSApplicationDelegate {
   }
 
   func applicationDidFinishLaunching(_ notification: Notification) {
+    NSApp.servicesProvider = self
+    commands.prepareApplications()
+    _ = AIAvailability.shared
+    CaptureOCRView.translationProvider = { CommandAI.captureProvider() }
     screenEvents.start(self)
     clips.start()
     captureHotkey.pressed = { [weak self] in self?.takeScreenshot() }
@@ -577,6 +608,13 @@ final class Desktop: NSObject, NSApplicationDelegate {
       guard let self, !self.model.isChoosing else { return }
       if self.panel.isVisible && self.panel.isKeyWindow && self.closing == nil { self.dismissPopup() } else { self.openPanel() }
     }
+    extras[.commands]?.pressed = { [weak self] in self?.openCommands() }
+    split.start()
+    model.$profile.map(\.splitWithOption).removeDuplicates().sink { [weak self] enabled in
+      self?.split.watchOption(enabled)
+    }.store(in: &subscriptions)
+    extras[.split]?.pressed = { [weak self] in self?.split.show(holding: .shortcut) }
+    extras[.split]?.released = { [weak self] in self?.split.release() }
     extras[.pinCapture]?.pressed = { [weak self] in self?.pinScreenshot() }
     extras[.live]?.pressed = { [weak self] in self?.show(); self?.model.showingLive = true }
     extras[.pause]?.pressed = { [weak self] in self?.clips.state.toggleRecording() }
@@ -587,20 +625,24 @@ final class Desktop: NSObject, NSApplicationDelegate {
       self.model.editing = true
     }
     extras[.clear]?.pressed = { [weak self] in
-      guard let self, self.model.canClearPage, self.model.archiveScreen == nil, self.model.outcome == nil else { return }
+      guard let self, NSApp.modalWindow == nil, self.model.canClearFromShortcut else { return }
       self.show()
+      guard self.panel.isVisible else { return }
       self.model.showingLive = false
       self.model.clearPage()
     }
     let enabled = model.$hotkeyEnabled.combineLatest(model.$clipHotkey, model.$captureKey)
-    enabled.combineLatest(model.$profile.map(\.shortcuts).removeDuplicates(), model.$recording)
-      .sink { [weak self] flags, keys, recording in
+    enabled.combineLatest(model.$profile.map(\.shortcuts).removeDuplicates(), model.$recording, editingCapture)
+      .sink { [weak self] flags, keys, recording, editing in
         guard let self else { return }
-        // Release all three first so importing a permutation cannot collide with an old binding.
+        // Unregistering a held shortcut also discards its key-up callback.
+        self.split.cancelTrigger()
+        // Release old bindings first so importing a permutation cannot cause a collision.
         for listener in [self.hotkey, self.clipboardHotkey, self.captureHotkey] + Array(self.extras.values) {
           _ = listener.register(false)
         }
-        guard recording == nil else { return }
+        // Leave shortcuts such as ⇧⌘S to the screenshot editor while it owns input.
+        guard recording == nil, !editing else { return }
         self.model.failedExtras = []
         for (action, listener) in self.extras {
           if let key = keys.extra[action], !listener.register(true, shortcut: key) { self.model.failedExtras.insert(action) }
@@ -635,7 +677,8 @@ final class Desktop: NSObject, NSApplicationDelegate {
         model.shortcutMessage = ""
         return nil
       }
-      if event.type == .keyDown, let self, self.model.clipHotkey,
+      if event.type == .keyDown, let self, !self.model.capture.selecting,
+         !self.model.capture.pictures.annotating, self.model.clipHotkey,
          Shortcut(event) == self.model.profile.shortcuts.clipboard {
         if !event.isARepeat { self.model.openHistory() }
         return nil
@@ -654,13 +697,23 @@ final class Desktop: NSObject, NSApplicationDelegate {
       }
       return event
     }
-    monitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) {
+    // Keep the complete sequence, including a quick release during a drag lookup.
+    monitor = NSEvent.addGlobalMonitorForEvents(matching: [
+      .leftMouseDown, .rightMouseDown, .leftMouseDragged, .leftMouseUp, .flagsChanged
+    ]) {
       [weak self] event in
-      guard let self, !self.clips.containsClick(at: NSEvent.mouseLocation) else { return }
-      if self.menuAnchor?.contains(NSEvent.mouseLocation) == true ||
-          (self.panel.isVisible && self.panel.frame.contains(NSEvent.mouseLocation)) { return }
+      guard let self else { return }
+      if event.type != .leftMouseDown && event.type != .rightMouseDown {
+        self.split.trackDrag(event)
+        return
+      }
+      let click = SplitController.location(of: event)
+      guard !self.clips.containsClick(at: click) else { return }
+      if self.menuAnchor?.contains(click) == true ||
+          (self.panel.isVisible && self.panel.frame.contains(click)) { return }
       self.clips.dismiss()
       if event.type == .leftMouseDown {
+        self.split.beginDrag(event)
         self.beginTracking()
       }
       guard !self.model.pinned, !self.model.isChoosing, !self.model.translating,
@@ -678,6 +731,7 @@ final class Desktop: NSObject, NSApplicationDelegate {
     openPanel()
     #endif
     #if !INTEGRATION
+    model.capture.pictures.restoreSession()
     InstalledUpdate.acknowledgeLaunch(CommandLine.arguments, current: Bundle.main.bundleURL)
     #endif
   }
@@ -845,6 +899,7 @@ final class Desktop: NSObject, NSApplicationDelegate {
   }
 
   func show(on screen: NSScreen? = nil, forDrop: Bool = false, peek: Bool = false, reanchor: Bool = false) {
+    guard !model.capture.selecting else { return }
     guard
       let display = screen ?? model.preferredScreen ?? NSScreen.screens.first(where: {
         $0.frame.contains(NSEvent.mouseLocation)
@@ -996,7 +1051,12 @@ final class Desktop: NSObject, NSApplicationDelegate {
     refreshBadge()
   }
 
+  func applicationDidBecomeActive(_ notification: Notification) {
+    split.watchOption(model.profile.splitWithOption)
+  }
+
   func applicationDidChangeScreenParameters(_ notification: Notification) {
+    split.dismiss()
     if menuAnchor != nil {
       hide()
     } else if panel?.isVisible == true && !temporary {
@@ -1008,28 +1068,7 @@ final class Desktop: NSObject, NSApplicationDelegate {
 
   @objc func toggle() {
     if NSApp.currentEvent?.type == .rightMouseUp {
-      let menu = NSMenu()
-      let recordingItem: (String, Selector?)
-      switch model.screenRecorder.phase {
-      case .idle: recordingItem = ("录屏…", #selector(openRecordingOptions))
-      case .configuring: recordingItem = ("录屏设置…", #selector(openRecordingOptions))
-      case .starting: recordingItem = ("正在启动录屏…", nil)
-      case .recording: recordingItem = ("停止录屏并保存", #selector(stopRecording))
-      case .saving: recordingItem = ("正在保存录屏…", nil)
-      }
-      for (title, action) in [
-        ("打开Islet", #selector(openPanel)), ("剪贴板历史", #selector(openClips)),
-        ("截图上岛", #selector(takeScreenshot)), ("截屏贴图", #selector(pinScreenshot)),
-        ("贴出剪贴板图片", #selector(pinClipboard)),
-        ("关闭全部贴图", #selector(closePictures)),
-        recordingItem,
-        ("选择文件…", #selector(pickFiles)),
-        ("设置…", #selector(settings)), ("退出", #selector(quit)),
-      ] {
-        let item = menu.addItem(withTitle: title, action: action, keyEquivalent: "")
-        item.target = self
-      }
-      status.menu = menu
+      status.menu = statusMenu()
       status.button?.performClick(nil)
       status.menu = nil
     } else if let button = status?.button, let window = button.window,
@@ -1068,6 +1107,8 @@ final class Desktop: NSObject, NSApplicationDelegate {
     model.capture.start(model, pin: true)
   }
   @objc func pinClipboard() { model.capture.pinClipboard(model) }
+  @objc func togglePictures() { model.capture.pictures.toggleVisibility() }
+  @objc func restorePicture() { model.capture.pictures.restoreLast() }
   @objc func closePictures() { model.capture.pictures.closeAll() }
 
   @objc func takeScreenshot() {
@@ -1082,6 +1123,7 @@ final class Desktop: NSObject, NSApplicationDelegate {
     }
     model.capture.start(model)
   }
+  @objc func openCommands() { commands.toggle(nil) }
   @objc func openClips() { model.openHistory() }
   @objc func settings() { model.openSettings() }
   // Normal launches and manual opens start on Live. Content-specific actions
@@ -1103,6 +1145,7 @@ final class Desktop: NSObject, NSApplicationDelegate {
   }
   func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool
   {
+    guard !model.capture.selecting else { return false }
     openPanel()
     return true
   }
@@ -1200,6 +1243,9 @@ final class Desktop: NSObject, NSApplicationDelegate {
     return .terminateNow
   }
   func applicationWillTerminate(_ notification: Notification) {
+    // Closing a pin editor publishes its final state. It must not reinstall shortcuts.
+    subscriptions.removeAll()
+    split.stop()
     menuIcon.stop()
     screenEvents.stop()
     clips.stop()

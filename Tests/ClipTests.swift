@@ -30,6 +30,25 @@ struct ClipTests {
     func text(_ value: String) {
       put([value as NSString])
     }
+    do {
+      precondition(ClipSuggestion.classify("head\n\n\t let value = 7") == .code)
+      precondition(ClipSuggestion.classify("head\r\n  SELECT a FROM b") == .code)
+      precondition(ClipSuggestion.classify("head\nlet value\n= 7") == .code)
+      // A quadratic scan of blank lines took several seconds at 4096 lines.
+      // Use a generous bound so scheduler noise doesn't mask the regression.
+      for count in [2048, 4096] {
+        let sample = "head" + String(repeating: "\n", count: count) + "tail"
+        let start = ProcessInfo.processInfo.systemUptime
+        text(sample)
+        precondition(history.items.first?.searchable == sample && history.items[0].suggestion == nil)
+        let restored = ClipRecord(history.items[0]).item()
+        precondition(restored.suggestion == nil && restored.searchable == sample)
+        let elapsed = ProcessInfo.processInfo.systemUptime - start
+        precondition(elapsed < 1.5, "Slow clipboard poll and restore for \(count) blank lines")
+        print("PASS · clipboard poll and restore for \(count) line breaks in \(Int(elapsed * 1000)) ms")
+      }
+      history.clear()
+    }
     history.excludedApps = ["example.private"]
     let secret = NSPasteboardItem()
     secret.setString("skip", forType: .string)
@@ -62,12 +81,79 @@ struct ClipTests {
     history.remove(expiredCard.id)
     try await Task.sleep(for: .milliseconds(1050))
     precondition(history.restore([(0, expiredCard)], lifetime: 1).isEmpty)
+    precondition(history.restore([(0, expiredCard)], lifetime: 1, inheritedPins: [expiredCard.id]).isEmpty)
     text("undo expiry")
     let replacement = history.items[0]
     precondition(history.restore([(0, expiredCard)], lifetime: 0).isEmpty)
     precondition(history.items.map(\.id) == [replacement.id])
     history.clear()
     print("PASS · undo rejects expired cards and preserves newer copies")
+    do {
+      history.capacity = 2
+      defer { history.clear(); history.capacity = 50 }
+      for pin in [true, false] {
+        text("old")
+        let old = history.items[0]
+        history.clear()
+        text("pending")
+        let pending = history.items[0]
+        history.remove(pending.id)
+        text("new")
+        _ = history.restoreBackup([old], removed: [pending], lifetime: 0)
+        if pin { history.togglePin(old.id) } else { text("old") }
+        let before = history.items.map(ClipPosition.init)
+        let restored = history.restore([(0, pending)], lifetime: 0, inheritedPins: [pending.id],
+                                       backup: .init([old]))
+        precondition(restored.isEmpty && history.items.map(ClipPosition.init) == before)
+        history.clear()
+      }
+      // Even if one old card could be evicted, a newer card must keep all
+      // its bytes. Failed undo must leave both cards and their previews alone.
+      text("older")
+      let old = history.items[0]
+      history.clear()
+      text("newer")
+      _ = history.restoreBackup([old], removed: [], lifetime: 0)
+      let large = ClipItem(kind: .text, title: "large", detail: "", searchable: "large",
+        payload: .text("large", url: nil, formats: [:]), byteCount: 96 * 1_048_576)
+      let before = history.items.map(ClipPosition.init)
+      precondition(history.restore([(0, large)], lifetime: 0, backup: .init([old])).isEmpty)
+      precondition(history.items.map(ClipPosition.init) == before)
+      print("PASS · startup undo never evicts a newer copy or pin, or partially evicts on failure")
+    }
+    do {
+      let hidden = "sk-" + String(repeating: "A", count: 10)
+      let suffix = String(repeating: "Z", count: 12)
+      let html = NSPasteboard.PasteboardType.html.rawValue
+      let rtf = NSPasteboard.PasteboardType.rtf.rawValue
+      let encoded = #"<a href="https://example.invalid/?id=%7&Tab;3k-\#(suffix)&NewLine;\#(suffix)">OK</a>"#
+      precondition(ClipPayload.containsAPIKey("OK", url: nil, formats: [html: Data(encoded.utf8)]))
+      let bold = "{\\rtf1\\ansi " + hidden + "{\\b " + suffix + "}}"
+      precondition(ClipPayload.containsAPIKey("OK", url: nil, formats: [rtf: Data(bold.utf8)]))
+      let safe = "{\\rtf1\\ansi " + hidden + "\\par {\\b " + suffix + "}}"
+      precondition(!ClipPayload.containsAPIKey("OK", url: nil, formats: [rtf: Data(safe.utf8)]))
+      print("PASS · HTML URL whitespace and RTF style splits are screened without joining paragraphs")
+    }
+    do {
+      let body = String(repeating: "x", count: 3 * 1_048_576)
+      let html = Data(("<html>&amp;" + body + "</html>").utf8)
+      let rtf = Data((#"{\rtf1\ansi "# + body + "}").utf8)
+      let rich = NSPasteboardItem()
+      rich.setString("Large", forType: .string)
+      rich.setData(html, forType: .html)
+      rich.setData(rtf, forType: .rtf)
+      put([rich])
+      precondition(history.items.first?.byteCount == html.count + rtf.count + 5)
+      let hidden = NSPasteboardItem()
+      hidden.setString("Hidden", forType: .string)
+      let tail = "&percnt;73k-" + String(repeating: "A", count: 22)
+      hidden.setData(Data(("<p>" + body + " " + tail + "</p>").utf8), forType: .html)
+      put([hidden])
+      text("Next")
+      precondition(history.items.map(\.title) == ["Next", "Large"])
+      history.clear()
+      print("PASS · large rich copies preserve both formats and reject an encoded key at the end")
+    }
     let sample = "  你好\nnew line\t🙂  "
     let formatted = NSPasteboardItem()
     let html = Data("<b>hello</b>".utf8)

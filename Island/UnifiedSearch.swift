@@ -1,0 +1,232 @@
+import AppKit
+
+// Search only live app data. Keep OCR results tied to the lifetime of the source image.
+@MainActor final class UnifiedSearch {
+  private final class Recognition {
+    let id = UUID().uuidString
+    let text: String
+    init(_ text: String) { self.text = text }
+  }
+  private let texts = NSMapTable<NSImage, Recognition>(
+    keyOptions: [.weakMemory, .objectPointerPersonality], valueOptions: .strongMemory)
+  private struct ClipRow: Sendable {
+    let id: String
+    let title, body, source: String
+    let url: String?
+  }
+  private static nonisolated func excerpt(_ body: String, _ term: String) -> String? {
+    let start: String.Index
+    if term.isEmpty {
+      start = body.startIndex
+    } else {
+      guard let range = body.localizedStandardRange(of: term) else { return nil }
+      start =
+        body.index(range.lowerBound, offsetBy: -12, limitedBy: body.startIndex) ?? body.startIndex
+    }
+    return (start == body.startIndex ? "" : "…")
+      + body[start...].prefix(88).split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+  }
+  private func recognize(_ image: NSImage) async -> Recognition? {
+    if let cached = texts.object(forKey: image) { return cached }
+    guard !Task.isCancelled, let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil)
+    else { return nil }
+    let redactions = CaptureRedactions.of(image)
+    let work = Task.detached(priority: .utility) {
+      guard !Task.isCancelled else { return "" }
+      return (try? CaptureLine.read(cg, excluding: redactions))?.map(\.text).joined(separator: "\n") ?? ""
+    }
+    let value = await withTaskCancellationHandler(
+      operation: { await work.value }, onCancel: { work.cancel() })
+    guard !Task.isCancelled else { return nil }
+    if let cached = texts.object(forKey: image) { return cached }
+    let result = Recognition(value)
+    texts.setObject(result, forKey: image)
+    return result
+  }
+
+  func find(_ term: String, scope: SearchScope, desktop: Desktop, emit: ([PaletteItem]) -> Void)
+    async
+  {
+    let model = desktop.model
+    func includes(_ s: SearchScope) -> Bool { scope == .all || scope == s }
+    let limit = scope == .all ? 12 : 100
+    var rows = [PaletteItem]()
+    if includes(.files) {
+      let groups =
+        [(model.groupName, model.entries)]
+        + model.parked.keys.sorted().map { ($0, model.parked[$0]!.entries) }
+      outer: for (group, entries) in groups {
+        for entry in entries {
+          let name = entry.url.lastPathComponent
+          if term.isEmpty || name.localizedStandardContains(term)
+            || group.localizedStandardContains(term)
+          {
+            rows.append(.init(.local(.files, entry.id.uuidString), name, "tray.full", group))
+            if rows.count >= limit { break outer }
+          }
+        }
+      }
+    }
+    if includes(.clips) {
+      let history = desktop.clips.state.history
+      history.expire(after: model.clipLifetime)
+      let input = history.items.map { item in
+        let url: String?
+        if case .text(_, let address, _) = item.payload { url = address } else { url = nil }
+        return ClipRow(
+          id: item.id.uuidString, title: item.title, body: item.searchable,
+          source: item.sourceName ?? "", url: url)
+      }
+      let job = Task.detached(priority: .userInitiated) {
+        var matches = [PaletteItem]()
+        for row in input {
+          if Task.isCancelled || matches.count >= limit { break }
+          let hit = Self.excerpt(row.body, term)
+          guard
+            hit != nil || row.source.localizedStandardContains(term)
+              || row.title.localizedStandardContains(term)
+          else { continue }
+          // A link can also match a different plain-text title. Show the same
+          // URL that Command-Return and the AI actions will receive.
+          let title: String
+          if term.isEmpty { title = row.title }
+          else if let url = row.url { title = Self.excerpt(url, term) ?? row.title }
+          else { title = hit ?? row.title }
+          matches.append(.init(.local(.clips, row.id), title, "doc.on.clipboard", row.source))
+        }
+        return matches
+      }
+      let matches = await withTaskCancellationHandler(
+        operation: { await job.value }, onCancel: { job.cancel() })
+      guard !Task.isCancelled else { return }
+      let live = Set(history.items.map { $0.id.uuidString })
+      rows += matches.filter {
+        if case .local(_, let key) = $0.route { return live.contains(key) }
+        return false
+      }
+    }
+    guard !Task.isCancelled else { return }
+    let capture = model.capture
+    if includes(.captures), let hit = Self.excerpt(capture.text, term), !hit.isEmpty {
+      rows.append(.init(.local(.captures, capture.textID.uuidString), hit, "text.viewfinder"))
+    }
+    let pins = capture.pictures.windows.reversed()
+    if includes(.pins) {
+      for pin in pins {
+        let name = pin.searchName.isEmpty ? "贴图 · " + pin.searchGroup : pin.searchName
+        if term.isEmpty || name.localizedStandardContains(term)
+          || pin.searchGroup.localizedStandardContains(term)
+        {
+          rows.append(.init(.local(.pins, pin.searchID.uuidString), name, "pin", pin.searchGroup))
+        }
+      }
+    }
+    emit(rows)
+    var seen = Set([capture.text])
+    if includes(.captures) {
+      for image in capture.recentImages {
+        guard !Task.isCancelled else { return }
+        guard let result = await recognize(image), seen.insert(result.text).inserted,
+          let hit = Self.excerpt(result.text, term), !hit.isEmpty
+        else { continue }
+        rows.append(.init(.local(.captures, result.id), hit, "text.viewfinder"))
+        emit(rows)
+      }
+    }
+    if includes(.pins), !term.isEmpty {
+      for pin in pins {
+        guard !Task.isCancelled else { return }
+        let route = CommandRoute.local(.pins, pin.searchID.uuidString)
+        guard !rows.contains(where: { $0.route == route }), let image = pin.displayedImage else {
+          continue
+        }
+        guard let result = await recognize(image), let hit = Self.excerpt(result.text, term),
+          pin.displayedImage === image
+        else { continue }
+        rows.append(.init(route, hit, "pin", pin.searchGroup))
+        emit(rows)
+      }
+    }
+  }
+  func execute(
+    _ scope: SearchScope, key: String, in palette: CommandPalette, process: Bool, ai: String? = nil
+  ) {
+    let desktop = palette.desktop
+    let model = desktop.model
+    let history = desktop.clips.state.history
+    let capture = model.capture
+    switch scope {
+    case .clips:
+      history.expire(after: model.clipLifetime)
+      if let card = history.items.first(where: { $0.id.uuidString == key }) {
+        let input = CommandInput(card.payload)
+        if let ai {
+          guard let text = input.text else {
+            palette.feedback = "请先选择纯文字"
+            return
+          }
+          palette.feedback = palette.startAI(text, task: ai) ?? ""
+        } else if process {
+          palette.load(input)
+        } else if history.write(card) {
+          palette.close()
+        } else {
+          palette.feedback = "复制失败"
+        }
+        return
+      }
+    case .files:
+      let groups =
+        [(model.groupName, model.entries)] + model.parked.map { ($0.key, $0.value.entries) }
+      for (group, entries) in groups {
+        guard let file = entries.first(where: { $0.id.uuidString == key }) else { continue }
+        if process {
+          palette.load(.files([file.url]))
+          return
+        }
+        guard model.canSwitchGroup else {
+          palette.feedback = "请先结束岛内的当前操作"
+          return
+        }
+        palette.close()
+        model.switchGroup(group)
+        desktop.show()
+        model.closePreview()
+        model.showingLive = false
+        model.editing = false
+        model.fileSearch = nil
+        model.hoveredID = nil
+        model.selectedID = file.id
+        return
+      }
+    case .captures:
+      let value = key == capture.textID.uuidString
+        ? capture.text
+        : capture.recentImages.compactMap { texts.object(forKey: $0) }.first { $0.id == key }?.text
+      guard let value, !value.isEmpty else {
+        palette.captureResultChanged()
+        return
+      }
+      if let ai {
+        palette.feedback = palette.startAI(value, task: ai) ?? ""
+      } else if process {
+        palette.load(.text(value))
+      } else {
+        palette.copy(value)
+      }
+      return
+    case .pins:
+      if let pin = capture.pictures.windows.first(where: { $0.searchID.uuidString == key }) {
+        if process, let image = pin.displayedImage, let data = image.tiffRepresentation {
+          palette.load(.image(data, .tiff))
+        } else {
+          palette.close()
+          capture.pictures.reveal(pin)
+        }
+        return
+      }
+    default: break
+    }
+    palette.feedback = "内容已移除，请重新搜索"
+  }
+}

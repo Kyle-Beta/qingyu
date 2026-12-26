@@ -15,7 +15,7 @@ struct LayoutSettings: View {
   @State private var displays = NSScreen.screens
   var body: some View {
     Section("显示") {
-      Picker("主题", selection: $model.profile.theme) {
+      Picker("明暗模式", selection: $model.profile.theme) {
         ForEach(Theme.allCases, id: \.self) { Text($0.rawValue).tag($0) }
       }.pickerStyle(.segmented)
       Picker("快捷键与胶囊所在屏幕", selection: $model.fixedScreen) {
@@ -39,25 +39,30 @@ struct LayoutSettings: View {
         Text("快速").tag(1.4)
       }.pickerStyle(.segmented).disabled(!model.motion)
     }
-    Section("工具栏") {
+    Section("顶部工具栏") {
+      Toggle("显示顶部工具栏", isOn: $model.profile.showToolbar)
+      Text("控制「实时」右侧的按钮。右键点按面板顶部，可恢复工具栏或使用隐藏的功能。")
+        .foregroundStyle(.secondary)
       ForEach(model.profile.order, id: \.self) { tool in
         HStack {
           Toggle(tool.rawValue, isOn: visibility(tool))
           Button {
             move(tool, by: -1)
           } label: {
-            Image(systemName: "chevron.up")
+            IslandToolGlyph(symbol: "chevron.up")
           }
-          .disabled(model.profile.order.first == tool).accessibilityLabel("前移" + tool.rawValue)
+          .buttonStyle(.plain).disabled(model.profile.order.first == tool)
+          .accessibilityLabel("前移" + tool.rawValue).help("前移" + tool.rawValue)
           Button {
             move(tool, by: 1)
           } label: {
-            Image(systemName: "chevron.down")
+            IslandToolGlyph(symbol: "chevron.down")
           }
-          .disabled(model.profile.order.last == tool).accessibilityLabel("后移" + tool.rawValue)
+          .buttonStyle(.plain).disabled(model.profile.order.last == tool)
+          .accessibilityLabel("后移" + tool.rawValue).help("后移" + tool.rawValue)
         }
       }
-      Text("开启后固定在工具栏，隐藏后可从「…」打开。").foregroundStyle(.secondary)
+      .disabled(!model.profile.showToolbar)
     }
     Section("胶囊尺寸与位置") {
       Stepper(
@@ -82,11 +87,8 @@ struct LayoutSettings: View {
     }
   }
   private func visibility(_ tool: ToolItem) -> Binding<Bool> {
-    switch tool {
-    case .camera: $model.profile.showCamera
-    case .clipboard: $model.profile.showClipboard
-    case .share: $model.profile.showAirDrop
-    }
+    Binding(get: { model.profile.toolEnabled(tool) },
+            set: { model.profile.setTool(tool, enabled: $0) })
   }
   private func move(_ tool: ToolItem, by delta: Int) {
     guard let i = model.profile.order.firstIndex(of: tool),
@@ -162,6 +164,9 @@ struct GuideSettings: View {
       Label(
         "按 " + model.profile.shortcuts.capture.title + " 框选截图，空格选择窗口。",
         systemImage: "camera.viewfinder")
+      if model.profile.splitWithOption {
+        Label("按住 Option（⌥）打开分屏轮盘，移动指针选布局，松键应用。", systemImage: "rectangle.split.2x1")
+      }
       Button("检查粘贴与截图权限…") {
         state.query = ""
         state.pane = .permissions

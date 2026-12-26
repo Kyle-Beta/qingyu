@@ -1,0 +1,1498 @@
+import AppKit
+
+private final class TestPanel: NSPanel { override var canBecomeKey: Bool { true } }
+
+@main
+struct CaptureEditorTests {
+  @MainActor private static func checkScrollViewports() {
+    let point = CGPoint(x: 520, y: 350)
+    let outer = CGRect(x: 0, y: 0, width: 1080, height: 700)
+    let inner = CGRect(x: 240, y: 52, width: 640, height: 584)
+    for enabled in [false, true] {
+      var viewport = ScrollViewport(at: point)
+      viewport.include(inner, scrollable: enabled)
+      viewport.include(outer, scrollable: true)
+      precondition(viewport.frame == (enabled ? inner : outer))
+    }
+    var clipped = ScrollViewport(at: point)
+    clipped.include(inner.offsetBy(dx: 0, dy: -180), scrollable: true)
+    clipped.include(outer, scrollable: true)
+    precondition(clipped.frame == inner.offsetBy(dx: 0, dy: -180).intersection(outer))
+    for offset: CGFloat in [0, 137] {
+      var page = ScrollViewport(at: point)
+      page.include(outer, scrollable: true)
+      page.web = CGRect(x: 0, y: 700 - 6422 + offset, width: 1063, height: 6422)
+      page.pane = CGRect(x: 240, y: 636 - 6306 + offset, width: 823, height: 6306)
+      page.header = CGRect(x: 0, y: 636, width: 1063, height: 64)
+      page.footer = CGRect(x: 0, y: 0, width: 1063, height: 52)
+      precondition(page.frame == CGRect(x: 240, y: 52, width: 823, height: 584))
+      page.pane = inner
+      precondition(page.frame == inner)
+      page.pane = CGRect(x: 0, y: 52, width: 240, height: 584)
+      precondition(page.frame?.contains(point) == true)
+      page.pane = nil
+      page.sidebars = [
+        CGRect(x: 0, y: 52, width: 240, height: 584),
+        CGRect(x: 880, y: 52, width: 183, height: 584),
+      ]
+      precondition(page.frame == inner)
+    }
+    precondition(ScrollSession.targetPoint(point, in: inner) == point)
+    precondition(ScrollSession.targetPoint(.zero, in: inner) == CGPoint(x: inner.midX, y: inner.midY))
+    print("PASS · nested scroll views, visible web landmarks and corrected scroll target")
+  }
+
+  @MainActor private static func checkFilePin(_ image: NSImage) throws {
+    let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let board = NSPasteboard.withUniqueName()
+    defer { board.releaseGlobally() }
+    let source = folder.appendingPathComponent("shelf.png")
+    let plain = folder.appendingPathComponent("plain.png")
+    let link = folder.appendingPathComponent("alias.png")
+    let session = folder.appendingPathComponent("session")
+    let png = NSBitmapImageRep(data: image.tiffRepresentation!)!.representation(using: .png, properties: [:])!
+    try png.write(to: source)
+    try png.write(to: plain)
+    try CaptureRedactions.of(image).store(on: source)
+    try FileManager.default.createSymbolicLink(at: link, withDestinationURL: source)
+
+    let pins = PinnedPictures(sessionDirectory: session)
+    defer { pins.closeAll() }
+    precondition(board.writeObjects([source as NSURL]))
+    precondition(pins.pinClipboard(board))
+    let pin = pins.windows[0]
+    func recognized(_ picture: NSImage) -> [String] {
+      let cg = picture.cgImage(forProposedRect: nil, context: nil, hints: nil)!
+      return try! CaptureLine.read(cg, excluding: .of(picture)).map { $0.text.lowercased() }
+    }
+    precondition(recognized(pin.displayedImage!) == ["public notice"])
+    let copyBoard = NSPasteboard.withUniqueName()
+    defer { copyBoard.releaseGlobally() }
+    precondition(pin.copyImage(to: copyBoard))
+    precondition(recognized(PinnedPictures.clipboardImage(copyBoard)!) == ["public notice"])
+    precondition(copyBoard.setData(Data("corrupt".utf8), forType: CaptureRedactions.pasteboardType))
+    precondition(recognized(PinnedPictures.clipboardImage(copyBoard)!).isEmpty)
+    precondition(board.setData(png, forType: .png))
+    precondition(!CaptureRedactions.of(PinnedPictures.clipboardImage(board)).isEmpty)
+    precondition(pin.replaceImage(at: plain))
+    precondition(CaptureRedactions.of(pin.displayedImage).isEmpty)
+    precondition(pin.copyImage(to: copyBoard))
+    precondition(copyBoard.types?.contains(CaptureRedactions.pasteboardType) == false)
+    precondition(CaptureRedactions.of(PinnedPictures.clipboardImage(copyBoard)).isEmpty)
+    precondition(pin.replaceImage(at: link))
+    precondition(!CaptureRedactions.of(pin.displayedImage).isEmpty)
+    pins.saveSession()
+    pins.closeAll()
+    try FileManager.default.removeItem(at: source)
+    pins.restoreSession()
+    precondition(recognized(pins.windows[0].displayedImage!) == ["public notice"])
+
+    try png.write(to: source)
+    let invalid = Data("corrupt".utf8)
+    let rc = invalid.withUnsafeBytes {
+      setxattr(source.path, "local.kyle.DropIsland.ocrExclusions.v1", $0.baseAddress, $0.count, 0, XATTR_NOFOLLOW)
+    }
+    precondition(rc == 0)
+    precondition(recognized(PinnedPictures.clipboardImage(board)!).isEmpty)
+    precondition(pins.windows[0].replaceImage(at: source))
+    precondition(recognized(pins.windows[0].displayedImage!).isEmpty)
+    print("PASS · file pins, mixed clipboard, replacement and restored pins preserve exclusions; malformed metadata blocks OCR")
+  }
+
+  @MainActor private static func checkRedactions() {
+    let bounds = CGRect(x: 0, y: 0, width: 1000, height: 560)
+    let panel = TestPanel(
+      contentRect: bounds, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered,
+      defer: false)
+    let canvas = CaptureCanvas(frame: bounds)
+    panel.contentView = canvas
+    var sent: [String]?
+    var holdAnswer = false
+    var failAnswer = false
+    var pending: CheckedContinuation<[String], Never>?
+    let provider = CaptureOCRView.translationProvider
+    defer { CaptureOCRView.translationProvider = provider }
+    CaptureOCRView.translationProvider = {
+      .init(name: "Local test") { texts, target in
+        sent = texts
+        if holdAnswer { return await withCheckedContinuation { pending = $0 } }
+        if failAnswer { throw CocoaError(.fileReadUnknown) }
+        precondition(target == "简体中文")
+        return texts.map { $0 == "Edited notice" ? "修改后的通知" : "公共通知" }
+      }
+    }
+    func waitFor(_ done: () -> Bool) {
+      let limit = Date(timeIntervalSinceNow: 15)
+      while !done() && Date() < limit {
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.02))
+      }
+      precondition(done())
+    }
+    func button(_ title: String, in view: NSView) -> NSButton {
+      view.subviews.compactMap { $0 as? NSButton }.first { $0.title == title && !$0.isHidden }!
+    }
+    var options = canvas.options
+    options.area.insert(.shape)
+    options.ink = .black
+    canvas.apply(options)
+    func page(_ size: CGSize, offset: CGPoint) -> NSImage {
+      NSImage(size: size, flipped: false) { rect in
+        NSColor.white.setFill()
+        rect.fill()
+        for (i, line) in ["Public notice", "Private client Alice Jones", "Hidden balance"].enumerated() {
+          (line as NSString).draw(
+            at: CGPoint(x: 210 - offset.x, y: CGFloat(354 - i * 100) - offset.y),
+            withAttributes: [.font: NSFont.systemFont(ofSize: 38, weight: .bold),
+                             .foregroundColor: NSColor.black])
+        }
+        return true
+      }
+    }
+    canvas.source = page(bounds.size, offset: .zero)
+    canvas.recent = [page(CGSize(width: 800, height: 320), offset: CGPoint(x: 100, y: 120))]
+    func mouse(_ x: Int, _ y: Int, to end: CGPoint? = nil) {
+      let start = CGPoint(x: x, y: y)
+      for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+        let event = NSEvent.mouseEvent(
+          with: type, location: type == .leftMouseDown ? start : end ?? start,
+          modifierFlags: [], timestamp: 1, windowNumber: panel.windowNumber, context: nil,
+          eventNumber: 0, clickCount: 1, pressure: 1)!
+        if type == .leftMouseDown { canvas.mouseDown(with: event) } else { canvas.mouseUp(with: event) }
+      }
+    }
+    func key(_ code: UInt16, _ text: String = "", _ flags: NSEvent.ModifierFlags = []) {
+      canvas.keyDown(with: NSEvent.keyEvent(
+        with: .keyDown, location: .zero, modifierFlags: flags, timestamp: 1,
+        windowNumber: panel.windowNumber, context: nil, characters: text,
+        charactersIgnoringModifiers: text, isARepeat: false, keyCode: code)!)
+    }
+    var result: CaptureEditor.Result?
+    canvas.complete = { result = $0 }
+    let board = NSPasteboard.withUniqueName()
+    defer { board.releaseGlobally() }
+    canvas.copyBoard = board
+    func click(_ action: CaptureEditor.Action) {
+      let r = canvas.button(action)
+      precondition(!r.isEmpty && canvas.bounds.contains(r))
+      mouse(Int(r.midX), Int(r.midY))
+    }
+    func preview(_ name: String) {
+      guard CommandLine.arguments.contains("--preview") else { return }
+      canvas.layoutSubtreeIfNeeded()
+      let rep = canvas.bitmapImageRepForCachingDisplay(in: bounds)!
+      canvas.cacheDisplay(in: bounds, to: rep)
+      try! rep.representation(using: .png, properties: [:])!.write(
+        to: URL(fileURLWithPath: ".build/\(name).png"))
+    }
+    func pixels() -> Data {
+      result = nil
+      key(36, "\r")
+      guard case .finish(let output, .copy) = result,
+        let bitmap = output.representations.first as? NSBitmapImageRep
+      else { fatalError("Missing annotated image") }
+      return Data(bytes: bitmap.bitmapData!, count: bitmap.bytesPerRow * bitmap.pixelsHigh)
+    }
+    key(31, "o", [.command, .shift])
+    precondition(CaptureOCRView.current(in: canvas) == nil)
+    mouse(100, 440, to: CGPoint(x: 900, y: 120))
+    precondition(canvas.button(.ocr).isEmpty && canvas.button(.scroll).isEmpty)
+    preview("CaptureToolbar")
+    click(.tools)
+    preview("CaptureTools")
+    key(53)
+    precondition(!canvas.toolsOpen && result == nil)
+    click(.tools)
+    mouse(130, 350)
+    precondition(!canvas.toolsOpen && result == nil)
+    click(.tools)
+    key(125)
+    key(125)
+    key(36, "\r", .command)
+    guard case .finish(_, .shelf) = result else { fatalError("⌘↩ must not translate") }
+    precondition(!canvas.toolsOpen && sent == nil)
+    result = nil
+    var scrollRegion: CGRect?
+    canvas.startScroll = { scrollRegion = $0 }
+    click(.tools)
+    click(.scroll)
+    let scrollLimit = Date(timeIntervalSinceNow: 2)
+    while scrollRegion == nil && Date() < scrollLimit {
+      RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.02))
+    }
+    precondition(scrollRegion == CGRect(x: 100, y: 120, width: 800, height: 320))
+    precondition(!canvas.toolsOpen && sent == nil && canvas.refineScroll)
+    scrollRegion = nil
+    click(.tools)
+    key(126)
+    key(36, "\r", .option)
+    let exactLimit = Date(timeIntervalSinceNow: 2)
+    while scrollRegion == nil && Date() < exactLimit {
+      RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.02))
+    }
+    precondition(scrollRegion != nil && !canvas.refineScroll)
+    let window = CGRect(x: 100, y: 120, width: 800, height: 320)
+    let left = CGRect(x: 100, y: 120, width: 540, height: 320)
+    let right = CGRect(x: 640, y: 140, width: 260, height: 280)
+    canvas.windows = [window, bounds]
+    canvas.scrollAt = { point, _ in left.contains(point) ? left : right }
+    func pointAtRightPane() {
+      canvas.mouseMoved(with: NSEvent.mouseEvent(
+        with: .mouseMoved, location: CGPoint(x: 780, y: 270), modifierFlags: [], timestamp: 1,
+        windowNumber: panel.windowNumber, context: nil, eventNumber: 0, clickCount: 0, pressure: 0)!)
+    }
+    for manual in [false, true] {
+      canvas.clearSelection()
+      scrollRegion = nil
+      if manual { mouse(120, 400, to: CGPoint(x: 860, y: 130)) } else { mouse(200, 300) }
+      pointAtRightPane()
+      key(37, "l")
+      waitFor { scrollRegion != nil }
+      let drawn = CGRect(x: 120, y: 130, width: 740, height: 270)
+      precondition(scrollRegion == (manual ? drawn.intersection(right) : right))
+      precondition(canvas.detectedScroll && canvas.scrollPoint == CGPoint(x: 780, y: 270))
+    }
+    canvas.clearSelection()
+    scrollRegion = nil
+    mouse(780, 270)
+    click(.tools)
+    click(.scroll)
+    waitFor { scrollRegion != nil }
+    precondition(scrollRegion == right && canvas.scrollPoint == CGPoint(x: 780, y: 270))
+    canvas.clearSelection()
+    scrollRegion = nil
+    canvas.scrollAt = { point, _ in left.contains(point) ? left : nil }
+    mouse(780, 270)
+    key(37, "l")
+    waitFor { scrollRegion != nil }
+    precondition(!canvas.detectedScroll && scrollRegion == window)
+    precondition(canvas.scrollPoint == CGPoint(x: 780, y: 270))
+    canvas.windows = []
+    canvas.scrollAt = nil
+    canvas.startScroll = nil
+    print("PASS · L follows the pointer, menu preserves the click, and a missed hit cannot switch panes")
+    print("PASS · grouped screenshot tools, dismissal without editing and long capture routing")
+    for replay in [false, true] {
+      canvas.clearSelection()
+      if replay { key(43, ",") } else { mouse(100, 440, to: CGPoint(x: 900, y: 120)) }
+      mouse(490, 95)
+      click(.tools)
+      key(53)
+      mouse(160, 230, to: CGPoint(x: 840, y: 320))
+      let filled = pixels()
+      mouse(618, 95)
+      // A narrow mosaic leaves legible letters. Exclude the entire intersecting OCR line.
+      mouse(250, 140, to: CGPoint(x: 253, y: 210))
+      mouse(618, 95)
+      let both = pixels()
+      precondition(both != filled)
+      guard case .finish(let output, .copy) = result,
+        let image = output.cgImage(forProposedRect: nil, context: nil, hints: nil)
+      else { fatalError("Missing export") }
+      let exported = try! CaptureLine.read(image).map(\.text).joined().lowercased()
+      precondition(exported.contains("public") && exported.contains("balance") && !exported.contains("private"))
+      if replay {
+        for _ in 0..<30 { key(124) }
+        precondition(pixels() == both)
+        key(6, "z", .command)
+        precondition(pixels() == filled)
+        for _ in 0..<30 { key(123) }
+        key(6, "z", [.command, .shift])
+        precondition(pixels() == both)
+      }
+      sent = nil
+      let generation = board.changeCount
+      result = nil
+      click(.tools)
+      click(.scroll)
+      precondition(canvas.toolsOpen, "Long capture must be disabled on marked or replayed crops")
+      if replay {
+        key(125)
+        key(36)
+      } else {
+        click(.ocr)
+      }
+      guard let ocr = CaptureOCRView.current(in: canvas) else { fatalError("missing OCR card") }
+      let readLimit = Date(timeIntervalSinceNow: 60)
+      while ocr.isReading && Date() < readLimit {
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.02))
+      }
+      precondition(!canvas.toolsOpen && ocr.recognizedText.lowercased() == "public notice")
+      precondition(sent == nil && board.changeCount == generation && result == nil)
+      if !replay { preview("CaptureOCR") }
+      key(8, "c", .command)
+      precondition(board.string(forType: .string)?.lowercased() == "public notice")
+      precondition(board.types?.contains(.init("org.nspasteboard.TransientType")) == true)
+      if !replay {
+        let source = panel.firstResponder as! NSTextView
+        let all = NSRange(location: 0, length: source.string.utf16.count)
+        source.insertText("Edited notice", replacementRange: all)
+        precondition(ocr.recognizedText == "Edited notice" && sent == nil)
+        let lastCopy = board.changeCount
+        button("AI 翻译", in: ocr).performClick(nil)
+        waitFor { !ocr.isTranslating }
+        precondition(CaptureOCRView.current(in: canvas) === ocr && sent == ["Edited notice"])
+        precondition(ocr.translatedText == "修改后的通知" && board.changeCount == lastCopy)
+        let translated = panel.firstResponder as! NSTextView
+        precondition(translated !== source && translated.isEditable)
+        translated.insertText("新通知", replacementRange: NSRange(location: 0, length: 6))
+        key(6, "z", .command)
+        precondition(ocr.translatedText == "修改后的通知" && ocr.recognizedText == "Edited notice")
+        key(6, "z", [.command, .shift])
+        precondition(ocr.translatedText == "新通知")
+        translated.setSelectedRange(NSRange(location: 1, length: 2))
+        key(7, "x", .command)
+        precondition(board.string(forType: .string) == "通知" && ocr.translatedText == "新")
+        precondition(board.types?.contains(.init("org.nspasteboard.TransientType")) == true)
+        key(9, "v", .command)
+        precondition(ocr.translatedText == "新通知")
+        key(8, "c", .command)
+        precondition(board.string(forType: .string) == "新通知")
+        button("复制", in: source.enclosingScrollView!.superview!).performClick(nil)
+        precondition(board.string(forType: .string) == "Edited notice")
+        translated.setSelectedRange(NSRange(location: 0, length: 1))
+        button("复制", in: translated.enclosingScrollView!.superview!).performClick(nil)
+        precondition(board.string(forType: .string) == "新")
+        let apply = button("应用到截图", in: ocr)
+        precondition(apply.isEnabled)
+        panel.makeFirstResponder(source)
+        source.insertText(" now", replacementRange: NSRange(location: 13, length: 0))
+        precondition(!apply.isEnabled && ocr.translatedText == "新通知")
+        holdAnswer = true
+        button("重新翻译", in: ocr).performClick(nil)
+        waitFor { pending != nil }
+        precondition(sent == ["Edited notice now"])
+        source.insertText("!", replacementRange: NSRange(location: 17, length: 0))
+        pending!.resume(returning: ["过期结果"])
+        pending = nil
+        holdAnswer = false
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+        precondition(!ocr.isTranslating && ocr.translatedText == "新通知" && !apply.isEnabled)
+        failAnswer = true
+        button("重新翻译", in: ocr).performClick(nil)
+        waitFor { !ocr.isTranslating }
+        precondition(ocr.recognizedText == "Edited notice now!" && ocr.translatedText == "新通知")
+        failAnswer = false
+        source.insertText("\n\nEdited notice", replacementRange: NSRange(location: 18, length: 0))
+        button("重新翻译", in: ocr).performClick(nil)
+        waitFor { !ocr.isTranslating }
+        precondition(sent == ["Edited notice now!", "Edited notice"])
+        precondition(ocr.translatedText == "公共通知\n\n修改后的通知" && !apply.isEnabled)
+        sent = nil
+        print("PASS · shared dialog uses edited source, isolated undo, transient cut/copy and rejects stale answers")
+      }
+      key(53)
+      precondition(CaptureOCRView.current(in: canvas) == nil && ocr.recognizedText.isEmpty && ocr.translatedText.isEmpty)
+      precondition(sent == nil && result == nil && pixels() == both)
+      let lastCopy = board.changeCount
+      click(.tools)
+      click(.translate)
+      let dialog = CaptureOCRView.current(in: canvas)!
+      waitFor { !dialog.isReading && !dialog.isTranslating }
+      precondition(dialog.translatedText == "公共通知" && board.changeCount == lastCopy)
+      precondition(sent?.map { $0.lowercased() } == ["public notice"],
+                   "Unexpected translation input \(String(describing: sent))")
+      if !replay { preview("CaptureTranslation") }
+      let translated = panel.firstResponder as! NSTextView
+      let apply = button("应用到截图", in: dialog)
+      translated.insertText("第一行\n第二行", replacementRange: NSRange(location: 0, length: 4))
+      precondition(!apply.isEnabled, "Do not silently discard extra rows when applying")
+      translated.insertText("公告", replacementRange: NSRange(location: 0, length: 7))
+      precondition(apply.isEnabled)
+      apply.performClick(nil)
+      precondition(CaptureOCRView.current(in: canvas) == nil && pixels() != both)
+      key(6, "z", .command)
+      precondition(pixels() == both, "Applying the edited translation must be a single undo step")
+      if replay {
+        // Reopening flattens the marks. OCR and translation must still exclude
+        // the *readable* text that intersects the old narrow mosaic.
+        let editor = CaptureEditor()
+        editor.remember(output)
+        canvas.clearSelection()
+        canvas.recent = editor.recent
+        key(43, ",")
+        sent = nil
+        click(.tools)
+        click(.translate)
+        let limit = Date(timeIntervalSinceNow: 12)
+        while sent == nil && Date() < limit {
+          RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.02))
+        }
+        precondition(sent?.map { $0.lowercased() } == ["public notice"],
+                     "Replay included a masked line \(String(describing: sent))")
+        try! checkFilePin(output)
+        print("PASS · flattened recent screenshots preserve intersecting OCR exclusions")
+      }
+    }
+    let available = CaptureOCRView.translationProvider
+    CaptureOCRView.translationProvider = { nil }
+    let offline = CaptureCanvas(frame: bounds)
+    panel.contentView = offline
+    offline.editPin(canvas.recent[0], in: CGRect(x: 40, y: 25, width: 800, height: 320))
+    func offlineClick(_ action: CaptureEditor.Action) {
+      let rect = offline.button(action)
+      precondition(!rect.isEmpty && bounds.contains(rect))
+      offline.mouseDown(with: NSEvent.mouseEvent(
+        with: .leftMouseDown, location: CGPoint(x: rect.midX, y: rect.midY),
+        modifierFlags: [], timestamp: 1, windowNumber: panel.windowNumber, context: nil,
+        eventNumber: 0, clickCount: 1, pressure: 1)!)
+    }
+    offlineClick(.tools)
+    offlineClick(.translate)
+    precondition(offline.toolsOpen)
+    offlineClick(.tools)
+    CaptureOCRView.translationProvider = available
+    offlineClick(.tools)
+    offlineClick(.translate)
+    precondition(!offline.toolsOpen, "Reopening must refresh translation availability")
+    CaptureOCRView.current(in: offline)!.dismiss()
+    CaptureOCRView.translationProvider = { nil }
+    offlineClick(.tools)
+    offlineClick(.translate)
+    precondition(offline.toolsOpen)
+    let shortcut = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [.command, .shift],
+      timestamp: 1, windowNumber: panel.windowNumber, context: nil, characters: "O",
+      charactersIgnoringModifiers: "O", isARepeat: false, keyCode: 31)!
+    precondition(offline.performKeyEquivalent(with: shortcut))
+    guard let reading = CaptureOCRView.current(in: offline) else { fatalError("offline OCR shortcut") }
+    precondition(!offline.toolsOpen && reading.isReading)
+    offline.clearSelection()
+    precondition(!reading.isReading && reading.recognizedText.isEmpty && reading.superview == nil)
+    print("PASS · local OCR respects redactions, explicit copy, Esc, offline shortcut and cancellation")
+    print("PASS · translation excludes covered and mosaicked lines, replay moves preserve undo/redo pixels")
+  }
+
+  @MainActor static func main() {
+    checkScrollViewports()
+    _ = NSApplication.shared
+    checkRedactions()
+    let bounds = CGRect(x: 0, y: 0, width: 1000, height: 560)
+    let panel = TestPanel(
+      contentRect: bounds, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered,
+      defer: false)
+    let canvas = CaptureCanvas(frame: bounds)
+    panel.contentView = canvas
+    canvas.source = NSImage(size: bounds.size, flipped: false) { rect in
+      NSColor.white.setFill()
+      rect.fill()
+      NSColor.black.setFill()
+      CGRect(x: 200, y: 200, width: 150, height: 150).fill()
+      return true
+    }
+    let probe = canvas.source.cgImage(forProposedRect:nil, context:nil, hints:nil)!
+    func surface(_ rect: CGRect, sharing: Int) -> [String: Any] {
+      [kCGWindowBounds as String: rect.dictionaryRepresentation,
+       kCGWindowSharingState as String: sharing, kCGWindowLayer as String: 0]
+    }
+    let screen = CGRect(x: -1000, y: 40, width: 1000, height: 560)
+    let protected = surface(CGRect(x: -990, y: 60, width: 300, height: 200), sharing: 0)
+    let front = surface(CGRect(x: -950, y: 100, width: 60, height: 60), sharing: 1)
+    let hidden = CapturePrivacy.visibleBlocks([front, protected], display: screen)
+    precondition(hidden.reduce(0) { $0 + $1.width * $1.height } == 56400)
+    precondition(CapturePrivacy.visibleBlocks([surface(screen, sharing: 1), protected], display: screen).isEmpty)
+    let safe = try! CapturePrivacy.masked(probe, size: bounds.size, blocks: hidden)
+    let bitmapSafe = NSBitmapImageRep(cgImage: safe)
+    let ratio = CGFloat(safe.width) / bounds.width
+    func brightness(_ x: Int, _ y: Int) -> CGFloat {
+      bitmapSafe.colorAt(x: Int(CGFloat(x)*ratio), y: Int(CGFloat(y)*ratio))!.usingColorSpace(.deviceRGB)!.redComponent
+    }
+    precondition(brightness(20, 30) < 0.3 && brightness(70, 80) > 0.9 && brightness(20, 400) > 0.9)
+    print("PASS · non-shareable surfaces masked below foreground windows on secondary displays")
+    let dark = CaptureCanvas.translationBackground(probe,box:CGRect(x:0.22,y:0.4,width:0.08,height:0.15))
+    let light = CaptureCanvas.translationBackground(probe,box:CGRect(x:0.65,y:0.4,width:0.08,height:0.15))
+    precondition(dark.redComponent < 0.05 && light.redComponent > 0.95)
+    func mouse(_ type: NSEvent.EventType, _ x: Int, _ y: Int) {
+      let e = NSEvent.mouseEvent(
+        with: type, location: CGPoint(x: x, y: y), modifierFlags: [], timestamp: 1,
+        windowNumber: panel.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!
+      switch type {
+      case .leftMouseDown: canvas.mouseDown(with: e)
+      case .leftMouseUp: canvas.mouseUp(with: e)
+      default: canvas.mouseDragged(with: e)
+      }
+    }
+    func click(_ x: Int) {
+      mouse(.leftMouseDown, x, 100)
+      mouse(.leftMouseUp, x, 100)
+    }
+    var result: CaptureEditor.Result?
+    canvas.complete = { result = $0 }
+    mouse(.leftMouseDown, 910, 124)
+    mouse(.leftMouseDragged, 100, 460)
+    mouse(.leftMouseUp, 100, 460)
+    precondition(result == nil)
+    let preview = canvas.bitmapImageRepForCachingDisplay(in: bounds)!
+    canvas.cacheDisplay(in: bounds, to: preview)
+    if CommandLine.arguments.contains("--preview") {
+      try! preview.representation(using: .png, properties: [:])!.write(
+        to: URL(fileURLWithPath: ".build/CaptureEditorPreview.png"))
+    }
+    let scale = Int(panel.backingScaleFactor)
+    // The selection stays bright and the rest of the screen dims.
+    precondition(preview.colorAt(x: 400 * scale, y: 200 * scale)!.redComponent > 0.95)
+    precondition(preview.colorAt(x: 20 * scale, y: 200 * scale)!.redComponent < 0.6)
+    click(531)  // arrow
+    mouse(.leftMouseDown, 150, 200)
+    mouse(.leftMouseUp, 400, 350)
+    func checkCopy(annotated: Bool) {
+      result = nil
+      click(896)
+      guard case .finish(let image, .copy) = result else { fatalError("Expected copy") }
+      precondition(image.size == NSSize(width: 810, height: 336))
+      let rep = image.representations[0] as! NSBitmapImageRep
+      precondition(rep.pixelsWide == 810 * scale && rep.pixelsHigh == 336 * scale)
+      let center = rep.colorAt(x: 175 * scale, y: 185 * scale)!
+      precondition(annotated ? center.redComponent > 0.7 : center.redComponent < 0.1)
+      let corner = rep.colorAt(x: 0, y: 0)!
+      precondition(corner.redComponent > 0.95 && corner.greenComponent > 0.95)
+    }
+    checkCopy(annotated: true)
+    click(729)  // undo
+    checkCopy(annotated: false)
+    click(760)  // redo
+    checkCopy(annotated: true)
+    mouse(.leftMouseDown, 100, 460)
+    mouse(.leftMouseUp, 110, 440)
+    click(864)
+    guard case .finish(let resized, .save) = result else { fatalError("Expected save") }
+    precondition(resized.size == NSSize(width: 800, height: 316))
+    canvas.clearSelection()
+    result = nil
+    canvas.pinOnReturn = true
+    mouse(.leftMouseDown, 30, 30)
+    mouse(.leftMouseUp, 130, 90)
+    precondition(result == nil, "Selecting a pin must leave the toolbar open")
+    key(36, "\r")
+    guard case .finish(let pinned, .pin) = result else { fatalError("Expected pin") }
+    precondition(pinned.size == NSSize(width: 100, height: 60))
+    canvas.clearSelection()
+    result = nil
+    key(0, "a", .command)
+    precondition(result == nil)
+    key(17, "t", .command)
+    guard case .finish(let allPinned, .pin) = result else { fatalError("pin full screen") }
+    precondition(allPinned.size == bounds.size)
+    canvas.clearSelection()
+    result = nil
+    canvas.windows = [CGRect(x: 100, y: 124, width: 810, height: 336)]
+    canvas.mouseMoved(
+      with: NSEvent.mouseEvent(
+        with: .mouseMoved, location: CGPoint(x: 200, y: 200), modifierFlags: [], timestamp: 1,
+        windowNumber: panel.windowNumber, context: nil, eventNumber: 0, clickCount: 0, pressure: 0)!
+    )
+    key(49, " ")
+    precondition(result == nil)
+    click(531)
+    mouse(.leftMouseDown, 150, 200)
+    mouse(.leftMouseUp, 400, 350)
+    precondition(result == nil)
+    click(832)
+    guard case .finish(let markedPin, .pin) = result else { fatalError("pin toolbar") }
+    precondition(markedPin.size == NSSize(width: 810, height: 336))
+    canvas.windows = []
+    canvas.pinOnReturn = false
+    print("PASS · pin selection waits for toolbar, annotation, pin button, Return and Command-T")
+    func select() {
+      canvas.clearSelection()
+      result = nil
+      mouse(.leftMouseDown, 100, 460)
+      mouse(.leftMouseUp, 910, 124)
+    }
+    func output() -> NSBitmapImageRep {
+      click(894)
+      guard case .finish(let image, .copy) = result else { fatalError("copy") }
+      return image.representations[0] as! NSBitmapImageRep
+    }
+    func sample(_ image: NSBitmapImageRep, _ x: Int, _ y: Int) -> NSColor {
+      image.colorAt(x: (x - 100) * scale, y: (460 - y) * scale)!.usingColorSpace(.sRGB)!
+    }
+    func stroke(_ button: Int) {
+      click(button)
+      mouse(.leftMouseDown, 150, 200)
+      mouse(.leftMouseDragged, 275, 275)
+      mouse(.leftMouseUp, 400, 350)
+    }
+    func key(_ code: UInt16, _ value: String, _ flags: NSEvent.ModifierFlags = []) {
+      canvas.keyDown(
+        with: NSEvent.keyEvent(
+          with: .keyDown, location: .zero, modifierFlags: flags,
+          timestamp: 1, windowNumber: panel.windowNumber, context: nil, characters: value,
+          charactersIgnoringModifiers: value, isARepeat: false, keyCode: code)!)
+    }
+    select()
+    stroke(500)
+    let rectangle = output()
+    precondition(sample(rectangle, 150, 275).greenComponent < 0.65)
+    precondition(sample(rectangle, 275, 275).redComponent < 0.1)
+    select()
+    stroke(564)
+    precondition(sample(output(), 275, 275).redComponent > 0.8)
+    click(692)
+    mouse(.leftMouseDown, 275, 275)
+    mouse(.leftMouseUp, 275, 275)
+    precondition(sample(output(), 275, 275).redComponent < 0.1)
+    select()
+    stroke(596)
+    let highlight = sample(output(), 275, 275)
+    precondition(highlight.redComponent > 0.2 && highlight.redComponent < 0.8)
+    select()
+    stroke(628)
+    let mosaic = output()
+    precondition(
+      (194...207).contains { x in
+        let c = sample(mosaic, x, 270).redComponent
+        return c > 0.01 && c < 0.99
+      }, "Mosaic should mix the black and white boundary")
+    select()
+    click(660)
+    mouse(.leftMouseDown, 260, 275)
+    guard let input = canvas.subviews.first as? NSTextView else { fatalError("text input") }
+    let editor = input
+    let emptyWidth = input.frame.width
+    editor.insertText("ABC中文", replacementRange: NSRange(location: NSNotFound, length: 0))
+    precondition(editor.string == "ABC中文" && editor.frame.width > emptyWidth)
+    let singleHeight = editor.frame.height
+    let firstLine = editor.frame
+    let edgeX = Int(firstLine.midX)
+    let edgeY = Int(firstLine.maxY) + 6
+    mouse(.leftMouseDown, edgeX, edgeY)
+    mouse(.leftMouseUp, edgeX + 46, edgeY - 27)
+    precondition(
+      editor.frame == firstLine.offsetBy(dx: 46, dy: -27) && panel.firstResponder === editor)
+    mouse(.leftMouseDown, edgeX + 46, edgeY - 27)
+    mouse(.leftMouseUp, edgeX, edgeY)
+    precondition(editor.frame == firstLine)
+    func inputKey(_ code: UInt16, _ chars: String) {
+      panel.sendEvent(
+        NSEvent.keyEvent(
+          with: .keyDown, location: .zero, modifierFlags: [], timestamp: 1,
+          windowNumber: panel.windowNumber, context: nil, characters: chars,
+          charactersIgnoringModifiers: chars, isARepeat: false, keyCode: code)!)
+    }
+    inputKey(36, "\r")
+    precondition(input.string == "ABC中文\n" && input.frame.height > singleHeight)
+    precondition(editor.frame.minX == firstLine.minX && editor.frame.width == firstLine.width)
+    editor.insertText("第二行", replacementRange: NSRange(location: NSNotFound, length: 0))
+    precondition(editor.string == "ABC中文\n第二行")
+    inputKey(53, "\u{1b}")
+    precondition(input.superview == nil && panel.firstResponder === canvas)
+    let multiline = output()
+    precondition(
+      (260...303).contains { x in
+        (248...263).contains { y in sample(multiline, x, y).redComponent > 0.6 }
+      })
+    select()
+    click(660)
+    mouse(.leftMouseDown, 260, 275)
+    let single = canvas.subviews.first as! NSTextView
+    single.insertText("ABC中文", replacementRange: NSRange(location: NSNotFound, length: 0))
+    inputKey(53, "\u{1b}")
+    let textKnob = CGPoint(x: single.frame.midX, y: single.frame.maxY + 20)
+    let text = output()
+    precondition(
+      sample(text, Int(textKnob.x), Int(textKnob.y)).blueComponent < 0.1,
+      "Handle leaked into output")
+    precondition(
+      (260...300).contains { x in
+        (264...285).contains { y in sample(text, x, y).redComponent > 0.6 }
+      })
+    // Restore active text handles with a click, rotate and delete.
+    mouse(.leftMouseDown, 265, 272)
+    mouse(.leftMouseUp, 265, 272)
+    mouse(.leftMouseDown, Int(textKnob.x), Int(textKnob.y))
+    mouse(.leftMouseUp, 320, 274)
+    key(51, "")
+    let deleted = output()
+    precondition((260...300).allSatisfy { x in sample(deleted, x, 274).redComponent < 0.1 })
+    select()
+    click(660)
+    mouse(.leftMouseDown, 420, 275)
+    let ime = canvas.subviews.first as! NSTextView
+    let current = NSRange(location: NSNotFound, length: 0)
+    for (prefix, dx) in [("我", 24), ("你好", 39), ("你好世界", 68), ("你好世界\n", 9)] {
+      ime.string = prefix
+      ime.setSelectedRange(NSRange(location: (prefix as NSString).length, length: 0))
+      ime.setMarkedText(
+        "ni", selectedRange: NSRange(location: 2, length: 0), replacementRange: current)
+      let screen = panel.convertToScreen(ime.convert(ime.bounds, to: nil))
+      let anchor = ime.firstRect(forCharacterRange: ime.markedRange(), actualRange: nil)
+      precondition(
+        anchor.minX == screen.minX.rounded() + CGFloat(dx),
+        "Unexpected anchor for \(prefix): \(anchor) vs \(screen)")
+      ime.unmarkText()
+    }
+    ime.string = ""
+    ime.setMarkedText(
+      "nihao", selectedRange: NSRange(location: 5, length: 0), replacementRange: current)
+    precondition(ime.hasMarkedText())
+    let anchor = ime.firstRect(forCharacterRange: NSRange(location: 0, length: 1), actualRange: nil)
+    let screenFrame = panel.convertToScreen(ime.convert(ime.bounds, to: nil))
+    precondition(anchor.minX == screenFrame.minX.rounded() + 9)
+    precondition(anchor.minY == screenFrame.maxY - 20)
+    precondition(ime.firstRect(forCharacterRange: ime.markedRange(), actualRange: nil) == anchor)
+    let original = ime.frame
+    precondition(original.width > 25, "Pinyin should expand before candidate selection")
+    let handleX = Int(original.maxX + 7)
+    let handleY = Int(original.minY - 7)
+    mouse(.leftMouseDown, handleX, handleY)
+    mouse(.leftMouseUp, handleX + 25, handleY - 10)
+    precondition(ime.hasMarkedText() && panel.firstResponder === ime)
+    precondition(ime.frame.width > original.width && abs(ime.frame.midX - original.midX) < 1)
+    ime.insertText("你好", replacementRange: current)
+    precondition(ime.string == "你好" && !ime.hasMarkedText())
+    ime.insertText("！", replacementRange: current)
+    precondition(ime.string == "你好！")
+    let fontAfter = ime.textStorage!.attribute(.font, at: 2, effectiveRange: nil) as! NSFont
+    precondition(fontAfter.pointSize > 14)
+    inputKey(53, "\u{1b}")
+    print("PASS · marked text, centered resize, candidate replacement and continued editing")
+    select()
+    click(830)
+    guard case .finish(_, .pin) = result else { fatalError("pin") }
+    click(798)
+    guard case .cancel = result else { fatalError("cancel") }
+    select()
+    key(36, "\r", .command)
+    guard case .finish(_, .shelf) = result else { fatalError("shelf") }
+    key(1, "s", [.shift, .command])
+    guard case .finish(_, .quickSave) = result else { fatalError("quick save") }
+    key(124, "", .control)
+    precondition(output().pixelsWide == 810 * scale + 1)
+    key(124, "", .shift)
+    precondition(output().pixelsWide == 810 * scale)
+    canvas.clearSelection()
+    canvas.windows = [CGRect(x: 50, y: 50, width: 320, height: 180)]
+    canvas.controlAt = { p, _ in
+      p.x < 100
+        ? CGRect(x: 70, y: 55, width: 180, height: 125)
+        : CGRect(x: 100, y: 75, width: 80, height: 22)
+    }
+    func inspect(_ flags: NSEvent.ModifierFlags, x: Int = 120) {
+      canvas.flagsChanged(
+        with: NSEvent.keyEvent(
+          with: .flagsChanged, location: CGPoint(x: x, y: 90), modifierFlags: flags, timestamp: 1,
+          windowNumber: panel.windowNumber, context: nil, characters: "",
+          charactersIgnoringModifiers: "", isARepeat: false, keyCode: 59)!)
+      RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+    }
+    inspect(.control, x: 85)
+    inspect(.control)
+    mouse(.leftMouseDown, 120, 90)
+    mouse(.leftMouseUp, 120, 90)
+    key(36, "\r")
+    guard case .finish(let controlImage, .copy) = result else { fatalError("control") }
+    precondition(controlImage.size == NSSize(width: 80, height: 22))
+    canvas.clearSelection()
+    inspect([])
+    mouse(.leftMouseDown, 120, 90)
+    mouse(.leftMouseUp, 120, 90)
+    key(36, "\r")
+    guard case .finish(let snapped, .copy) = result else { fatalError("snap") }
+    precondition(snapped.size == NSSize(width: 320, height: 180))
+    canvas.clearSelection()
+    canvas.recent = [snapped]
+    key(43, ",")
+    key(36, "\r")
+    guard case .finish(let replay, .copy) = result else { fatalError("history") }
+    precondition(replay === snapped)
+    key(47, ".")
+    select()
+    click(532)
+    key(48, "\t")
+    mouse(.leftMouseDown, 150, 200)
+    mouse(.leftMouseUp, 150, 200)
+    mouse(.leftMouseDown, 400, 350)
+    mouse(.leftMouseUp, 400, 350)
+    precondition(sample(output(), 275, 275).redComponent > 0.7)
+    if CommandLine.arguments.contains("--preview") {
+      let strip = NSImage(size: NSSize(width: 550, height: 7 * 82))
+      strip.lockFocus()
+      for i in 0..<7 {
+        select()
+        click(500 + 32 * i)
+        let rect = CGRect(x: 462, y: 40, width: 550, height: 82)
+        let rep = canvas.bitmapImageRepForCachingDisplay(in: rect)!
+        canvas.cacheDisplay(in: rect, to: rep)
+        rep.draw(in: CGRect(x: 0, y: (6 - i) * 82, width: 550, height: 82))
+      }
+      strip.unlockFocus()
+      let data = NSBitmapImageRep(data: strip.tiffRepresentation!)!.representation(
+        using: .png, properties: [:])!
+      try! data.write(to: URL(fileURLWithPath: ".build/Toolbars.png"))
+    }
+    select()
+    click(500)
+    func option(_ x: Int) {
+      mouse(.leftMouseDown, x, 63)
+      mouse(.leftMouseUp, x, 63)
+    }
+    option(532)  // fill
+    option(601)  // ellipse
+    mouse(.leftMouseDown, 150, 200)
+    mouse(.leftMouseUp, 400, 350)
+    let solid = output()
+    precondition(sample(solid, 275, 275).redComponent > 0.8)
+    precondition(sample(solid, 155, 201).greenComponent > 0.9)
+    click(692)
+    mouse(.leftMouseDown, 260, 245)
+    mouse(.leftMouseUp, 290, 315)
+    let partlyErased = output()
+    precondition(sample(partlyErased, 275, 275).redComponent < 0.1)
+    precondition(sample(partlyErased, 315, 275).redComponent > 0.8)
+    click(729)
+    precondition(sample(output(), 275, 275).redComponent > 0.8)
+    click(760)
+    precondition(sample(output(), 275, 275).redComponent < 0.1)
+    // A rotated eraser restores the original pixels inside the rotated mask only.
+    select()
+    click(500)
+    mouse(.leftMouseDown, 150, 200)
+    mouse(.leftMouseUp, 400, 350)
+    click(692)
+    mouse(.leftMouseDown, 260, 245)
+    mouse(.leftMouseUp, 290, 315)
+    mouse(.leftMouseDown, 275, 331)
+    mouse(.leftMouseDragged, 331, 280)
+    mouse(.leftMouseUp, 331, 280)
+    let rotated = output()
+    precondition(sample(rotated, 303, 280).redComponent < 0.1)
+    precondition(sample(rotated, 275, 305).redComponent > 0.8)
+    select()
+    key(124, "", .command)
+    precondition(output().pixelsWide == 810 * scale + 1)
+    key(0, "a", .command)
+    key(36, "\r")
+    guard case .finish(let full, .copy) = result else { fatalError("full display") }
+    precondition(full.size == bounds.size)
+    select()
+    click(628)
+    option(645)
+    precondition(canvas.options.mosaicSize == 24)
+    option(568)
+    precondition(canvas.options.smooth && canvas.options.blurSize == 6)
+    option(592)
+    precondition(canvas.options.blurSize == 3)
+    option(620)
+    let blurStrength = canvas.options.blurSize
+    option(568)
+    precondition(!canvas.options.smooth && canvas.options.mosaicSize == 24)
+    option(568)
+    precondition(canvas.options.blurSize == blurStrength)
+    mouse(.leftMouseDown, 150, 225)
+    mouse(.leftMouseUp, 290, 330)
+    let blurred = output()
+    let gray = sample(blurred, 200, 270).redComponent
+    precondition(gray > 0.1 && gray < 0.95)
+    precondition(sample(blurred, 200, 210).redComponent < 0.1)
+    let other = CaptureCanvas(frame: bounds)
+    other.apply(canvas.options)
+    precondition(other.options.blurSize == blurStrength && other.options.smooth)
+    var rendered = Set<Data>()
+    for style in CaptureCanvas.LineStyle.allCases {
+      select()
+      var options = canvas.options
+      options.style = style
+      canvas.apply(options)
+      stroke(532)
+      let data = output().representation(using: .png, properties: [:])!
+      precondition(rendered.insert(data).inserted, "Duplicate arrow drawing")
+    }
+    select()
+    click(532)
+    option(606)
+    precondition(canvas.options.style == .line)
+    key(48, "\t")
+    precondition(canvas.options.style == canvas.options.lastArrow)
+    select()
+    click(660)
+    if !canvas.options.bold { option(490) }
+    option(520)
+    option(555)
+    precondition(canvas.options.bold && canvas.options.italic && canvas.options.outlined)
+    print(
+      "PASS · rotated eraser, full display, keyboard adjustment, independent blur and mosaic, four line styles, text options"
+    )
+    let pins = PinnedPictures()
+    let board = NSPasteboard.withUniqueName()
+    defer { board.releaseGlobally() }
+    board.setString("#22AAFF", forType: .string)
+    guard let color = PinnedPictures.clipboardImage(board) else { fatalError("swatch") }
+    precondition(color.size.height > 100)
+    board.clearContents()
+    board.setString("Example", forType: .string)
+    precondition(PinnedPictures.clipboardImage(board)!.size.height < color.size.height)
+    precondition(pins.pin(snapped))
+    let pin = pins.windows[0]
+    func pinKey(_ character: String, flags: NSEvent.ModifierFlags = [], code: UInt16 = 0) {
+      pin.sendEvent(
+        NSEvent.keyEvent(
+          with: .keyDown, location: .zero, modifierFlags: flags, timestamp: 1,
+          windowNumber: pin.windowNumber, context: nil, characters: character,
+          charactersIgnoringModifiers: character,
+          isARepeat: false, keyCode: code)!)
+    }
+    precondition(pin.firstResponder === pin.contentView)
+    let visible = pin.screen!.visibleFrame
+    let otherDisplay = CGRect(x: -1440, y: 132, width: 1440, height: 860)
+    for frame in [
+      CGRect(x: -1440, y: 132, width: 32, height: 24),
+      CGRect(x: -60, y: 880, width: 52, height: 100),
+      CGRect(x: -920, y: 310, width: 320, height: 260),
+      otherDisplay,
+    ] {
+      let origin = PinnedPictures.Picture.toolOrigin(image: frame, visible: otherDisplay)
+      let bar = CGRect(origin: origin, size: CGSize(width: 334, height: 36))
+      precondition(otherDisplay.contains(bar))
+      if frame != otherDisplay { precondition(!frame.intersects(bar)) }
+      let size = CGSize(width: 188, height: 32)
+      let hint = CGRect(origin: PinnedPictures.Picture.hintOrigin(
+        image: frame, visible: otherDisplay, size: size), size: size)
+      precondition(otherDisplay.contains(hint) && !hint.intersects(bar))
+      if frame != otherDisplay { precondition(!frame.intersects(hint)) }
+    }
+    do {
+      guard let tools = pin.childWindows?.first(where: { $0.title == "贴图工具栏" }),
+            let container = tools.contentView else { fatalError("missing pin toolbar") }
+      let buttons = container.subviews.compactMap { $0 as? NSButton }
+      precondition(tools.isVisible && !tools.canBecomeKey && buttons.count == 9)
+      precondition(buttons.allSatisfy { container.bounds.contains($0.frame) && $0.action != nil })
+      precondition(buttons.filter { $0.image == nil }.map(\.title) == ["100%"])
+      buttons[0].performClick(nil)
+      precondition(pin.frame.width == 288 && buttons[1].title == "90%")
+      buttons[1].performClick(nil)
+      precondition(pin.frame.width == 320)
+      buttons[4].performClick(nil)
+      precondition(!tools.isVisible && tools.parent == nil)
+      pinKey("", code: 53)
+      precondition(tools.isVisible && tools.parent === pin)
+      if CommandLine.arguments.contains("--preview"),
+         let bitmap = container.bitmapImageRepForCachingDisplay(in: container.bounds) {
+        container.cacheDisplay(in: container.bounds, to: bitmap)
+        try! bitmap.representation(using: .png, properties: [:])!.write(
+          to: URL(fileURLWithPath: ".build/RefinePin.png"))
+      }
+      print("PASS · non-key pin controls, actual size, crop return and edge placement")
+    }
+    let nearEdge = CGRect(x: visible.minX + 5, y: visible.midY - 90, width: 320, height: 180)
+    precondition(pin.snappedOrigin(nearEdge).x == visible.minX)
+    precondition(pin.snappedOrigin(nearEdge.offsetBy(dx: 1, dy: 0)).x == visible.minX + 6)
+    let savedFrame = pin.frame
+    pinKey("", code: 123)
+    pinKey("", code: 126)
+    precondition(pin.frame == savedFrame.offsetBy(dx: -1, dy: 1))
+    pinKey("", code: 124)
+    pinKey("", code: 125)
+    precondition(pin.frame == savedFrame)
+    pinKey("", code: 83)
+    precondition(pin.frame.width == 180)
+    pinKey("", code: 19)
+    pinKey("", code: 78)
+    precondition(pin.frame.width == 288)
+    pinKey("", code: 24)
+    precondition(pin.frame.width == 320)
+    pinKey("1")
+    precondition(pin.frame.width == 180)
+    pinKey("2")
+    precondition(pin.frame.width == 320)
+    pinKey("3")
+    pinKey("4")
+    precondition(pin.copyImage(to: board) && NSImage(pasteboard: board) != nil)
+    pinKey("-", flags: .command)
+    precondition(pin.alphaValue < 1)
+    pinKey("-")
+    precondition(
+      pin.frame.width < 320,
+      "width \(pin.frame.width) picture \((pin.contentView as! NSImageView).image!.size)")
+    precondition(pin.frame.width == 288)
+    pinKey("-")
+    precondition(pin.frame.width == 256)
+    pinKey("1")
+    pin.resetSize()
+    precondition(pin.frame.size == snapped.size && pin.alphaValue == 1)
+    precondition((pin.contentView as? NSImageView)?.image === snapped)
+    let beforeZoom = pin.frame
+    pin.stepZoom(-0.1, at: CGPoint(x: 80, y: 40))
+    precondition(pin.frame.origin == CGPoint(x: beforeZoom.minX + 8, y: beforeZoom.minY + 4))
+    pin.stepZoom(0.1, at: CGPoint(x: 72, y: 36))
+    precondition(pin.frame == beforeZoom)
+    let menu = pin.pictureMenu()
+    let zoom = menu.item(withTitle: "缩放")!.submenu!
+    precondition(zoom.items.prefix(4).map { $0.title } == ["33.3%", "50%", "100%", "200%"])
+    zoom.performActionForItem(at: 1)
+    precondition(pin.frame.width == 160)
+    zoom.performActionForItem(at: 2)
+    precondition(pin.frame.width == 320)
+    zoom.performActionForItem(at: 6)
+    precondition(pin.pictureMenu().item(withTitle: "缩放")!.submenu!.items.last!.state == .off)
+    let transforms = menu.item(withTitle: "图像处理")!.submenu!
+    precondition(
+      transforms.items.filter { !$0.isSeparatorItem }.map { $0.title } == [
+        "向左旋转", "向右旋转", "水平翻转", "垂直翻转", "灰度显示", "反色显示",
+      ])
+    menu.performActionForItem(at: menu.indexOfItem(withTitle: "窗口阴影"))
+    precondition(!pin.hasShadow)
+    func submitUnchanged(_ picture: PinnedPictures.Picture) {
+      picture.annotate()
+      precondition(picture.owner?.annotating == true)
+      guard let edit = NSApp.windows.compactMap({ $0.contentView as? CaptureCanvas }).first(where: {
+        $0.editingPin && $0.window?.isVisible == true
+      }) else { fatalError("missing editor") }
+      precondition(!picture.isVisible)
+      edit.keyDown(
+        with: NSEvent.keyEvent(
+          with: .keyDown, location: .zero, modifierFlags: [], timestamp: 1,
+          windowNumber: edit.window!.windowNumber, context: nil, characters: "\r",
+          charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36)!)
+      precondition(picture.isVisible)
+      precondition(picture.owner?.annotating == false)
+    }
+    pin.annotate()
+    precondition(pins.annotating)
+    pins.toggleVisibility()
+    precondition(!pins.annotating)
+    pins.toggleVisibility()
+    precondition(pins.annotating)
+    guard let editor = NSApp.windows.compactMap({ $0.contentView as? CaptureCanvas }).first(where: {
+      $0.editingPin && $0.window?.isVisible == true
+    }) else { fatalError("missing visible pin editor") }
+    editor.keyDown(with: NSEvent.keyEvent(
+      with: .keyDown, location: .zero, modifierFlags: [], timestamp: 1,
+      windowNumber: editor.window!.windowNumber, context: nil, characters: "\u{1b}",
+      charactersIgnoringModifiers: "\u{1b}", isARepeat: false, keyCode: 53)!)
+    precondition(!pins.annotating && pin.isVisible)
+    print("PASS · pin editor shortcut suspension follows visibility, cancel and submit")
+    let normalFrame = pin.frame
+    for (newerCopy, frame) in [
+      (false, normalFrame), (true, normalFrame),
+      (true, CGRect(x: visible.minX, y: visible.minY, width: 65, height: 200)),
+      (true, CGRect(x: visible.maxX - 200, y: visible.maxY - 15, width: 200, height: 15)),
+    ] {
+      pin.setFrame(frame, display: true)
+      pin.annotate()
+      precondition(pin.childWindows?.contains { $0.title == "贴图提示" } != true)
+      let canvas = NSApp.windows.compactMap { $0.contentView as? CaptureCanvas }.first {
+        $0.editingPin && $0.window?.isVisible == true
+      }!
+      board.clearContents()
+      precondition(board.setString("original", forType: .string))
+      canvas.copyBoard = board
+      let commit = canvas.complete!
+      // Simulate a different app copying between rendering and publishing the image.
+      canvas.complete = { result in
+        if newerCopy {
+          board.clearContents()
+          precondition(board.setString("newer", forType: .string))
+        }
+        commit(result)
+      }
+      canvas.keyDown(with: NSEvent.keyEvent(
+        with: .keyDown, location: .zero, modifierFlags: .command, timestamp: 1,
+        windowNumber: canvas.window!.windowNumber, context: nil, characters: "c",
+        charactersIgnoringModifiers: "c", isARepeat: false, keyCode: 8)!)
+      precondition(!pins.annotating && pin.isVisible && pin.displayedImage != nil)
+      if newerCopy {
+        precondition(board.string(forType: .string) == "newer" && board.data(forType: .tiff) == nil)
+        guard let hint = pin.childWindows?.first(where: { $0.title == "贴图提示" }),
+          let view = hint.contentView, let label = view.subviews.compactMap({ $0 as? NSTextField }).first
+        else { fatalError("Missing clipboard conflict hint") }
+        precondition(hint.isVisible && !hint.canBecomeKey && hint.ignoresMouseEvents)
+        precondition(visible.contains(hint.frame) && view.bounds.contains(label.frame))
+        precondition(label.stringValue == "剪贴板已更新，请重新复制"
+          && label.frame.width >= label.fittingSize.width && label.frame.height >= label.fittingSize.height)
+        if let bar = pin.childWindows?.first(where: { $0.title == "贴图工具栏" }) {
+          precondition(!bar.frame.intersects(hint.frame))
+        }
+        if frame != normalFrame { precondition(!hint.frame.intersects(pin.frame)) }
+      } else {
+        precondition(NSImage(pasteboard: board) != nil)
+        precondition(pin.childWindows?.contains { $0.title == "贴图提示" } != true)
+      }
+    }
+    pin.setFrame(normalFrame, display: true)
+    precondition(pin.childWindows?.filter { $0.title == "贴图提示" }.count == 1)
+    print("PASS · clipboard hints fit on narrow and shallow pins at opposite screen corners")
+    print("PASS · pin annotation copies to an unchanged clipboard and preserves newer text")
+    let beforeCrop = pin.frame
+    pin.beginCrop()
+    let crop = pin.contentView!.subviews.compactMap { $0 as? PinCropView }.first!
+    crop.rect = crop.bounds.insetBy(dx: 10, dy: 10)
+    pinKey("\r", code: 36)
+    precondition(pin.frame != beforeCrop)
+    submitUnchanged(pin)
+    pin.undoCrop()
+    precondition(pin.frame == beforeCrop)
+    pins.toggleVisibility()
+    precondition(!pin.isVisible)
+    pins.toggleVisibility()
+    precondition(pin.isVisible)
+    pin.close()
+    pins.restoreLast()
+    precondition(pin.isVisible)
+    menu.performActionForItem(at: menu.indexOfItem(withTitle: "销毁"))
+    pins.restoreLast()
+    precondition(pins.windows.isEmpty)
+    pins.closeAll()
+    print("PASS · pin editor, menu order, presets, smoothing, shadow, close vs destroy")
+    let suite = "test.pins." + UUID().uuidString
+    let defaults = UserDefaults(suiteName: suite)!
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let session = PinnedPictures(defaults: defaults, sessionDirectory: folder)
+    precondition(session.pin(snapped))
+    let target = session.windows[0]
+    let area = target.screen!.visibleFrame
+    target.setFrameOrigin(CGPoint(x: area.midX - 160, y: area.midY - 90))
+    let unscaledFrame = target.frame
+    target.pinch(-0.25, phase: .began, at: CGPoint(x: 80, y: 40))
+    precondition(
+      target.frame.width == 240
+        && target.frame.origin == CGPoint(x: unscaledFrame.minX + 20, y: unscaledFrame.minY + 10))
+    target.pinch(1.0 / 3, phase: .ended, at: CGPoint(x: 60, y: 30))
+    precondition(target.frame == unscaledFrame)
+    precondition(session.pin(snapped) && session.pin(snapped))
+    let left = session.windows[1]
+    let right = session.windows[2]
+    left.setFrame(
+      CGRect(x: area.midX - 300, y: unscaledFrame.minY, width: 100, height: 100), display: false)
+    right.setFrame(
+      CGRect(x: area.midX + 200, y: unscaledFrame.minY, width: 100, height: 100), display: false)
+    precondition(target.snappedOrigin(unscaledFrame.offsetBy(dx: 4, dy: 0)).x == unscaledFrame.minX)
+    right.close()
+    precondition(session.createGroup("恢复测试", moving: left, activate: false))
+    let startingMask = CGRect(x: 0.2, y: 0.6, width: 0.05, height: 0.1)
+    CaptureRedactions(paths: [CGPath(rect: startingMask, transform: nil)],
+      in: CGRect(x: 0, y: 0, width: 1, height: 1)).attach(to: snapped)
+    let processMenu = target.pictureMenu().item(withTitle: "图像处理")!.submenu!
+    processMenu.performActionForItem(at: 0)
+    processMenu.performActionForItem(at: 2)
+    processMenu.performActionForItem(at: 5)
+    let changedMask = CGRect(x: 0.62, y: 0.21, width: 0.02, height: 0.02)
+    precondition(CaptureRedactions.of(target.displayedImage).overlaps(changedMask))
+    precondition(!CaptureRedactions.of(target.displayedImage).overlaps(startingMask))
+    submitUnchanged(target)
+    target.alphaValue = 0.7
+    target.hasShadow = false
+    let turnedFrame = target.frame
+    session.saveSession()
+    session.closeAll()
+    let resume = PinnedPictures(defaults: defaults, sessionDirectory: folder)
+    resume.restoreSession()
+    precondition(resume.windows.count == 2 && resume.windows[0].frame == turnedFrame)
+    precondition(resume.windows[0].displayedImage?.size == turnedFrame.size)
+    precondition(CaptureRedactions.of(resume.windows[0].displayedImage).overlaps(changedMask))
+    precondition(!CaptureRedactions.of(resume.windows[0].displayedImage).overlaps(startingMask))
+    precondition(resume.windows[0].pictureMenu().items.last!.submenu!.items[4].title == "水平镜像: 是")
+    precondition(
+      resume.windows[0].isVisible && !resume.windows[1].isVisible && resume.count(in: "恢复测试") == 1)
+    precondition(!resume.windows[0].hasShadow && abs(resume.windows[0].alphaValue - 0.7) < 0.01)
+    precondition(
+      resume.windows[0].pictureMenu().item(withTitle: "图像处理")!.submenu!.items[5].state == .on)
+    precondition(!FileManager.default.fileExists(atPath: folder.path))
+    let settings = resume.groupMenu()
+    settings.performActionForItem(at: settings.indexOfItem(withTitle: "重启后恢复打开的贴图"))
+    resume.saveSession()
+    precondition(!FileManager.default.fileExists(atPath: folder.path))
+    resume.closeAll()
+    defaults.removePersistentDomain(forName: suite)
+    print(
+      "PASS · pinch anchor, equal spacing, session restore, hidden group, effects, opt-out and cleanup"
+    )
+    let sets = PinnedPictures(defaults: defaults)
+    precondition(sets.pin(snapped))
+    let first = sets.windows[0]
+    precondition(sets.createGroup("  Test  ", moving: first, activate: false))
+    precondition(!first.isVisible && sets.activeGroup == "Default")
+    precondition(!sets.createGroup("Test", activate: true))
+    precondition(!sets.createGroup("  ", activate: true))
+    precondition(sets.pin(snapped))
+    let second = sets.windows[1]
+    let move = second.pictureMenu().item(withTitle: "移动到分组")!.submenu!
+    precondition(move.items[0].state == .on && !move.items[0].isEnabled)
+    precondition(move.items[1].title.hasSuffix("1") && move.items.last!.title == "新分组…")
+    move.performActionForItem(at: 1)
+    precondition(!second.isVisible && sets.count(in: "Test") == 2)
+    sets.groupMenu().performActionForItem(at: 1)
+    precondition(first.isVisible && second.isVisible)
+    let neighbor = first.frame
+    let proposed = CGRect(
+      x: neighbor.maxX + 3, y: neighbor.minY + 2, width: neighbor.width, height: neighbor.height)
+    precondition(second.snappedOrigin(proposed) == CGPoint(x: neighbor.maxX, y: neighbor.minY))
+    precondition(
+      second.snappedOrigin(proposed.offsetBy(dx: 15, dy: 13))
+        == proposed.offsetBy(dx: 15, dy: 13).origin)
+    precondition(sets.createGroup("Next", moving: second, activate: true))
+    precondition(!first.isVisible && second.isVisible)
+    sets.toggleVisibility()
+    sets.toggleVisibility()
+    precondition(!first.isVisible && second.isVisible)
+    second.close()
+    sets.switchGroup("Test")
+    first.close()
+    sets.restoreLast()
+    precondition(first.isVisible && !second.isVisible)
+    sets.switchGroup("Next")
+    sets.restoreLast()
+    precondition(!first.isVisible && second.isVisible)
+    let reloaded = PinnedPictures(defaults: defaults)
+    precondition(
+      reloaded.groups == ["Default", "Test", "Next"] && reloaded.activeGroup == "Next"
+        && reloaded.windows.isEmpty)
+    let processing = second.pictureMenu().item(withTitle: "图像处理")!.submenu!
+    processing.performActionForItem(at: 0)
+    processing.performActionForItem(at: 2)
+    second.pictureMenu().item(withTitle: "缩放")!.submenu!.performActionForItem(at: 1)
+    let details = second.pictureMenu().items.last!
+    precondition(details.title == "90 × 160")
+    precondition(
+      details.submenu!.items.map { $0.title } == [
+        "所在组: Next", "缩放: 50%", "旋转: 270°", "不透明度: 100%", "水平镜像: 是", "垂直镜像: 否", "灰度显示: 否",
+        "反色显示: 否",
+      ])
+    second.toggleOriginalSize()
+    precondition(second.frame.width == 180)
+    second.toggleOriginalSize()
+    precondition(second.frame.width == 90)
+    let sample = NSImage(size: NSSize(width: 96, height: 72))
+    sample.lockFocus()
+    NSColor(srgbRed: 0.85, green: 0.2, blue: 0.05, alpha: 1).setFill()
+    NSRect(origin: .zero, size: sample.size).fill()
+    sample.unlockFocus()
+    precondition(sets.pin(sample))
+    let testPin = sets.windows.last!
+    func channels(_ source: NSImage? = nil) -> [CGFloat] {
+      let image = (source ?? testPin.displayedImage!).cgImage(
+        forProposedRect: nil, context: nil, hints: nil)!
+      let pixel = CGContext(
+        data: nil, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4,
+        space: CGColorSpace(name: CGColorSpace.sRGB)!,
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+      pixel.draw(image, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+      let bytes = pixel.data!.assumingMemoryBound(to: UInt8.self)
+      return (0...2).map { CGFloat(bytes[$0]) / 255 }
+    }
+    func filterKey(_ key: UInt16) {
+      testPin.sendEvent(
+        NSEvent.keyEvent(
+          with: .keyDown, location: .zero, modifierFlags: [], timestamp: 1,
+          windowNumber: testPin.windowNumber, context: nil, characters: "",
+          charactersIgnoringModifiers: "", isARepeat: false, keyCode: key)!)
+    }
+    let before = channels()
+    filterKey(23)
+    let grayChannels = channels()
+    precondition(grayChannels.max()! - grayChannels.min()! < 0.01)
+    filterKey(22)
+    let both = channels()
+    precondition(abs(grayChannels[0] + both[0] - 1) < 0.03, "gray=\(grayChannels) inverted=\(both)")
+    precondition(
+      testPin.pictureMenu().items.last!.submenu!.items.suffix(2).allSatisfy {
+        $0.title.hasSuffix("是")
+      })
+    filterKey(87)
+    let inverted = channels()
+    precondition(
+      zip(before, inverted).allSatisfy { abs($0 + $1 - 1) < 0.03 },
+      "original=\(before) inverted=\(inverted)")
+    precondition(testPin.copyImage(to: board))
+    precondition(channels(NSImage(pasteboard: board)!)[0] < 0.25)
+    filterKey(88)
+    precondition(testPin.displayedImage === sample)
+    testPin.close()
+    precondition(sets.renameGroup("Next", to: "Photos"))
+    precondition(!sets.renameGroup("Photos", to: "Test"))
+    precondition(sets.activeGroup == "Photos" && sets.count(in: "Photos") == 1)
+    sets.restoreLast()
+    precondition(testPin.isVisible && sets.count(in: "Photos") == 2)
+    precondition(sets.reorderGroup("Photos", to: 0))
+    let saved = PinnedPictures(defaults: defaults)
+    precondition(saved.groups == ["Photos", "Default", "Test"] && saved.activeGroup == "Photos")
+    precondition(sets.deleteGroup("Photos"))
+    precondition(sets.count(in: "Default") == 2 && testPin.isVisible)
+    precondition(sets.deleteGroup("Test") && sets.count(in: "Default") == 3)
+    precondition(!sets.deleteGroup("Default"))
+    print(
+      "PASS · grayscale, invert, combined effects, copy, restore, rename, reorder and nonempty group removal"
+    )
+    sets.closeAll()
+    print("PASS · groups, counts, persistence, scoped restore, image status and zoom toggle")
+    // Pixel-for-pixel scroll reconstruction with irregular steps and a repeated frame.
+    let space = CGColorSpace(name: CGColorSpace.sRGB)!
+    func bitmap(_ height: Int) -> CGContext {
+      CGContext(data:nil,width:160,height:height,bitsPerComponent:8,bytesPerRow:640,space:space,bitmapInfo:CGImageAlphaInfo.premultipliedLast.rawValue)!
+    }
+    let page = bitmap(680)
+    for y in 0..<680 {
+      for x in 0..<8 {
+        let level = CGFloat((y*137+x*47+y*y*11+x*y*17)%251)/250
+        page.setFillColor(red:level,green:level,blue:level,alpha:1)
+        page.fill(CGRect(x:20*x,y:y,width:20,height:1))
+      }
+    }
+    let sourcePage = page.makeImage()!
+    var stitched = ScrollMosaic()
+    for offset in [0,0,45,180,264,356,480] {
+      let frame = sourcePage.cropping(to:CGRect(x:0,y:offset,width:160,height:200))!
+      let status = stitched.append(frame)
+      precondition(stitched.height==offset+200,status)
+    }
+    let windowRect = CGRect(x: -1500, y: 77, width: 1080, height: 772)
+    let scrollRect = CGRect(x: -1240, y: 199, width: 762, height: 610)
+    for scale: CGFloat in [1, 2] {
+      let pixels = ScrollSession.windowPixels(scrollRect, in: windowRect, scale: scale)
+      precondition(pixels == CGRect(x: 260 * scale, y: 122 * scale, width: 762 * scale, height: 610 * scale))
+    }
+    precondition(stitched.segmentCount == 6 && stitched.viewportHeight == 200)
+    precondition(ScrollSession.atEdge(0, upward: true) && ScrollSession.atEdge(1, upward: false))
+    precondition(!ScrollSession.atEdge(nil, upward: false) && !ScrollSession.atEdge(0.65, upward: true))
+    precondition(!ScrollSession.atEdge(0, upward: false) && !ScrollSession.atEdge(1, upward: true))
+    print("PASS · preview counts only accepted frames and confirms scroll endpoints")
+    let restored = bitmap(680)
+    restored.draw(stitched.render()!,in:CGRect(x:0,y:0,width:160,height:680))
+    precondition(memcmp(restored.data!,page.data!,680*640)==0)
+    print("PASS · scroll stitched, duplicate suppression and exact pixel comparison")
+    // Sticky controls should only appear once, even after fast scrolling.
+    func fixedFrame(_ offset: Int) -> CGImage {
+      let view = bitmap(240)
+      view.setFillColor(red:0.1,green:0.2,blue:0.4,alpha:1)
+      view.fill(CGRect(x:0,y:0,width:160,height:240))
+      view.draw(sourcePage.cropping(to:CGRect(x:0,y:offset,width:160,height:180))!,
+                in:CGRect(x:0,y:24,width:160,height:180))
+      return view.makeImage()!
+    }
+    var fixed = ScrollMosaic()
+    for offset in [0, 7, 14, 124, 269, 370, 500] {
+      let status = fixed.append(fixedFrame(offset))
+      precondition(fixed.height == offset+240, "fixed bars at \(offset): \(status)")
+    }
+    let body = bitmap(680)
+    body.draw(fixed.render()!.cropping(to:CGRect(x:0,y:36,width:160,height:680))!,
+              in:CGRect(x:0,y:0,width:160,height:680))
+    precondition(memcmp(body.data!,page.data!,680*640)==0)
+    print("PASS · sticky header and footer, fast scroll and exact seams")
+    var reverse=ScrollMosaic()
+    reverse.setDirection(up:true)
+    for offset in [500,370,269,124,14,7,0] {
+      let status=reverse.append(fixedFrame(offset))
+      precondition(reverse.height==740-offset,status)
+    }
+    let reverseBody=bitmap(680)
+    reverseBody.draw(reverse.render()!.cropping(to:CGRect(x:0,y:36,width:160,height:680))!,in:CGRect(x:0,y:0,width:160,height:680))
+    precondition(memcmp(reverseBody.data!,page.data!,680*640)==0)
+    print("PASS · upward stitching, sticky controls and original reading order")
+    // Four fixed edges, including sidebars with content. Only the document belongs in the output.
+    func framedPage(_ offset:Int)->CGImage {
+      let view=bitmap(240)
+      view.setFillColor(gray:0.16,alpha:1)
+      view.fill(CGRect(x:0,y:0,width:160,height:240))
+      view.setFillColor(gray:0.98,alpha:1)
+      for x in [10,145]{view.fill(CGRect(x:x,y:8,width:5,height:220))}
+      for y in [10,220]{view.fill(CGRect(x:4,y:y,width:152,height:4))}
+      view.draw(sourcePage.cropping(to:CGRect(x:20,y:offset,width:120,height:180))!,in:CGRect(x:20,y:24,width:120,height:180))
+      return view.makeImage()!
+    }
+    for up in [false,true] {
+      var auto=ScrollMosaic()
+      auto.refineEdges=true
+      auto.setDirection(up:up)
+      for offset in [0,0,50,127,216,315,410,500] {
+        _=auto.append(framedPage(up ? 500-offset : offset))
+      }
+      precondition(auto.crop==CGRect(x:20,y:36,width:120,height:180),"crop \(String(describing:auto.crop))")
+      precondition(auto.width==120 && auto.height==680 && auto.segmentCount==7)
+      let rendered=bitmap(680)
+      rendered.draw(auto.render()!,in:CGRect(x:20,y:0,width:120,height:680))
+      for y in 0..<680 {precondition(memcmp(rendered.data!+y*640+80,page.data!+y*640+80,480)==0)}
+    }
+    print("PASS · automatic four-edge crop in both directions and exact document pixels")
+    func withTrack(_ offset: Int) -> CGImage {
+      let view = bitmap(240)
+      view.draw(framedPage(offset), in: CGRect(x: 0, y: 0, width: 160, height: 240))
+      view.setFillColor(gray: offset == 0 ? 0.6 : 0.9, alpha: 1)
+      view.fill(CGRect(x: 157, y: 0, width: 3, height: 240))
+      return view.makeImage()!
+    }
+    var track = ScrollMosaic()
+    track.refineEdges = true
+    _ = track.append(withTrack(0))
+    _ = track.append(withTrack(50))
+    precondition(track.crop == CGRect(x: 20, y: 36, width: 120, height: 180))
+    print("PASS · changing full-height scrollbar does not mask fixed bars")
+    func padded(_ offset: Int) -> CGImage {
+      let view = bitmap(240)
+      view.setFillColor(gray: 0.93, alpha: 1)
+      view.fill(CGRect(x: 0, y: 0, width: 160, height: 240))
+      view.setFillColor(gray: 1, alpha: 1)
+      view.fill(CGRect(x: 40, y: 0, width: 120, height: 240))
+      view.setFillColor(gray: 0.2, alpha: 1)
+      view.fill(CGRect(x: 12, y: 90 + offset, width: 12, height: 12))
+      view.draw(sourcePage.cropping(to: CGRect(x: 0, y: offset, width: 100, height: 240))!,
+                in: CGRect(x: 52, y: 0, width: 100, height: 240))
+      return view.makeImage()!
+    }
+    var paddedScroll = ScrollMosaic()
+    paddedScroll.refineEdges = true
+    _ = paddedScroll.append(padded(0))
+    _ = paddedScroll.append(padded(50))
+    precondition(paddedScroll.crop?.minX == 40, "sidebar and padding")
+    print("PASS · retain padding beside a repainted sidebar")
+    func numberedPage(_ offset: Int) -> CGImage {
+      let view = bitmap(200)
+      let frame = sourcePage.cropping(to: CGRect(x: 0, y: offset, width: 160, height: 200))!
+      view.draw(frame, in: CGRect(x: 0, y: 0, width: 160, height: 200))
+      view.setFillColor(gray: 1, alpha: 1)
+      view.fill(CGRect(x: 12, y: 0, width: 16, height: 200))
+      view.setFillColor(gray: 0.7, alpha: 1)
+      view.fill(CGRect(x: 20, y: 0, width: 1, height: 200))
+      return view.makeImage()!
+    }
+    var table = ScrollMosaic()
+    table.refineEdges = true
+    _ = table.append(numberedPage(0))
+    _ = table.append(numberedPage(48))
+    precondition(table.crop == nil && table.width == 160 && table.height == 248)
+    print("PASS · fixed table divider preserves a scrolling row number column")
+    // Narrow text, fixed light chrome, one-pixel separators and a sidebar repaint.
+    // The first and last glyphs are inside the pane and do not define its edges.
+    func lightPage(_ offset: Int, split: Bool) -> CGImage {
+      let view = CGContext(data: nil, width: 720, height: 320, bitsPerComponent: 8, bytesPerRow: 0,
+        space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+      let end = split ? 440 : 703
+      view.setFillColor(gray: 1, alpha: 1)
+      view.fill(CGRect(x: 0, y: 0, width: 720, height: 320))
+      view.setFillColor(gray: 0.86, alpha: 1)
+      for row in [39, 264] { view.fill(CGRect(x: 0, y: row, width: split ? 720 : end, height: 1)) }
+      view.fill(CGRect(x: 299, y: 40, width: 1, height: 224))
+      if split { view.fill(CGRect(x: end, y: 40, width: 1, height: 224)) }
+      view.fill(CGRect(x: 16, y: offset == 0 ? 90 : 135, width: 30, height: 12))
+      for row in 0..<224 where (row + offset) % 29 < 9 {
+        let index = (row + offset) / 29
+        view.setFillColor(gray: CGFloat(index * 19 % 47) / 64, alpha: 1)
+        view.fill(CGRect(x: 322, y: 263 - row, width: 56 + index * 13 % 35, height: 1))
+      }
+      return view.makeImage()!
+    }
+    for split in [false, true] {
+      for up in [false, true] {
+        var light = ScrollMosaic()
+        light.refineEdges = true
+        light.setDirection(up: up)
+        for pos in [0, 48, 119] { _ = light.append(lightPage(up ? 119 - pos : pos, split: split)) }
+        let expected = CGRect(x: 300, y: 56, width: split ? 140 : 403, height: 224)
+        precondition(light.crop == expected, "light crop \(String(describing: light.crop))")
+        precondition(light.height == 343 && light.segmentCount == 3)
+      }
+    }
+    print("PASS · light fixed bars, narrow columns, blank scroll track and document padding")
+    var gate = ScrollFrameGate()
+    precondition(gate.ready(framedPage(0), at: 0))
+    precondition(!gate.ready(framedPage(50), at: 0.1))
+    precondition(!gate.ready(framedPage(95), at: 0.2))
+    precondition(gate.ready(framedPage(95), at: 0.3))
+    precondition(!gate.ready(framedPage(110), at: 0.4))
+    precondition(gate.ready(framedPage(170), at: 0.75))
+    print("PASS · skip transient frames with bounded wait during continuous scrolling")
+    print("Capture editor tests passed")
+  }
+}

@@ -50,6 +50,244 @@ struct IslandTests {
         to: output.appendingPathComponent(name + ".png"))
     }
     do {
+      precondition(ClipSuggestion.classify("2+3*4") == .calculation("14"))
+      precondition(ClipSuggestion.classify("1/0") == nil)
+      precondition(ClipSuggestion.classify("user@example.org")?.category == "邮箱")
+      precondition(ClipSuggestion.classify("~/Documents")?.category == "文件路径")
+      precondition(PaletteItem.sensitive("Authorization: Bearer secret_value"))
+      precondition(!PaletteItem.sensitive("Please translate this message."))
+      let catalog = PaletteItem.catalog
+      precondition(Set(catalog.map(\.id)).count == catalog.count)
+      precondition(PaletteItem.search(catalog, query: "分屏", pinyin: true, preferred: []).first?.route == .split(nil))
+      precondition(PaletteItem.search(catalog, query: "左半屏", pinyin: true, preferred: []).first?.route == .split(.left))
+      let area = CGRect(x: -1800, y: 1180, width: 1691, height: 995)
+      let original = CGRect(x: -1000, y: 1310, width: 720, height: 410)
+      for gap: CGFloat in [0, 6, 17, 24] {
+        func rect(_ action: WindowLayout) -> CGRect {
+          action.frame(in: area, current: original, original: original, gap: gap)!
+        }
+        for layout in WindowLayout.allCases {
+          let frame = rect(layout)
+          precondition(area.contains(frame))
+          let ax = WindowLayout.flip(frame, primaryHeight: 1080)
+          precondition(WindowLayout.flip(ax, primaryHeight: 1080) == frame)
+        }
+        precondition(rect(.left).maxX + gap == rect(.right).minX)
+        precondition(rect(.bottom).maxY + gap == rect(.top).minY)
+        precondition(rect(.topRight) == rect(.right).intersection(rect(.top)))
+        precondition(rect(.bottomLeft) == rect(.left).intersection(rect(.bottom)))
+        precondition(rect(.leftThird).maxX + gap == rect(.rightWide).minX)
+        precondition(rect(.leftWide).maxX + gap == rect(.rightThird).minX)
+        precondition(rect(.bottomThird).maxY + gap == rect(.topWide).minY)
+        precondition(rect(.bottomWide).maxY + gap == rect(.topThird).minY)
+        precondition(rect(.maximize) == area.insetBy(dx: gap, dy: gap))
+        precondition(rect(.center).size == original.size && rect(.restore) == original)
+      }
+      precondition(WindowLayout.direction(.zero) == nil)
+      precondition(WindowLayout.direction(CGPoint(x: 6, y: -8)) == nil)
+      precondition(WindowLayout.direction(CGPoint(x: 15, y: 0)) == .maximize)
+      precondition(WindowLayout.direction(CGPoint(x: 28, y: 0)) == .maximize)
+      precondition(WindowLayout.direction(CGPoint(x: 28.1, y: 0)) == .right)
+      precondition(WindowLayout.direction(CGPoint(x: 29, y: 0)) == .right)
+      precondition(!WindowLayout.pointerTakesOver(from: .zero, at: CGPoint(x: 17, y: 2), anchor: .zero))
+      precondition(WindowLayout.pointerTakesOver(from: .zero, at: CGPoint(x: 29, y: 0), anchor: .zero))
+      precondition(WindowLayout.pointerTakesOver(from: CGPoint(x: 60, y: 0), at: .zero, anchor: .zero))
+      precondition(WindowLayout.isTap(elapsed: 0.08, moved: false))
+      precondition(!WindowLayout.isTap(elapsed: 0.08, moved: true))
+      precondition(!WindowLayout.isTap(elapsed: 0.5, moved: false))
+      // A native untile can animate the size during a subsequent title-bar drag.
+      let restored = CGRect(x: 160, y: 120, width: 680, height: 412)
+      let grip = CGPoint(x: 400, y: 516)
+      let untiled = CGRect(x: -211, y: -466, width: 641, height: 1080)
+      let pointer = CGPoint(x: 1, y: 600)
+      precondition(WindowLayout.isWindowMove(from: restored, to: untiled, grab: grip, pointer: pointer))
+      precondition(!WindowLayout.isWindowMove(from: restored, to: restored, grab: grip, pointer: pointer))
+      precondition(!WindowLayout.isWindowMove(from: restored, to: untiled, grab: grip,
+                                             pointer: CGPoint(x: 1, y: 400)))
+      precondition(!WindowLayout.isWindowMove(from: restored, to: untiled,
+                                             grab: CGPoint(x: 161, y: 516), pointer: pointer))
+      precondition(!WindowLayout.isWindowMove(from: restored,
+        to: CGRect(x: 0, y: 120, width: 840, height: 496), grab: grip, pointer: pointer))
+      for (i, action) in WindowLayout.ring.enumerated() {
+        let angle = Double(i) * .pi / 4
+        precondition(WindowLayout.direction(CGPoint(x: 60*cos(angle), y: 60*sin(angle))) == action)
+        let prior = -45 * Double(i)
+        precondition(WindowLayout.ring[(i + 1) % 8].ringAngle(near: prior) == prior - 45)
+        precondition(WindowLayout.ring[(i + 7) % 8].ringAngle(near: prior) == prior + 45)
+      }
+      precondition(WindowLayout.rightThird.ringAngle(near: -360) == -360)
+      precondition(WindowLayout.maximize.ringAngle(near: 45) == nil)
+      for d: CGFloat in [1, 2] {
+        let edges: [(CGPoint, WindowLayout)] = [
+          (CGPoint(x: area.minX + d, y: area.midY), .left),
+          (CGPoint(x: area.maxX - d, y: area.midY), .right),
+          (CGPoint(x: area.midX, y: area.maxY - d), .maximize),
+          (CGPoint(x: area.midX, y: area.minY + d), .bottom)
+        ]
+        for (point, action) in edges {
+          precondition(WindowLayout.edge(at: point, in: area, previous: action) == (d == 1 ? action : nil))
+        }
+      }
+      let split = area.maxY - area.height / 8
+      precondition(WindowLayout.edge(at: CGPoint(x: area.maxX-1, y: split + 1), in: area) == .topRight)
+      precondition(WindowLayout.edge(at: CGPoint(x: area.maxX-1, y: split), in: area) == .right)
+      precondition(WindowLayout.edge(at: area.origin, in: area) == .bottomLeft)
+      precondition(WindowLayout.edge(at: CGPoint(x: area.midX, y: area.maxY - 5), in: area, threshold: 17) == .maximize)
+      precondition(WindowLayout.edge(at: CGPoint(x: area.minX + 160, y: area.maxY - 5), in: area, threshold: 17) == .top)
+      precondition(WindowLayout.edge(at: CGPoint(x: area.maxX - 6, y: area.maxY - 24), in: area, threshold: 17) == .topRight)
+      let bottom = CGPoint(x: area.midX, y: area.minY + 1)
+      precondition(WindowLayout.edge(at: bottom, in: area) == .bottom)
+      precondition(WindowLayout.edge(at: bottom, in: area, previous: .leftThird) == .leftWide)
+      precondition(WindowLayout.edge(at: bottom, in: area, previous: .rightWide) == .rightWide)
+      precondition(WindowLayout.edge(at: CGPoint(x: area.minX+100, y: bottom.y), in: area) == .leftThird)
+      precondition(WindowLayout.edge(at: CGPoint(x: area.maxX-100, y: bottom.y), in: area) == .rightThird)
+      precondition(WindowLayout.edge(at: CGPoint(x: area.minX+1, y: area.maxY-95), in: area) == .topLeft)
+      precondition(WindowLayout.edge(at: CGPoint(x: area.minX+2, y: area.midY), in: area) == nil)
+      precondition(WindowLayout.edge(at: CGPoint(x: area.midX, y: area.maxY), in: area) == .maximize)
+      for direction: WindowLayout in [.left, .right, .top, .bottom] {
+        let third = direction.cycling(after: direction, reverse: false)
+        let wide = direction.cycling(after: third, reverse: false)
+        precondition(direction.cycling(after: nil, reverse: true) == direction)
+        precondition(wide == direction.cycling(after: direction, reverse: true))
+        precondition(direction.cycling(after: wide, reverse: false) == direction)
+        precondition(wide.directionOnRing == direction && third.directionOnRing == direction)
+        precondition(rectArea(third) < rectArea(direction) && rectArea(direction) < rectArea(wide))
+      }
+      func rectArea(_ item: WindowLayout) -> CGFloat {
+        let f = item.frame(in: area, current: original, original: nil, gap: 0)!
+        return f.width * f.height
+      }
+      precondition(WindowLayout.arrow(123, held: [126]) == .topLeft)
+      precondition(WindowLayout.arrow(126, held: [124]) == .topRight)
+      precondition(WindowLayout.arrow(125, held: [123]) == .bottomLeft)
+      precondition(WindowLayout.arrow(124, held: [125]) == .bottomRight)
+      precondition(WindowLayout.edge(at: CGPoint(x: area.minX + 17, y: area.midY), in: area) == nil)
+      precondition(WindowLayout.edge(at: CGPoint(x: area.midX, y: area.midY), in: area) == nil)
+      precondition(WindowLayout.edge(at: CGPoint(x: area.maxX-1, y: area.midY), in: area) == .right)
+      precondition(WindowLayout.restore.frame(in: area, current: original, original: nil, gap: 0) == nil)
+      print("PASS · split layout, gaps, adjacent edges, mouse sectors, multi-display coordinates and commands")
+      for (query,route) in [("jietu",CommandRoute.capture),("jt",.capture),("fy",.process(.translate)),
+                            ("translate",.process(.translate)),("图片压缩",.process(.jpg)),("改名字",.rename)] {
+        let rows = PaletteItem.search(catalog,query:query,pinyin:true,preferred:[])
+        precondition(rows.contains { $0.route == route },query)
+      }
+      let privateBoard = NSPasteboard.withUniqueName()
+      defer { privateBoard.releaseGlobally() }
+      privateBoard.setString("{\"hello\":123}",forType:.string)
+      let content = CommandInput.read(privateBoard)!
+      let (kind,actions) = PaletteItem.context(content,smart:true,ai:false)
+      precondition(kind == "JSON" && actions.first?.route == .convert)
+      precondition(!actions.contains { $0.route == .ai("总结") })
+      let images = [scratch.appendingPathComponent("a.png"),scratch.appendingPathComponent("b.jpg")]
+      privateBoard.clearContents()
+      privateBoard.writeObjects(images as [NSURL])
+      let batch = CommandInput.read(privateBoard)!
+      precondition(batch.kinds == [.image,.image])
+      let (_,batchRows) = PaletteItem.context(batch,smart:true,ai:true)
+      precondition(batchRows.contains { $0.route == .process(.pdf) } && !batchRows.contains { $0.route == .ocr })
+      let api = try CommandAI(address:"https://example.com/v1/",model:"test-model")
+      let request = try api.request(text:"测试文字",task:"总结",key:"test-only")
+      precondition(request.url?.absoluteString == "https://example.com/v1/chat/completions")
+      precondition(request.value(forHTTPHeaderField:"Authorization") == "Bearer test-only")
+      precondition((try? CommandAI(address:"http://example.com",model:"m")) == nil)
+      let response = Data(#"{"choices":[{"message":{"content":"结果"}}]}"#.utf8)
+      let result = try CommandAI.parse(response,status:200)
+      precondition(result == "结果" && (try? CommandAI.parse(response,status:401)) == nil)
+      let official = try CommandAI(address:"https://api.openai.com/v1",model:CommandAI.defaultModel)
+      precondition(official.endpoint.absoluteString == CommandAI.official)
+      let (_,textRows) = PaletteItem.context(.text("测试样例"),smart:true,ai:true)
+      for (task,sample) in CommandAI.samples {
+        precondition(textRows.contains { $0.route == .ai(task) })
+        let request = try official.request(text:sample,task:task,key:"test-only")
+        let body = try JSONSerialization.jsonObject(with:request.httpBody!) as! [String:Any]
+        precondition(body["store"] as? Bool == false && body["input"] as? String == sample)
+        precondition(body["instructions"] != nil && body["messages"] == nil)
+      }
+      let replyData = Data(#"{"status":"completed","output":[{"type":"reasoning"},{"type":"message","content":[{"type":"output_text","text":"你好"}]}]}"#.utf8)
+      precondition((try? CommandAI.parse(replyData,status:200)) == "你好")
+      for code in [401,403,429,500] { precondition((try? CommandAI.parse(replyData,status:code)) == nil) }
+      precondition((try? official.request(text:"sk-proj-1234567890abcdef",task:"总结",key:"test")) == nil)
+      let commands = desktop.commands
+      for rtl in [false, true] {
+        for (width, count) in [(96, 2), (108, 2), (128, 2), (473, 7), (568, 8)] {
+          let track = SlidingTrack(width: CGFloat(width), count: count, rightToLeft: rtl)
+          for i in 0..<count {
+            let x = track.offset(for: i) + track.width / 2
+            precondition(track.index(at: x) == i)
+            precondition(abs(track.offset(at: x) - track.offset(for: i)) < 0.01)
+          }
+          precondition(track.index(at: -30) == (rtl ? count - 1 : 0))
+          precondition(track.index(at: track.width + 30) == (rtl ? 0 : count - 1))
+        }
+      }
+      // Search and rendering must not depend on another app leaving us key
+      // throughout the snapshot, debounce and background application scan.
+      guard let searchPanel = commands.preparePanel(nil), let searchView = searchPanel.contentView
+      else { preconditionFailure("Could not prepare the initial command search") }
+      try await snap("commands", from: searchView)
+      commands.query = "设置"
+      for _ in 0..<100 where commands.searching { try await Task.sleep(for: .milliseconds(20)) }
+      let state = "session=\(commands.window === searchPanel), scope=\(commands.scope), "
+        + "expectedQuery=\(commands.query == "设置"), searching=\(commands.searching), "
+        + "indexing=\(commands.indexingApps), rows=\(commands.rows.count)"
+      precondition(commands.window === searchPanel && commands.scope == .all && commands.query == "设置", state)
+      precondition(!commands.searching && commands.rows.count >= SettingsPane.allCases.count, state)
+      for pane in SettingsPane.allCases {
+        precondition(commands.rows.contains { $0.route == .settings(pane) }, "Missing \(pane) in \(state)")
+      }
+      precondition(Set(commands.rows.map(\.id)).count == commands.rows.count)
+      print("PASS · first search includes all \(SettingsPane.allCases.count) settings, \(state)")
+      for _ in 0..<200 where commands.indexingApps { try await Task.sleep(for: .milliseconds(20)) }
+      precondition(!commands.indexingApps)
+      commands.scope = .apps
+      commands.query = ""
+      precondition(!commands.rows.isEmpty && !commands.searching)
+      precondition(Set(commands.rows.map(\.id)).count == commands.rows.count)
+      precondition(commands.rows.allSatisfy { if case .application = $0.route { true } else { false } })
+      try await snap("apps", from: searchView)
+      for query in ["计算器", "calculator", "CALCULATOR", "jisuanqi", "jsq"] {
+        commands.query = query
+        precondition(commands.rows.first?.id == "app|com.apple.calculator", query)
+      }
+      let calc = commands.rows[0]
+      precondition(PaletteItem.search([calc], query: "jsq", pinyin: false, preferred: []).isEmpty)
+      commands.query = "Terminal"
+      precondition(commands.rows.first?.id == "app|com.apple.Terminal")
+      commands.query = "Calculator"
+      commands.scope = .all
+      precondition(commands.rows.first?.id == calc.id)
+      try await snap("apps-all", from: searchView)
+      precondition(commands.rows.first?.id == calc.id)
+      commands.scope = .commands
+      precondition(!commands.rows.contains { $0.id == calc.id })
+      print("PASS · application lookup, localized names, initials, scope isolation and utility folders")
+      commands.query = "统一搜索"
+      precondition(commands.rows.first?.route == .settings(.commands))
+      precondition(commands.rows.first?.id == "设置 · 命令面板")
+      commands.query = "命令面板"
+      precondition(commands.rows.contains { $0.route == .settings(.commands) })
+      commands.scope = .all
+      commands.query = "图片压缩"
+      precondition(commands.rows.first?.route == .process(.jpg))
+      commands.load(content)
+      try await snap("commands-json", from: searchView)
+      precondition(commands.rows.first?.route == .convert)
+      commands.back()
+      precondition(commands.input == nil && commands.query.isEmpty)
+      // A replacement result must not become the implicit target of Return,
+      // even when the selected row was an older image in the capture history.
+      commands.scope = .captures
+      commands.rows = [.init(.local(.captures, UUID().uuidString), "历史截图", "text.viewfinder")]
+      model.capture.resetOCR()
+      for _ in 0..<100 where commands.searching { try await Task.sleep(for: .milliseconds(20)) }
+      precondition(commands.index == -1 && commands.feedback.contains("重新选择"))
+      commands.scope = .all
+      commands.back()
+      precondition(commands.window == nil)
+      try await checkSearchFocusLoss(commands)
+      print("PASS · command palette, search, pasteboard, private AI request construction")
+    }
+    do {
       let bounds = CGRect(x: 0, y: 0, width: 1440, height: 900)
       let region = RecordingRegionPicker.selection(from: CGPoint(x: 295, y: 160),
         to: CGPoint(x: 30, y: 20), in: bounds)
@@ -89,6 +327,7 @@ struct IslandTests {
       // confirmation callback instead of capturing the user's displays/audio.
       desktop.openRecordingOptions()
       precondition(model.screenRecorder.phase == .configuring && model.isChoosing)
+      precondition(desktop.statusMenu().item(withTitle: "录屏设置…") != nil)
       func recordingPanel() -> NSPanel {
         NSApp.windows.compactMap { $0 as? NSPanel }.first { $0.title == "屏幕录制" && $0.isVisible }!
       }
@@ -98,7 +337,7 @@ struct IslandTests {
       precondition(recordingPanel() === native)
       let nativeControls = descendants(native.contentView!)
       precondition(nativeControls.compactMap { $0 as? NSSegmentedControl }.first?.segmentCount == 3)
-      precondition(nativeControls.compactMap { $0 as? NSButton }.first { $0.title == "录制系统声音" }?.state == .off)
+      precondition(nativeControls.compactMap { $0 as? NSHostingView<RecordingAudioSwitch> }.first?.rootView.audio.enabled == false)
       nativeControls.compactMap { $0 as? NSButton }.first { $0.title == "取消" }!.performClick(nil)
       precondition(model.screenRecorder.phase == .idle && !model.isChoosing && !native.isVisible)
       for (index, mode) in ScreenRecorder.Mode.allCases.enumerated() {
@@ -108,10 +347,14 @@ struct IslandTests {
         let options = recordingPanel()
         let controls = descendants(options.contentView!)
         let segmented = controls.compactMap { $0 as? NSSegmentedControl }.first!
-        let audio = controls.compactMap { $0 as? NSButton }.first { $0.title == "录制系统声音" }!
+        let audio = controls.compactMap { $0 as? NSHostingView<RecordingAudioSwitch> }.first!
+        precondition(audio.accessibilityLabel() == "录制系统声音" && !audio.rootView.audio.enabled)
+        precondition(audio.frame.width > 20 && audio.frame.height > 12)
+        precondition((0..<3).allSatisfy { segmented.image(forSegment: $0) != nil })
         segmented.selectedSegment = index
         precondition(segmented.sendAction(segmented.action, to: segmented.target))
-        audio.performClick(nil)
+        audio.rootView.audio.enabled = true
+        if CommandLine.arguments.count > 1 { try await snap("record-" + mode.rawValue, from: options.contentView) }
         precondition(choices.isEmpty && optionsModel.screenRecorder.phase == .configuring && optionsModel.isChoosing)
         let start = controls.compactMap { $0 as? NSButton }.first { $0.keyEquivalent == "\r" }!
         precondition(start.title == ["开始录屏", "选择区域", "选择窗口"][index])
@@ -179,7 +422,145 @@ struct IslandTests {
     defaults.set(false, forKey: "motion")
     var profile = SettingsStore.load(defaults)
     precondition(!profile.automatic && !profile.motion)
+    precondition(profile.buttonTheme == .system && ButtonTheme.allCases == [.system, .graphite])
+    for (appearance, dark) in [(NSAppearance.Name.aqua, false), (.darkAqua, true),
+                               (.accessibilityHighContrastAqua, false), (.accessibilityHighContrastDarkAqua, true)] {
+      NSAppearance(named: appearance)!.performAsCurrentDrawingAppearance {
+        let theme = ButtonTheme.graphite
+        let color = theme.nsColor.usingColorSpace(.sRGB)!
+        precondition(abs(color.redComponent - color.blueComponent) < 0.01)
+        precondition(abs(color.greenComponent - color.blueComponent) < 0.01)
+        precondition((color.redComponent > 0.5) == dark)
+        precondition(theme.selectedInk == (dark ? .black : .white))
+        // The segmented control can render in a different appearance from
+        // the one active when SwiftUI creates its foreground color.
+        let text = theme.selectedText
+        var environment = EnvironmentValues()
+        environment.colorScheme = .light
+        precondition(text.resolve(in: environment).red > 0.99)
+        environment.colorScheme = .dark
+        precondition(text.resolve(in: environment).red < 0.01)
+      }
+    }
+    let glass = IslandGlass(frame: NSRect(x: 0, y: 0, width: 212, height: 93), radius: 16)
+    precondition(glass.hitTest(NSPoint(x: 60, y: 60)) == nil)
+    if #available(macOS 26.0, *) {
+      precondition(glass.subviews.contains { $0 is NSGlassEffectView })
+    }
+    print("PASS · graphite foreground contrast, native glass and click-through background")
+    var colors = profile
+    colors.theme = .dark
+    colors.buttonTheme = .graphite
+    colors.save(defaults)
+    precondition(SettingsStore.load(defaults) == colors)
+    colors.buttonTheme = .system
+    precondition(colors.theme == .dark)
+    let priorData = try JSONEncoder().encode(colors)
+    let priorObject = try JSONSerialization.jsonObject(with: priorData) as! [String: Any]
+    precondition(priorObject["buttonTint"] == nil)
+    let priorColors = try SettingsStore.decode(priorData)
+    precondition(priorColors == colors && priorColors.buttonTheme == .system)
+    print("PASS · two button themes, independent light/dark mode and legacy profile compatibility")
+    var oldToolbar = priorObject
+    oldToolbar["order"] = ["隔空投送", "截图", "剪贴板"]
+    oldToolbar["showCamera"] = false
+    oldToolbar["showClipboard"] = true
+    oldToolbar["showAirDrop"] = false
+    var roundTrip = try SettingsStore.decode(JSONSerialization.data(withJSONObject: oldToolbar))
+    precondition(roundTrip.order == [.search, .recording, .share, .camera, .clipboard, .pin, .more, .collapse])
+    precondition(!roundTrip.toolVisible(.share) && !roundTrip.toolVisible(.camera) && roundTrip.toolVisible(.clipboard))
+    roundTrip.setTool(.search, enabled: false)
+    roundTrip.setTool(.pin, enabled: false)
+    roundTrip.order.swapAt(0, 7)
+    roundTrip.showToolbar = false
+    roundTrip.save(defaults)
+    var restoredToolbar = SettingsStore.load(defaults)
+    precondition(restoredToolbar == roundTrip && !ToolItem.allCases.contains(where: restoredToolbar.toolVisible))
+    restoredToolbar.showToolbar = true
+    precondition(restoredToolbar.order.first == .collapse && !restoredToolbar.toolVisible(.search))
+    precondition(!restoredToolbar.toolVisible(.pin) && restoredToolbar.toolVisible(.more))
+    restoredToolbar.resetToolbar()
+    precondition(restoredToolbar.order == ToolItem.allCases && ToolItem.allCases.allSatisfy(restoredToolbar.toolVisible))
+    oldToolbar["order"] = ["截图", "截图", "剪贴板"]
+    let duplicatedTools = try JSONSerialization.data(withJSONObject: oldToolbar)
+    precondition((try? SettingsStore.decode(duplicatedTools)) == nil)
+    precondition(restoredToolbar.pageDuration == 0)
+    restoredToolbar.motion = true
+    restoredToolbar.speed = 1.4
+    precondition(restoredToolbar.pageDuration < 0.22)
+    print("PASS · toolbar migration, visibility, order, reset and page animation settings")
+    precondition(profile.statusActions == nil && StatusAction.standard == [.commands, .clipboard])
+    var menuProfile = profile
+    menuProfile.statusActions = [.groups, .recording]
+    let customMenu = try SettingsStore.decode(JSONEncoder().encode(menuProfile))
+    precondition(customMenu.statusActions == [.groups, .recording])
+    menuProfile.statusActions = []
+    let minimalMenu = try SettingsStore.decode(JSONEncoder().encode(menuProfile))
+    precondition(minimalMenu.statusActions == [])
     precondition(profile.shortcuts.extra[.pinCapture]?.title == "⇧⌘X")
+    precondition(profile.shortcuts.extra[.commands]?.title == "⌥⌘K")
+    precondition(profile.shortcuts.extra[.split]?.title == "⌃⌥W")
+    var trigger = SplitOptionTrigger()
+    precondition(trigger.update(code: 63, flags: .maskSecondaryFn, visible: false) == .none)
+    for option: Int64 in [58, 61] {
+      precondition(trigger.update(code: option, flags: .maskAlternate, visible: false) == .arm)
+      precondition(trigger.update(code: 56, flags: [.maskAlternate, .maskShift], visible: true) == .none)
+      precondition(trigger.update(code: option, flags: [], visible: true) == .release)
+      for flag: CGEventFlags in [.maskControl, .maskCommand, .maskShift, .maskSecondaryFn] {
+        precondition(trigger.update(code: option, flags: [.maskAlternate, flag], visible: false) == .cancel)
+        precondition(trigger.update(code: 59, flags: .maskAlternate, visible: false) == .none)
+        precondition(trigger.update(code: option, flags: [], visible: false) == .release)
+      }
+    }
+    precondition(trigger.update(code: 58, flags: .maskAlternate, visible: false) == .arm)
+    precondition(trigger.update(code: 61, flags: .maskAlternate, visible: true) == .none)
+    precondition(trigger.update(code: 58, flags: .maskAlternate, visible: true) == .none)
+    precondition(trigger.update(code: 59, flags: [.maskAlternate, .maskControl], visible: true) == .cancel)
+    precondition(trigger.update(code: 61, flags: .maskControl, visible: false) == .release)
+    var splitProfile = profile
+    precondition(profile.splitWithOption && profile.edgeSnap && profile.snapWithoutShift)
+    let defaultSplit = try SettingsStore.decode(JSONEncoder().encode(profile))
+    precondition(defaultSplit.splitWithOption && defaultSplit.snapWithoutShift)
+    splitProfile.splitWithOption = false
+    let withoutOption = try SettingsStore.decode(JSONEncoder().encode(splitProfile))
+    precondition(!withoutOption.splitWithOption && withoutOption.snapWithoutShift)
+    let savedWheel = try JSONSerialization.jsonObject(with: JSONEncoder().encode(splitProfile)) as? [String: Any]
+    precondition(savedWheel?["globeWheel"] as? Bool == false)
+    splitProfile.snapWithoutShift = false
+    let withoutGestures = try SettingsStore.decode(JSONEncoder().encode(splitProfile))
+    precondition(!withoutGestures.splitWithOption && !withoutGestures.snapWithoutShift && withoutGestures.edgeSnap)
+    splitProfile.splitWithOption = true
+    splitProfile.snapWithoutShift = true
+    precondition(splitProfile == profile)
+    print("PASS · Option wheel and unmodified edge snapping defaults and persisted opt-outs")
+    splitProfile.shortcuts.extra[.split] = nil
+    splitProfile.splitGap = 8
+    splitProfile.edgeSnap = false
+    let splitData = try JSONEncoder().encode(splitProfile)
+    precondition((try? SettingsStore.decode(splitData)) == splitProfile)
+    func legacySplit(_ profile: SettingsStore) throws -> SettingsStore {
+      var data = try JSONSerialization.jsonObject(with: JSONEncoder().encode(profile)) as! [String:Any]
+      var shortcuts = data["shortcuts"] as! [String:Any]
+      shortcuts.removeValue(forKey: "hasSplitPreference")
+      data["shortcuts"] = shortcuts
+      return try SettingsStore.decode(JSONSerialization.data(withJSONObject: data))
+    }
+    let splitUpgrade = try legacySplit(splitProfile)
+    precondition(splitUpgrade.shortcuts.extra[.split] == Shortcuts.splitKey)
+    splitProfile.shortcuts.panel = Shortcuts.splitKey
+    let conflicting = try legacySplit(splitProfile)
+    precondition(conflicting.shortcuts.extra[.split] == nil && conflicting.shortcuts.panel == Shortcuts.splitKey)
+    var removed = profile
+    removed.shortcuts.extra[.commands] = nil
+    let removedData = try JSONEncoder().encode(removed)
+    let preserved = try SettingsStore.decode(removedData)
+    precondition(preserved.shortcuts.extra[.commands] == nil)
+    var oldProfile = try JSONSerialization.jsonObject(with:removedData) as! [String:Any]
+    var oldKeys = oldProfile["shortcuts"] as! [String:Any]
+    oldKeys.removeValue(forKey:"hasCommandPreference")
+    oldProfile["shortcuts"] = oldKeys
+    let upgraded = try SettingsStore.decode(JSONSerialization.data(withJSONObject:oldProfile))
+    precondition(upgraded.shortcuts.extra[.commands] == Shortcuts.commandKey)
     var customized = profile
     customized.shortcuts.extra[.pinCapture] = nil
     customized.shortcuts.panel = Shortcuts.pinKey
@@ -263,13 +644,23 @@ struct IslandTests {
     print("PASS · secure field, plain text and non-text paste routing")
     try await snap("welcome")
     let prefs = PreferencesState()
-    let settingsView = NSHostingView(rootView: PreferencesView(model: model, state: prefs) {})
+    let settingsView = NSHostingView(rootView: PreferencesView(model: model, state: prefs) {}.isletButtonTheme())
     settingsView.frame = NSRect(x: 0, y: 0, width: 752, height: 568)
     let settingsWindow = NSWindow(contentRect: settingsView.frame, styleMask: [.titled], backing: .buffered, defer: false)
     settingsWindow.contentView = settingsView
-    for pane in [SettingsPane.general, .appearance, .shortcuts, .modes, .guide, .data] {
+    for pane in [SettingsPane.general, .statusMenu, .appearance, .commands, .shortcuts, .modes, .guide, .data] {
       prefs.pane = pane
       try await snap("settings-" + pane.rawValue, from: settingsView)
+      if pane == .appearance {
+        let original = model.profile.buttonTheme
+        model.profile.buttonTheme = .graphite
+        precondition(ButtonTheme.current == .graphite)
+        try await snap("settings-graphite", from: settingsView)
+        try await snap("welcome-graphite")
+        model.profile.buttonTheme = .system
+        precondition(ButtonTheme.current == .system)
+        model.profile.buttonTheme = original
+      }
     }
     prefs.pane = .clipboard
     try await snap("privacy-settings", from: settingsView)
@@ -319,6 +710,12 @@ struct IslandTests {
     precondition(beeps == 4)
     print("PASS · three timer beeps, no extra reminder, reset cancels remaining beeps")
     try await snap("live")
+    let timerFrame = panel.frame
+    model.pomodoro.reset(resting: true)
+    try await snap("live-rest")
+    precondition(model.pomodoro.time == "05:00" && panel.frame == timerFrame)
+    model.pomodoro.reset(resting: false)
+    precondition(model.pomodoro.time == "25:00")
     for n in 1...25 { live.recordCompletion("测试 \(n)") }
     precondition(live.recent.count == 20 && !live.active && live.recent.first?.message == "测试 25")
     live.removeHistory()
@@ -484,7 +881,20 @@ struct IslandTests {
       first.resizeImage(on: screen, center: .zero, factor: 0.6)
       precondition(first.frame.width < width && screen.visibleFrame.contains(first.frame))
       precondition(first.copyImage(to: board) && NSImage(pasteboard: board) != nil)
+      let wasEditing = model.editing
+      model.editing = true
+      precondition(model.canClearFromShortcut)
+      var refreshed = false
+      let changes = model.objectWillChange.sink { refreshed = true }
+      first.annotate()
+      precondition(refreshed && pins.annotating && !model.canClearPage && !model.canClearFromShortcut)
+      model.clearPage()
+      precondition(model.draft == sample)
+      refreshed = false
       first.close()
+      precondition(refreshed && !pins.annotating && model.canClearFromShortcut)
+      changes.cancel()
+      model.editing = wasEditing
       precondition(pins.windows.count == 1 && !first.isVisible)
       pins.closeAll()
       precondition(pins.windows.isEmpty)
@@ -553,6 +963,11 @@ struct IslandTests {
     model.draft = sample
     print("PASS · sample screenshot OCR, append to draft, remove and reset")
     try checkRecovery(in: scratch, note: note.files[0], image: qr.files[0])
+    try WorkspaceRegressionTests.run(in: scratch)
+    checkDragRegression()
+    try await checkExportRegression(in: scratch)
+    try await ClipboardRegressionTests.run()
+    try await checkSearchRegression(in: output)
     checkRecommendations()
     try checkBatchAccept()
     try await checkFileFinder(in: scratch, panel: panel) { try await snap($0) }
@@ -686,11 +1101,12 @@ struct IslandTests {
     if CommandLine.arguments.count > 1 {
       try await snap("clipboard", from: clipView)
     }
-    func key(_ code: UInt16, _ value: String, _ modifiers: NSEvent.ModifierFlags = []) {
+    func key(_ code: UInt16, _ value: String, _ modifiers: NSEvent.ModifierFlags = [],
+             repeating: Bool = false) {
       let event = NSEvent.keyEvent(
         with: .keyDown, location: .zero, modifierFlags: modifiers,
         timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: strip.windowNumber,
-        context: nil, characters: value, charactersIgnoringModifiers: value, isARepeat: false,
+        context: nil, characters: value, charactersIgnoringModifiers: value, isARepeat: repeating,
         keyCode: code)!
       strip.sendEvent(event)
     }
@@ -699,8 +1115,18 @@ struct IslandTests {
     precondition(state.selectedID == history.items[1].id)
     key(123, "")
     precondition(state.selectedID == history.items[0].id)
-    state.groupName = "测试"
-    state.addGroup()
+    state.creating = true
+    try await Task.sleep(for: .milliseconds(200))
+    guard let nameEditor = strip.firstResponder as? NSTextView else {
+      preconditionFailure("新建分组后应能直接输入名称")
+    }
+    nameEditor.insertText("测试", replacementRange: nameEditor.selectedRange())
+    try await Task.sleep(for: .milliseconds(50))
+    precondition(state.groupName == "测试" && state.query.isEmpty)
+    key(36, "\r")
+    try await Task.sleep(for: .milliseconds(200))
+    precondition(!state.creating && strip.firstResponder is NSTextView)
+    print("PASS · clipboard group field accepts typing and returns focus to search")
     let group = state.group!
     precondition(state.filtered.isEmpty)
     state.toggleMembership(history.items[2], in: group)
@@ -723,6 +1149,14 @@ struct IslandTests {
     state.showGroup()
     state.filter = .files
     precondition(state.filtered.count == 1)
+    do {
+      let open = model.openCommands
+      defer { model.openCommands = open }
+      var files: [URL]?
+      model.openCommands = { if case .files(let urls) = $0 { files = urls } }
+      key(49, " ")
+      precondition(files == note.files && clips.previewID == nil && state.query.isEmpty)
+    }
     pb.clearContents()
     precondition(pb.writeObjects([pictureURL as NSURL]))
     history.poll()
@@ -740,10 +1174,10 @@ struct IslandTests {
     key(53, "")
     precondition(clips.isVisible && !state.searchEditing)
     let beforePreview = pb.changeCount
-    func previewHost(_ id: UUID) -> NSHostingView<ClipImagePreview> {
+    func previewHost(_ id: UUID, line: UInt = #line) -> NSHostingView<ClipImagePreview> {
       guard let preview = strip.childWindows?.first(where: { $0.isVisible }),
         let host = preview.contentView as? NSHostingView<ClipImagePreview>
-      else { fatalError("Image preview is not attached to the history panel") }
+      else { fatalError("Missing image preview at line \(line), history visible=\(strip.isVisible), selected=\(state.selectedID == id), preview=\(clips.previewID == id)") }
       precondition(clips.previewID == id && state.selectedID == id && host.rootView.item.id == id)
       precondition(!preview.canBecomeKey && !preview.isKeyWindow && preview.frame.minY > frame.maxY)
       precondition(clips.containsClick(at: NSPoint(x: preview.frame.midX, y: preview.frame.midY)))
@@ -751,6 +1185,12 @@ struct IslandTests {
     }
     key(49, " ")
     let pictureHost = previewHost(fileID)
+    state.hoveredID = screenshotID
+    key(49, " ")
+    _ = previewHost(screenshotID)
+    key(123, "")
+    precondition(state.hoveredID == nil)
+    _ = previewHost(fileID)
     if CommandLine.arguments.count > 1 {
       try await snap("clipboard-preview", from: pictureHost)
     }
@@ -760,6 +1200,48 @@ struct IslandTests {
     _ = previewHost(fileID)
     key(53, "")
     precondition(clips.previewID == nil && clips.isVisible && pictureHost.window == nil)
+    // Space during a cache rebuild must never open a text panel for an image.
+    history.releaseThumbnails()
+    precondition(state.filtered.first?.canPreview == false)
+    key(49, " ")
+    precondition(clips.previewID == nil && state.query.isEmpty)
+    try await waitForPicture(fileID)
+    _ = previewHost(fileID)
+    key(53, "")
+    try await waitForPicture(screenshotID)
+    for _ in 0..<5 {
+      key(49, " ")
+      _ = previewHost(fileID)
+      key(124, "")
+      _ = previewHost(screenshotID)
+      key(123, "")
+      _ = previewHost(fileID)
+      key(53, "")
+      precondition(clips.previewID == nil && clips.isVisible)
+    }
+    print("PASS · image cache rebuild and repeated preview navigation")
+    state.filter = nil
+    state.hoveredID = fileID
+    key(49, " ")
+    _ = previewHost(fileID)
+    key(123, "")
+    precondition(state.selectedID == favorite.id && clips.previewID == nil && clips.isVisible)
+    do {
+      // Hovering a link while a picture is open must target the link just once.
+      let link = state.filtered.first { $0.kind == .link }!
+      let useSuggestion = state.useSuggestion
+      defer { state.useSuggestion = useSuggestion }
+      var opened: [UUID] = []
+      state.useSuggestion = { opened.append($0.id) }
+      state.hoveredID = fileID
+      key(49, " ")
+      _ = previewHost(fileID)
+      state.hoveredID = link.id
+      precondition(opened.isEmpty && clips.previewID == fileID)
+      key(49, " ")
+      key(49, " ", repeating: true)
+      precondition(opened == [link.id] && clips.previewID == nil)
+    }
     key(53, "")
     precondition(!clips.isVisible && pb.changeCount == beforePreview)
     print("PASS · Finder and PNG cards, image filter, floating preview, arrows and two-stage Escape")
@@ -869,8 +1351,29 @@ struct IslandTests {
     clips.toggle()
     try await Task.sleep(for:.milliseconds(300))
     try await snap("smart",from:clipView)
-    state.useSuggestion(history.items[0])
-    precondition(pb.string(forType:.string) == "rgb(51, 170, 255)")
+    let color = history.items[0]
+    let json = history.items[1]
+    state.hoveredID = json.id
+    key(49, " ")
+    precondition(clips.previewID == nil && state.query.isEmpty)
+    precondition(pb.string(forType: .string) == ClipSuggestion.json.output(json.searchable))
+    let converted = pb.changeCount
+    key(49, " ", repeating: true)
+    precondition(pb.changeCount == converted)
+    state.hoveredID = nil
+    state.selectedID = color.id
+    key(49, " ")
+    precondition(pb.string(forType: .string) == "rgb(51, 170, 255)")
+    do {
+      let commands = state.commands
+      defer { state.commands = commands }
+      var requested: UUID?
+      state.commands = { requested = $0.id }
+      let unchanged = pb.changeCount
+      state.performSpace(on: color, smart: false)
+      precondition(requested == color.id && pb.changeCount == unchanged)
+    }
+    print("PASS · Space follows hovered and selected suggestions, ignores repeat and respects smart settings")
     let staleCard = history.items[0]
     let savedDraft = model.draft
     let savedChange = pb.changeCount
@@ -1010,6 +1513,20 @@ struct IslandTests {
     state.undoRemoval()
     precondition(state.filtered.map(\.id) == [restoredItem.id])
     state.clear()
+    record("unrelated favorite")
+    let unrelated = history.items[0]
+    state.pin(unrelated)
+    record("preview until expiry")
+    let expiring = history.items.first { $0.id != unrelated.id }!
+    let lifetime = state.lifetime
+    state.lifetime = { 60 }
+    state.requestPreview(expiring)
+    precondition(clips.previewID == expiring.id)
+    state.requestPreview(expiring, now: expiring.date.addingTimeInterval(60))
+    precondition(clips.previewID == nil && state.selectedID == unrelated.id)
+    state.lifetime = lifetime
+    state.clear()
+    print("PASS · preview expiry closes the window before automatic selection of an unrelated card")
     let longText = String(repeating: "一段长文本和代码示例\n", count: 8000) + "末尾关键字"
     record(longText)
     record("短句")
@@ -1021,7 +1538,15 @@ struct IslandTests {
     let longCard = state.filtered[0]
     precondition(state.cardTitle(longCard).contains("末尾关键字") && state.selectedID == longCard.id)
     key(125, "")
-    key(49, " ")
+    do {
+      let open = model.openCommands
+      defer { model.openCommands = open }
+      var requested: String?
+      model.openCommands = { requested = $0?.text }
+      key(49, " ")
+      precondition(requested == longText && clips.previewID == nil)
+    }
+    state.requestPreview(longCard)
     let scroll = strip.childWindows?.first(where: { $0.isVisible })?.contentView as? NSScrollView
     precondition(clips.previewID == longCard.id && (scroll?.documentView as? NSTextView)?.string == longText)
     key(53, "")
@@ -1066,6 +1591,10 @@ struct IslandTests {
     precondition(model.shareItems.count == 2)
     model.selectAction(.zip)
     try await snap("pack")
+    let originalSize = model.profile.size
+    model.profile.size = .compact
+    try await snap("pack-compact")
+    model.profile.size = originalSize
     model.settings.password = "automatic-test-only"
     let packed = try await Worker.process(
       .zip, urls: model.entries.map(\.url), text: "", limit: 0, root: scratch,
@@ -1095,6 +1624,7 @@ struct IslandTests {
       "AirDrop system service supports files: ",
       service?.canPerform(withItems: model.shareItems) == true)
     model.clear()
+    try await WorkspaceRegressionTests.checkArchiveCommand(desktop, archives: packed.files, in: scratch)
     var unpack = ArchiveSettings()
     unpack.password = "automatic-test-only"
     let batch = try await Worker.process(
@@ -1125,6 +1655,7 @@ struct IslandTests {
     precondition(stress.clearNotice.isEmpty && stress.files.isEmpty && stress.draft == sample)
     print("PASS · 200 clear/undo cycles and real 10-second expiry")
     print("PASS · ZIP preview, encrypted selective and batch extraction, sharing selection")
+    try await checkEdgeLayout(desktop)
     print(
       "PASS · clipboard text/files/image, QR round trip, Markdown, mixed list, PDF, results and reset"
     )
@@ -1157,6 +1688,30 @@ final class FixtureDrag: NSObject, NSDraggingInfo {
 }
 
 extension IslandTests {
+  static func checkSearchFocusLoss(_ commands: CommandPalette) async throws {
+    // Exercise the real field editor and window delegate independently of ranking.
+    commands.toggle(nil)
+    guard let panel = commands.window else { preconditionFailure("Command panel did not open") }
+    defer { commands.close() }
+    for _ in 0..<40 where !(panel.firstResponder is NSTextView) {
+      try await Task.sleep(for: .milliseconds(20))
+    }
+    precondition(panel.isKeyWindow && panel.firstResponder is NSTextView,
+                 "Opening the command panel must focus its text field")
+    commands.query = "设置"
+    precondition(commands.searching && commands.rows.count >= SettingsPane.allCases.count)
+    let other = EditorPanel(contentRect: CGRect(x: -12000, y: -12000, width: 10, height: 10),
+                            styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+    defer { other.orderOut(nil) }
+    other.makeKeyAndOrderFront(nil)
+    precondition(commands.window == nil && !commands.searching && commands.rows.isEmpty
+                 && commands.query.isEmpty, "Losing focus must close the panel and cancel search")
+    try await Task.sleep(for: .milliseconds(160))
+    precondition(commands.window == nil && commands.rows.isEmpty && !commands.searching,
+                 "A dismissed search must never repopulate the panel")
+    print("PASS · real field editor focus, dismissal during first search and stale result cancellation")
+  }
+
   static func checkFileFinder(
     in scratch: URL, panel: IslandPanel, snap: (String) async throws -> Void
   ) async throws {
@@ -1525,6 +2080,7 @@ extension IslandTests {
     wrong.report = { message = $0 }
     let blocked = fresh()
     wrong.start(blocked, enabled: true)
+    try await ClipboardRegressionTests.waitForRestore(wrong)
     precondition(!message.isEmpty && blocked.history.items.isEmpty && !wrong.flush())
     wrong.stop()
     let untouched = try Data(contentsOf: index)
@@ -1534,6 +2090,7 @@ extension IslandTests {
     let restored = fresh()
     let next = ClipBackup(store: store())
     next.start(restored, enabled: true)
+    try await ClipboardRegressionTests.waitForRestore(next)
     precondition(board.changeCount == generation)
     precondition(restored.history.items.map(ClipPosition.init) == positions)
     precondition(restored.groups == state.groups && restored.history.items[0].pinned)

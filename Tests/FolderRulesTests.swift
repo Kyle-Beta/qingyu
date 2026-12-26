@@ -49,12 +49,19 @@ enum FolderRulesTests {
     precondition(before == after, "预览更改了文件夹")
 
     // Protection applies to both the original and the moved path when undoing.
+    let alias = root.appendingPathComponent("别名", isDirectory: true)
+    try fm.createSymbolicLink(at: alias, withDestinationURL: inbox)
+    let held = Set(plan.map { alias.appendingPathComponent($0.name).path })
+    precondition(folder.apply(plan, undo: false, protected: held).isEmpty)
+    precondition(exists("发票.PDF") && !exists("报销"))
     let protected = Set(["普通.docx", "draft"].map { file($0).standardizedFileURL.path })
     let moved = folder.apply(plan, undo: false, protected: protected)
     precondition(moved.count == 1 && moved[0].name == "发票.PDF")
     precondition(!exists("发票.PDF") && !exists("文档") && !exists("草稿"))
     try verify("报销/发票.PDF")
     let target = file("报销/发票.PDF").standardizedFileURL.path
+    let aliasTarget = alias.appendingPathComponent("报销/发票.PDF").path
+    precondition(folder.apply(moved, undo: true, protected: [aliasTarget]).isEmpty)
     precondition(folder.apply(moved, undo: true, protected: [target]).isEmpty)
     try write("发票.PDF", "另一个同名文件")
     precondition(folder.apply(moved, undo: true, protected: []).isEmpty)

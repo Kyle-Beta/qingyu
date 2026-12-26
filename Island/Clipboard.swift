@@ -30,6 +30,19 @@ struct ClipGroup: Identifiable, Codable, Equatable {
   var members: Set<UUID> = []
 }
 
+extension ClipItem {
+  enum SpaceAction: Equatable {
+    case preview, suggestion(ClipSuggestion), commands
+  }
+
+  func spaceAction(smart: Bool) -> SpaceAction {
+    // Finder image cards can still be waiting for their first thumbnail.
+    if isPreviewPending || (isImagePreview && canPreview) { return .preview }
+    if smart, let suggestion { return .suggestion(suggestion) }
+    return .commands
+  }
+}
+
 @MainActor
 final class ClipState: ObservableObject {
   let history: ClipHistory
@@ -60,8 +73,28 @@ final class ClipState: ObservableObject {
   @Published var creating = false
   @Published var groupName = ""
   @Published var confirmingClear = false
+  struct LinkPrompt {
+    let id: UUID
+    let revision: UUID
+    let task: String
+  }
+  private var linkExpiry: AnyCancellable?
+  @Published var pendingLinkPrompt: LinkPrompt? {
+    didSet {
+      if pendingLinkPrompt == nil { linkExpiry = nil }
+      else { refreshLinkExpiry(in: history.items, after: lifetime()) }
+    }
+  }
   @Published private(set) var pendingDeletionCount = 0
-  private var pendingRemoval: Set<UUID> = []
+  // A batch tracks each card ID and its copy revision when the dialog opens.
+  // Only a separate request to clear all has no snapshot.
+  private var pendingRemoval: [UUID: UUID]?
+  let wheelScroll = PassthroughSubject<CGFloat, Never>()
+  @Published var hoveredID: UUID?
+  var spaceTarget: ClipItem? {
+    if let hoveredID, let item = filtered.first(where: { $0.id == hoveredID }) { return item }
+    return filtered.first { $0.id == selectedID }
+  }
   @Published var focusToken = 0
   @Published var selectedID: UUID? {
     didSet { if selectedID != pendingPreview { pendingPreview = nil } }
@@ -74,14 +107,30 @@ final class ClipState: ObservableObject {
   @Published var searchEditing = false
   @Published var showNumbers = false
   var commit: ([ClipItem], Bool, Bool) -> Void = { _, _, _ in }
+  var quickAI: (ClipItem, String) -> Void = { _,_ in }
+  var commands: (ClipItem) -> Void = { _ in }
   var useSuggestion: (ClipItem) -> Void = { _ in }
   var collect: ([ClipItem]) -> Void = { _ in }
   var showPreview: (ClipItem) -> Void = { _ in }
   var endPreview: () -> Bool = { false }
   private var pendingPreview: UUID?
 
+  func performSpace(on item: ClipItem, smart: Bool) {
+    switch item.spaceAction(smart: smart) {
+    case .preview:
+      requestPreview(item)
+    case .suggestion:
+      _ = cancelPreview()
+      useSuggestion(item)
+    case .commands:
+      _ = cancelPreview()
+      commands(item)
+    }
+  }
+
   // A short press during the first decode should never type into the search field.
-  func requestPreview(_ selection: ClipItem) {
+  func requestPreview(_ selection: ClipItem, now: Date = Date()) {
+    history.expire(after: lifetime(), now: now)
     // The menu may have opened before the thumbnail finished.
     guard let item = filtered.first(where: { $0.id == selection.id }) else { return }
     if item.canPreview {
@@ -91,8 +140,47 @@ final class ClipState: ObservableObject {
     } else if item.isPreviewPending {
       _ = endPreview()
       selectedID = item.id
-      pendingPreview = pendingPreview == item.id ? nil : item.id
+      if pendingPreview == item.id { pendingPreview = nil }
+      else { awaitThumbnail(item) }
     }
+  }
+
+  // Thumbnail and selection observers run inside a published update. Check
+  // the deadline without mutating history from inside its own notification.
+  func allowsPreview(_ item: ClipItem) -> Bool {
+    let seconds = lifetime()
+    return item.pinned || seconds <= 0 || Date().timeIntervalSince(item.date) < Double(seconds)
+  }
+
+  // Full link parameters must disappear at the card's deadline, even when the
+  // next periodic history cleanup is still several seconds away. Never retain
+  // the payload in the timer, and cancel it on dismissal or a revision change.
+  fileprivate func refreshLinkExpiry(in items: [ClipItem], after seconds: Int) {
+    guard let prompt = pendingLinkPrompt else { return }
+    linkExpiry = nil
+    guard let item = items.first(where: { $0.id == prompt.id && $0.searchRevision == prompt.revision })
+    else { pendingLinkPrompt = nil; return }
+    guard !item.pinned && seconds > 0 else { return }
+    let deadline = item.date.addingTimeInterval(Double(seconds))
+    guard deadline > Date() else { pendingLinkPrompt = nil; return }
+    let timer = Timer(fire: deadline, interval: 0, repeats: false) { [weak self] _ in
+      MainActor.assumeIsolated {
+        guard let self, self.pendingLinkPrompt?.revision == prompt.revision else { return }
+        self.history.expire(after: self.lifetime())
+        // A wall-clock adjustment may have moved the deadline into the future.
+        if self.pendingLinkPrompt != nil {
+          self.refreshLinkExpiry(in: self.history.items, after: self.lifetime())
+        }
+      }
+    }
+    RunLoop.main.add(timer, forMode: .common)
+    linkExpiry = AnyCancellable { timer.invalidate() }
+  }
+
+  func awaitThumbnail(_ item: ClipItem) {
+    guard item.isPreviewPending else { return }
+    pendingPreview = item.id
+    if item.isImagePreview { history.rebuildThumbnails() }
   }
 
   func cancelPreview() -> Bool {
@@ -125,7 +213,11 @@ final class ClipState: ObservableObject {
         marked.removeAll { !ids.contains($0) }
       }
     }
-    if !visible.contains(where: { $0.id == selectedID }) { selectedID = visible.first?.id }
+    if !visible.contains(where: { $0.id == selectedID }) {
+      // An automatic replacement must not reveal another card's contents.
+      if selectedID != nil { _ = cancelPreview() }
+      selectedID = visible.first?.id
+    }
   }
 
   var close = {}
@@ -140,6 +232,7 @@ final class ClipState: ObservableObject {
     updates = history.$items.sink { [weak self] items in
       guard let self else { return }
       self.entries = items
+      if self.pendingLinkPrompt != nil { self.refreshLinkExpiry(in: items, after: self.lifetime()) }
       if !self.searchMatches.isEmpty {
         let revisions = Set(items.map(\.searchRevision))
         self.searchMatches = self.searchMatches.filter { revisions.contains($0.key) }
@@ -154,7 +247,8 @@ final class ClipState: ObservableObject {
         let item = items.first(where: { $0.id == id }), !item.isPreviewPending
       {
         self.pendingPreview = nil
-        if item.isImagePreview && !self.creating && !self.confirmingClear {
+        if item.isImagePreview && item.canPreview && self.allowsPreview(item)
+          && self.selectedID == id && !self.creating && !self.confirmingClear {
           self.showPreview(item)
         }
       }
@@ -208,6 +302,10 @@ final class ClipState: ObservableObject {
   }
 
   func cardTitle(_ item: ClipItem) -> String {
+    item.kind == .link ? item.title : matchedExcerpt(item)
+  }
+
+  func matchedExcerpt(_ item: ClipItem) -> String {
     guard !searchTerm.isEmpty, let match = searchMatches[item.searchRevision] else { return item.title }
     if let excerpt = match.excerpt {
       if item.kind == .text { return excerpt }
@@ -270,6 +368,7 @@ final class ClipState: ObservableObject {
   }
 
   func shift(_ delta: Int, extending: Bool = false) {
+    hoveredID = nil
     let list = filtered
     guard !list.isEmpty else { return }
     let index = list.firstIndex { $0.id == selectedID } ?? 0
@@ -326,7 +425,10 @@ final class ClipState: ObservableObject {
     }
     selectedID = item.id
   }
-  func pin(_ item: ClipItem) {
+  func pin(_ item: ClipItem, now: Date = Date()) {
+    // A pin must not revive expired content. Unpinning an old favorite
+    // removes it immediately, before any observer can see it as unpinned.
+    history.expire(after: lifetime(), now: now, unpinning: item.id)
     history.togglePin(item.id)
     if filtered.contains(where: { $0.id == item.id }) { selectedID = item.id }
   }
@@ -342,44 +444,65 @@ final class ClipState: ObservableObject {
   }
 
   func deleteSelection() {
-    let visible = Set(filtered.map(\.id))
-    let requested = Set(marked.isEmpty ? selectedID.map { [$0] } ?? [] : marked).intersection(visible)
-    guard !requested.isEmpty else { return }
+    let ids = Set(marked.isEmpty ? selectedID.map { [$0] } ?? [] : marked)
+    let requested = filtered.filter { ids.contains($0.id) }
+    guard let first = requested.first else { return }
     _ = cancelPreview()
     if requested.count == 1 {
-      removeVisible(requested)
+      removeVisible([first.id])
     } else {
-      pendingRemoval = requested
+      pendingRemoval = Dictionary(uniqueKeysWithValues: requested.map { ($0.id, $0.searchRevision) })
       pendingDeletionCount = requested.count
       confirmingClear = true
     }
   }
 
   func requestClear() {
-    pendingRemoval.removeAll()
+    pendingRemoval = nil
     pendingDeletionCount = 0
     confirmingClear = true
   }
 
   func cancelRemoval() {
-    pendingRemoval.removeAll()
+    pendingRemoval = nil
     pendingDeletionCount = 0
     confirmingClear = false
   }
 
   func confirmRemoval() {
     guard confirmingClear else { return }
-    let ids = pendingRemoval
+    let versions = pendingRemoval
     cancelRemoval()
-    if ids.isEmpty { clear() } else { removeVisible(ids) }
+    guard let versions else { clear(); return }
+    // A repeat copy can reuse the ID with different rich text or source data.
+    let unchanged = filtered.filter { versions[$0.id] == $0.searchRevision }
+    removeVisible(Set(unchanged.map(\.id)))
   }
 
   var lifetime: () -> Int = { 0 }
-  private typealias UndoBatch = (cards: [(Int, ClipItem)], groups: [ClipGroup], deadline: Date)
+  var pageDuration: () -> TimeInterval = { 0 }
+  private typealias UndoBatch = (
+    cards: [(Int, ClipItem)], groups: [ClipGroup], deadline: Date, inheritedPins: Set<UUID>,
+    backup: ClipHistory.BackupBoundary?
+  )
   @Published private var undoBatch: UndoBatch?
   private var undoTimeout: Task<Void, Never>?
   var canUndoRemoval: Bool { undoBatch != nil }
   var deletedCount: Int { undoBatch?.cards.count ?? 0 }
+
+  // Restore may finish between deleting a just-copied card and undoing it.
+  // Retain only its metadata, without extending the batch or card deadline.
+  func mergeUndoMetadata(pins: Set<UUID>, groups: [ClipGroup], saved: [ClipItem]) {
+    guard var batch = undoBatch, batch.deadline > Date() else { return }
+    let pending = Set(batch.cards.map { $0.1.id })
+    batch.inheritedPins = pins.intersection(pending)
+    batch.backup = ClipHistory.BackupBoundary(saved)
+    for var group in groups where !group.members.isDisjoint(with: pending) {
+      group.members.formIntersection(pending)
+      batch.groups.append(group)
+    }
+    undoBatch = batch
+  }
 
   func discardUndo() {
     guard undoBatch != nil else { return }
@@ -392,7 +515,8 @@ final class ClipState: ObservableObject {
     guard let batch = undoBatch else { return }
     discardUndo()
     guard batch.deadline > Date() else { return }
-    let restored = history.restore(batch.cards, lifetime: lifetime())
+    let restored = history.restore(batch.cards, lifetime: lifetime(), inheritedPins: batch.inheritedPins,
+                                   backup: batch.backup)
     guard !restored.isEmpty else {
       feedback = "记录已过期、重复或空间不足"
       return
@@ -422,7 +546,7 @@ final class ClipState: ObservableObject {
     let removed = entries.enumerated().compactMap { index, item in
       actual.contains(item.id) ? (index, item) : nil
     }
-    undoBatch = (removed, groups, Date().addingTimeInterval(10))
+    undoBatch = (removed, groups, Date().addingTimeInterval(10), [], nil)
     undoTimeout = Task { [weak self] in
       do { try await Task.sleep(for: .seconds(10)) } catch { return }
       self?.discardUndo()
@@ -458,6 +582,10 @@ private final class ClipWindow: NSPanel {
   override func cancelOperation(_ sender: Any?) { state.close() }
 
   private func handle(_ event: NSEvent) -> Bool {
+    if state.pendingLinkPrompt != nil {
+      if event.keyCode == 53 { state.pendingLinkPrompt = nil; return true }
+      return false
+    }
     let text = firstResponder as? NSTextView
     if text?.hasMarkedText() == true || attachedSheet != nil { return false }
     let mods = event.modifierFlags.intersection([.command, .control, .option, .shift])
@@ -517,10 +645,8 @@ private final class ClipWindow: NSPanel {
         if !event.isARepeat { state.select(plain: mods == .shift) }
         return true
       case 49 where mods.isEmpty && !editingSearch:
-        guard let item = state.filtered.first(where: { $0.id == state.selectedID }),
-          item.canPreview || item.isPreviewPending
-        else { return false }
-        if !event.isARepeat { state.requestPreview(item) }
+        guard let item = state.spaceTarget else { return false }
+        if !event.isARepeat { state.performSpace(on: item, smart: CommandPalette.smart) }
         return true
       case 51, 117:
         guard mods.isEmpty, !editingSearch else { return false }
@@ -556,6 +682,14 @@ private final class ClipWindow: NSPanel {
     handle(event) || super.performKeyEquivalent(with: event)
   }
   override func sendEvent(_ event: NSEvent) {
+    if event.type == .scrollWheel, attachedSheet == nil, state.pendingLinkPrompt == nil,
+      event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty,
+      abs(event.scrollingDeltaY) > abs(event.scrollingDeltaX), !state.filtered.isEmpty
+    {
+      // Discrete wheels report lines, precise devices report points.
+      state.wheelScroll.send(-event.scrollingDeltaY * (event.hasPreciseScrollingDeltas ? 1 : 48))
+      return
+    }
     if event.type == .flagsChanged { state.showNumbers = event.modifierFlags.contains(.command) }
     if event.type == .keyDown && handle(event) { return }
     super.sendEvent(event)
@@ -594,6 +728,7 @@ final class ClipboardController: NSObject, NSWindowDelegate {
     state = ClipState(ClipHistory(board: board))
     super.init()
     state.lifetime = { [weak model] in model?.clipLifetime ?? 0 }
+    state.pageDuration = { [weak model] in model?.profile.pageDuration ?? 0 }
     state.close = { [weak self] in self?.cancel() }
     state.endPreview = { [weak self] in self?.preview.close() ?? false }
     state.showPreview = { [weak self] item in
@@ -609,20 +744,35 @@ final class ClipboardController: NSObject, NSWindowDelegate {
     state.$selectedID.removeDuplicates().sink { [weak self] id in
       guard let self, let previous = self.preview.currentID, previous != id else { return }
       guard let window = self.window, let next = self.state.filtered.first(where: { $0.id == id }),
-        next.canPreview
+        next.hasImageCard, self.state.allowsPreview(next)
       else {
         self.preview.close()
         return
       }
-      self.preview.show(next, above: window)
+      if next.canPreview {
+        self.preview.show(next, above: window)
+      } else {
+        self.preview.close()
+        self.state.awaitThumbnail(next)
+      }
     }.store(in: &subscriptions)
+    state.quickAI = { [weak self] selection,task in
+      guard let self, let item = self.currentItems([selection])?.first,
+        let text = CommandInput(item.payload).text,
+        let shown = CommandInput(selection.payload).text, text.utf8.elementsEqual(shown.utf8)
+      else { return }
+      if let error = self.model.quickAI(text,task) {self.state.feedback=error}
+    }
+    state.commands = { [weak self] selection in
+      guard let self, let item = self.currentItems([selection])?.first else { return }
+      self.model.openCommands(CommandInput(item.payload))
+    }
     state.useSuggestion = { [weak self] selection in
       guard let self, let item = self.currentItems([selection])?.first,
         let suggestion = item.suggestion else { return }
-      if case let .web(url) = suggestion {
-        guard self.board.name == .general else { return }
-        if NSWorkspace.shared.open(url) { self.dismiss() }
-        else { self.state.feedback = "无法打开网页" }
+      if self.board.name == .general, let opened = suggestion.openTarget() {
+        if opened { self.dismiss() }
+        else { self.state.feedback = "无法打开目标" }
         return
       }
       guard let result = suggestion.output(item.searchable) else {
@@ -683,6 +833,9 @@ final class ClipboardController: NSObject, NSWindowDelegate {
       guard let self else { return }
       self.expiryTimer?.invalidate()
       self.expiryTimer = nil
+      // @Published sends the new value before model.clipLifetime changes.
+      // Use it even if expiry synchronously refreshed the list of cards.
+      defer { self.state.refreshLinkExpiry(in: self.state.history.items, after: seconds) }
       guard seconds > 0 else { return }
       self.state.history.expire(after: seconds)
       let timer = Timer(timeInterval: 30, repeats: true) { [weak self] _ in
@@ -763,7 +916,10 @@ final class ClipboardController: NSObject, NSWindowDelegate {
     let host = NSHostingView(rootView: ClipHost(state: state))
     panel.host = host
     host.sizingOptions = []
-    container.embed(host, frame: frame, radius: 0)
+    container.addGlass(radius: 0)
+    host.frame = frame
+    host.autoresizingMask = [.width, .height]
+    container.addSubview(host)
     panel.contentView = container
     return panel
   }
@@ -838,9 +994,11 @@ final class ClipboardController: NSObject, NSWindowDelegate {
   }
 
   func dismiss() {
+    state.pendingLinkPrompt = nil
     _ = state.cancelPreview()
     guard isVisible else { return }
     state.discardUndo()
+    state.hoveredID = nil
     window?.orderOut(nil)
     // Keep recording copies, but detach the card views and their timelines while hidden.
     window?.host?.rootView = ClipHost(state: nil)

@@ -62,12 +62,12 @@ import Darwin
         @discardableResult func pack(_ inputs: [URL], _ file: URL, _ format: String = "zip", _ level: Int = 5,
                                     password: String? = nil, junk: Bool = true) async throws -> Int {
             var value = 0.0
-            let count = try await PackTool.pack(inputs, output: file, format: format, level: level, password: password, excludeJunk: junk) { progress in
+            let packed = try await PackTool.pack(inputs, output: file, format: format, level: level, password: password, excludeJunk: junk) { progress in
                 precondition(progress >= value && progress <= 1)
                 value = progress
             }
-            precondition(value == 1)
-            return count
+            precondition(value == 1 && !packed.exceedsPreviewLimit && packed.size > 0)
+            return packed.count
         }
         for format in ["zip", "7z", "tar.gz"] {
             for level in [1, 5, 9] {
@@ -139,9 +139,30 @@ import Darwin
         let other = try Data(contentsOf: target)
         precondition(other == content)
         try fm.removeItem(at: target)
+        let invalid = first.appendingPathComponent("换\n行.txt")
+        try content.write(to: invalid)
+        for batch in [[invalid], [first]] {
+            do { try await pack(batch, target); fatalError("unreadable path accepted") }
+            catch { precondition(error.localizedDescription.contains("重命名")) }
+            precondition(!fm.fileExists(atPath: target.path))
+        }
+        try fm.removeItem(at: invalid)
         try fm.createSymbolicLink(at: first.appendingPathComponent("link"), withDestinationURL: second)
         do { try await pack([first], target); fatalError("symlink accepted") } catch {}
         precondition(!fm.fileExists(atPath: target.path))
         print("Junk toggle, abort, cleanup and symlink rejection OK")
+        let sparse = root.appendingPathComponent("sparse")
+        try Data().write(to: sparse)
+        let writer = try FileHandle(forWritingTo: sparse)
+        try writer.truncate(atOffset: 257 << 20)
+        try writer.close()
+        let packed = try await PackTool.pack([sparse], output: target, format: "zip", level: 5,
+                                             password: nil, excludeJunk: false) { _ in }
+        precondition(packed.count == 1 && packed.exceedsPreviewLimit)
+        do {
+            _ = try await ArchiveTool.list(target, password: nil)
+            fatalError("expansion protection bypassed")
+        } catch { precondition(error.localizedDescription.contains("超出限制")) }
+        print("PASS · high-ratio ZIP carries preview warning without weakening extraction limits")
     }
 }

@@ -14,13 +14,239 @@ enum ClipPayload: Equatable, Codable {
   case text(String, url: String?, formats: [String: Data])
   case files([URL])
   case image(Data, type: String)
+
+  // Look at each representation without rendering untrusted HTML or loading links.
+  static func containsAPIKey(_ value: String, url: String?, formats: [String: Data] = [:]) -> Bool {
+    func matches(_ text: String) -> Bool {
+      var copy = text
+      return copy.withUTF8 { containsKey($0) }
+    }
+    if matches(value) { return true }
+    // Canonically equivalent strings can contain different credential bytes.
+    if let url, !url.utf8.elementsEqual(value.utf8), matches(url) { return true }
+    return formats.contains { type, data in
+      data.withUnsafeBytes { containsKey($0.bindMemory(to: UInt8.self), format: type) }
+    }
+  }
+
+  // Search the original bytes in place. A multi-megabyte HTML or RTF copy
+  // usually has very few escapes that can contribute to a key.
+  private static func find(_ byte: UInt8, in bytes: UnsafeBufferPointer<UInt8>, from start: Int = 0) -> Int? {
+    guard start < bytes.count, let base = bytes.baseAddress else { return nil }
+    if base[start] == byte { return start }
+    guard let hit = memchr(base + start, Int32(byte), bytes.count - start) else { return nil }
+    return hit - UnsafeMutableRawPointer(mutating: base)
+  }
+
+  private static func literalKey(_ bytes: UnsafeBufferPointer<UInt8>) -> Bool {
+    func word(_ b: UInt8) -> Bool {
+      (65...90).contains(b) || (97...122).contains(b) || (48...57).contains(b) || b == 95
+    }
+    guard let first = find(UInt8(ascii: "s"), in: bytes), first <= bytes.count - 23 else { return false }
+    for i in first...(bytes.count - 23) where bytes[i] == UInt8(ascii: "s")
+      && bytes[i + 1] == UInt8(ascii: "k") && bytes[i + 2] == UInt8(ascii: "-")
+    {
+      if i > 0 && word(bytes[i-1]) { continue }
+      if bytes[(i+3)..<(i+23)].allSatisfy({ word($0) || $0 == 45 }) { return true }
+    }
+    return false
+  }
+
+  private static func digit(_ c: UInt8) -> UInt8? {
+    switch c {
+    case 48...57: return c - 48
+    case 65...70: return c - 55
+    case 97...102: return c - 87
+    default: return nil
+    }
+  }
+
+  static func hexByte(_ high: UInt8, _ low: UInt8) -> UInt8? {
+    guard let hi = digit(high), let lo = digit(low) else { return nil }
+    return (hi << 4) | lo
+  }
+
+  // HTML permits leading zeroes and a numeric reference without a semicolon.
+  // Consume the whole digit run without overflowing or allocating a String.
+  private static func number(_ bytes: UnsafeBufferPointer<UInt8>, at index: inout Int,
+                             radix: Int = 10) -> UInt8? {
+    let start = index
+    var value = 0
+    while index < bytes.count, let d = digit(bytes[index]), d < radix {
+      value = value * radix + Int(d)
+      guard value <= 255 else { return nil }
+      index += 1
+    }
+    return index > start ? UInt8(value) : nil
+  }
+
+  private static func htmlEntity(_ bytes: UnsafeBufferPointer<UInt8>, at index: inout Int) -> UInt8? {
+    if bytes[index] == UInt8(ascii: "#") {
+      index += 1
+      let hex = index < bytes.count && (bytes[index] == UInt8(ascii: "x") || bytes[index] == UInt8(ascii: "X"))
+      if hex { index += 1 }
+      guard let value = number(bytes, at: &index, radix: hex ? 16 : 10) else { return nil }
+      if index < bytes.count && bytes[index] == UInt8(ascii: ";") { index += 1 }
+      return value
+    }
+    // Named HTML references that expand to key or URL escape characters.
+    let tail = bytes[index...]
+    switch bytes[index] {
+    case UInt8(ascii: "l") where tail.starts(with: "lowbar;".utf8):
+      index += 7; return UInt8(ascii: "_")
+    case UInt8(ascii: "U") where tail.starts(with: "UnderBar;".utf8):
+      index += 9; return UInt8(ascii: "_")
+    case UInt8(ascii: "p") where tail.starts(with: "percnt;".utf8):
+      index += 7; return UInt8(ascii: "%")
+    case UInt8(ascii: "T") where tail.starts(with: "Tab;".utf8):
+      index += 4; return 9
+    case UInt8(ascii: "N") where tail.starts(with: "NewLine;".utf8):
+      index += 8; return 10
+    default: return nil
+    }
+  }
+
+  // Skip unchanged spans with memchr and only allocate on a valid escape.
+  private static func decode(_ bytes: UnsafeBufferPointer<UInt8>, marker: UInt8) -> [UInt8]? {
+    // After rich-text decoding an "s" must be literal or come from %73.
+    // Even an escaped "7" (%37) still contains a 7. Avoid walking long
+    // sequences of percent signs when no key can start anywhere.
+    if marker == UInt8(ascii: "%"), find(UInt8(ascii: "s"), in: bytes) == nil,
+      find(UInt8(ascii: "7"), in: bytes) == nil { return nil }
+    var decoded = [UInt8]()
+    var start = 0, search = 0
+    while let i = find(marker, in: bytes, from: search), i + 1 < bytes.count {
+      var end = i + 1
+      search = end
+      let value: UInt8?
+      var second: UInt8?
+      switch marker {
+      case UInt8(ascii: "&"):
+        if bytes[end] == UInt8(ascii: "f"), bytes[end...].starts(with: "fjlig;".utf8) {
+          value = UInt8(ascii: "f")
+          second = UInt8(ascii: "j")
+          end += 6
+        } else { value = htmlEntity(bytes, at: &end) }
+      case UInt8(ascii: "\\"):
+        if bytes[end] == UInt8(ascii: "'"), end + 2 < bytes.count {
+          value = hexByte(bytes[end + 1], bytes[end + 2])
+          end += 3
+        } else if bytes[end] == UInt8(ascii: "u") {
+          end += 1
+          value = number(bytes, at: &end)
+          guard end < bytes.count else { continue }
+          end += 1  // RTF Unicode fallback character.
+        } else { continue }
+      default:
+        guard end + 1 < bytes.count else { continue }
+        value = hexByte(bytes[end], bytes[end + 1])
+        end += 2
+      }
+      guard let value else { continue }
+      if start == 0 { decoded.reserveCapacity(bytes.count) }
+      if i > start { decoded.append(contentsOf: bytes[start..<i]) }
+      decoded.append(value)
+      if let second { decoded.append(second) }
+      start = end
+      search = end
+    }
+    guard start > 0 else { return nil }
+    decoded.append(contentsOf: bytes[start...])
+    return decoded
+  }
+
+  // Style changes can split a single word into several RTF runs. Scan a
+  // plain-byte projection too, without invoking an RTF or HTML renderer.
+  private static func joinedRTF(_ bytes: UnsafeBufferPointer<UInt8>) -> [UInt8] {
+    func letter(_ b: UInt8) -> Bool { (65...90).contains(b) || (97...122).contains(b) }
+    var text = [UInt8]()
+    text.reserveCapacity(bytes.count)
+    var i = 0
+    while i < bytes.count {
+      let byte = bytes[i]
+      i += 1
+      switch byte {
+      case 10, 13, UInt8(ascii: "{"), UInt8(ascii: "}"): continue
+      case UInt8(ascii: "\\") where i < bytes.count:
+        guard letter(bytes[i]) else {
+          // Escaped braces and backslashes are literal text.
+          let symbol = bytes[i]
+          i += 1
+          if symbol == 123 || symbol == 125 || symbol == 92 { text.append(symbol) }
+          continue
+        }
+        let start = i
+        while i < bytes.count && letter(bytes[i]) { i += 1 }
+        let control = bytes[start..<i]
+        if control.elementsEqual("par".utf8) || control.elementsEqual("line".utf8)
+          || control.elementsEqual("tab".utf8) { text.append(32) }
+        if i + 1 < bytes.count, bytes[i] == 45, (48...57).contains(bytes[i + 1]) { i += 1 }
+        while i < bytes.count && (48...57).contains(bytes[i]) { i += 1 }
+        if i < bytes.count && bytes[i] == 32 { i += 1 }
+      default: text.append(byte)
+      }
+    }
+    return text
+  }
+
+  private static func containsJoinedKey(_ bytes: UnsafeBufferPointer<UInt8>, format: String) -> Bool {
+    // Even after percent encoding, 's' and 'k' need a literal s/7 and k/6.
+    guard find(115, in: bytes) != nil || find(55, in: bytes) != nil,
+          find(107, in: bytes) != nil || find(54, in: bytes) != nil else { return false }
+    let joined: [UInt8]
+    if format == NSPasteboard.PasteboardType.rtf.rawValue {
+      joined = joinedRTF(bytes)
+    } else {
+      // URL parsing strips ASCII tabs and line breaks after HTML entity
+      // expansion, including inside percent escapes in the URL.
+      guard find(9, in: bytes) != nil || find(10, in: bytes) != nil || find(13, in: bytes) != nil
+      else { return false }
+      joined = bytes.filter { $0 != 9 && $0 != 10 && $0 != 13 }
+    }
+    return joined.withUnsafeBufferPointer { containsKey($0) }
+  }
+
+  private static func containsKey(_ bytes: UnsafeBufferPointer<UInt8>, format: String? = nil) -> Bool {
+    guard bytes.count >= 23 else { return false }
+    if format != nil && find(0, in: bytes) != nil {
+      return bytes.filter { $0 != 0 }.withUnsafeBufferPointer { containsKey($0, format: format) }
+    }
+    if literalKey(bytes) { return true }
+    var decoded: [UInt8]?
+    // Decode rich text first, then at most two percent-encoding layers.
+    let percent = UInt8(ascii: "%")
+    let markers = format != nil ? [UInt8(ascii: "&"), UInt8(ascii: "\\"), percent, percent] : [percent, percent]
+    for (index, marker) in markers.enumerated() {
+      if index == 2, let format {
+        if let decoded {
+          if decoded.withUnsafeBufferPointer({ containsJoinedKey($0, format: format) }) { return true }
+        } else if containsJoinedKey(bytes, format: format) { return true }
+      }
+      let next: [UInt8]?
+      if let decoded {
+        next = decoded.withUnsafeBufferPointer { decode($0, marker: marker) }
+      } else {
+        next = decode(bytes, marker: marker)
+      }
+      guard let next else {
+        if marker == percent { break }
+        continue
+      }
+      if next.withUnsafeBufferPointer(literalKey) { return true }
+      decoded = next
+    }
+    return false
+  }
 }
 
 enum ClipSuggestion: Equatable {
-  case web(URL), color(Int, Int, Int), json, code
+  case web(URL), mail(URL), path(String), calculation(String), color(Int, Int, Int), json, code
   var title: String {
     switch self {
     case .web: return "打开网页"
+    case .mail: return "撰写邮件"
+    case .path: return "在访达中显示"
+    case .calculation(let value): return "复制结果 · " + value
     case .color: return "复制 RGB"
     case .json: return "复制格式化 JSON"
     case .code: return "复制 Markdown 代码块"
@@ -29,11 +255,20 @@ enum ClipSuggestion: Equatable {
   var category: String {
     switch self {
     case .web: return "网址"
+    case .mail: return "邮箱"
+    case .path: return "文件路径"
+    case .calculation: return "算式"
     case .color: return "颜色"
     case .json: return "JSON"
     case .code: return "代码"
     }
   }
+  // Only match indentation within a line. Consuming newlines here rescans the
+  // rest of a blank block at every line start during polling and restore.
+  private static let codeMatcher = try? NSRegularExpression(
+    pattern: #"(?m)^\h*(?:func |def |class |function |import |#include |(?:const|let|var) [\w$]+\s*[:=]|public (?:class|static)|select .+ from )"#,
+    options: .caseInsensitive)
+
   static func classify(_ raw: String) -> Self? {
     guard raw.utf8.count <= 65_536 else { return nil }
     let text = raw.trimmingCharacters(in:.whitespacesAndNewlines)
@@ -48,15 +283,57 @@ enum ClipSuggestion: Equatable {
        let url = URL(string:text,encodingInvalidCharacters:false),
        ["http","https"].contains(url.scheme?.lowercased() ?? ""),
        url.host?.isEmpty == false, url.user == nil, url.password == nil { return .web(url) }
+    if text.utf8.count <= 254, text.contains("@"),
+      text.range(of: #"^[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}$"#,options:.regularExpression) != nil,
+      let url = URL(string:"mailto:"+text) { return .mail(url) }
+    if text.utf8.count <= 4096, !text.contains("\n"), !text.hasPrefix("//"),
+      text.hasPrefix("~/") || text.hasPrefix("/") { return .path(text) }
+    if text.utf8.count <= 100, let result = calculate(text) { return .calculation(result) }
     if text.hasPrefix("{") || text.hasPrefix("["),
       (try? JSONSerialization.jsonObject(with:Data(text.utf8))) != nil { return .json }
-    if text.range(of: #"(?m)^\s*(?:func |def |class |function |import |#include |(?:const|let|var) [\w$]+\s*[:=]|public (?:class|static)|select .+ [fF][rR][oO][mM] )"#,options:[.regularExpression,.caseInsensitive]) != nil
-      || text.hasPrefix("#!/") { return .code }
+    if text.hasPrefix("#!/") || codeMatcher?.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) != nil {
+      return .code
+    }
     return nil
   }
+  // Accept only decimal arithmetic. Never evaluate pasted text as a script.
+  private static func calculate(_ input: String) -> String? {
+    guard input.contains(where: { "+-*/".contains($0) }), input.first?.isNumber == true,
+      input.range(of: #"^[0-9]+(?:\.[0-9]+)?(?: *[+*/-] *[0-9]+(?:\.[0-9]+)?)+$"#,options:.regularExpression) != nil
+    else { return nil }
+    let parts = input.split(whereSeparator: { "+-*/".contains($0) })
+    let ops = input.filter { "+-*/".contains($0) }
+    let numbers = parts.compactMap { Decimal(string:$0.trimmingCharacters(in:.whitespaces),locale:Locale(identifier:"en_US_POSIX")) }
+    guard numbers.count == ops.count+1 else { return nil }
+    var total: Decimal = 0, term = numbers[0]
+    for (op,number) in zip(ops,numbers.dropFirst()) {
+      switch op {
+      case "+": total += term; term = number
+      case "-": total += term; term = -number
+      case "*": term *= number
+      default: guard number != 0 else { return nil }; term /= number
+      }
+    }
+    let result = total+term
+    return result.isNaN ? nil : NSDecimalNumber(decimal:result).stringValue
+  }
+
+  @MainActor func openTarget() -> Bool? {
+    switch self {
+    case .web(let url), .mail(let url): return NSWorkspace.shared.open(url)
+    case .path(let path):
+      let local = (path as NSString).expandingTildeInPath
+      guard FileManager.default.fileExists(atPath:local) else { return false }
+      NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath:local)])
+      return true
+    default: return nil
+    }
+  }
+
   func output(_ original: String) -> String? {
     switch self {
-    case .web: return nil
+    case .web, .mail, .path: return nil
+    case .calculation(let value): return value
     case let .color(r,g,b): return "rgb(\(r), \(g), \(b))"
     case .json:
       guard let object = try? JSONSerialization.jsonObject(with:Data(original.utf8)),
@@ -86,7 +363,7 @@ struct ClipItem: Identifiable {
   fileprivate var thumbnailIsFullSize = false
   fileprivate(set) var isImagePreview = false
   fileprivate(set) var isPreviewPending = false
-  var canPreview: Bool { isImagePreview || kind == .text || kind == .link }
+  var canPreview: Bool { (isImagePreview && thumbnail != nil) || kind == .text || kind == .link }
   var hasImageCard: Bool { isImagePreview || isPreviewPending || kind == .image }
   fileprivate var previewFile: URL?
   fileprivate(set) var sourceIcon: NSImage? = nil
@@ -114,7 +391,8 @@ struct ClipItem: Identifiable {
     if case .text(let a, let url, _) = payload,
       case .text(let b, let otherURL, _) = other.payload
     {
-      return a.utf8.elementsEqual(b.utf8) && (url ?? a) == (otherURL ?? b)
+      return a.utf8.elementsEqual(b.utf8)
+        && (url ?? a).utf8.elementsEqual((otherURL ?? b).utf8)
     }
     return byteCount == other.byteCount && payload == other.payload
   }
@@ -139,7 +417,7 @@ struct ClipItem: Identifiable {
 
 // Decode one preview at a time on a background executor, sharing no full-size
 // image cache between the strip and the on-demand preview window.
-private actor ClipImages {
+actor ClipImages {
   static let shared = ClipImages()
   private static let extensions: Set<String> = [
     "png", "apng", "jpg", "jpeg", "jpe", "heic", "heif", "webp", "tif", "tiff", "gif",
@@ -327,7 +605,7 @@ final class ClipHistory: ObservableObject {
     items = next
     return true
   }
-  private let board: NSPasteboard
+  let board: NSPasteboard
   private var generation: Int
   private var recency: UInt64 = 0
   private var pendingRead: Task<Void, Never>?
@@ -351,16 +629,14 @@ final class ClipHistory: ObservableObject {
     if recording { poll() }
   }
 
-  func expire(after seconds: Int, now: Date = Date()) {
+  func expire(after seconds: Int, now: Date = Date(), unpinning id: UUID? = nil) {
     guard seconds > 0 else { return }
-    expire(before: now.addingTimeInterval(-Double(seconds)))
+    expire(before: now.addingTimeInterval(-Double(seconds)), unpinning: id)
   }
 
-  func expire(before cutoff: Date) {
-    let expired = items.filter { !$0.pinned && $0.date <= cutoff }
-    guard !expired.isEmpty else { return }
-    for item in expired { previews.removeValue(forKey: item.id)?.cancel() }
-    items.removeAll { !$0.pinned && $0.date <= cutoff }
+  func expire(before cutoff: Date, unpinning id: UUID? = nil) {
+    let expired = items.filter { (!$0.pinned || $0.id == id) && $0.date <= cutoff }
+    remove(Set(expired.map(\.id)))
   }
 
   private func excluded(_ identifier: String) -> Bool {
@@ -445,7 +721,7 @@ final class ClipHistory: ObservableObject {
       }
     }
     switch next.payload {
-    case .image: next.isPreviewPending = !next.isImagePreview
+    case .image: next.isPreviewPending = !next.canPreview
     case .files(let urls): next.isPreviewPending = urls.contains(where: ClipImages.candidate)
     case .text: break
     }
@@ -471,22 +747,61 @@ final class ClipHistory: ObservableObject {
 
   func remove(_ id: UUID) { remove([id]) }
 
+  var willRemove: ((ClipItem) -> Void)?
   func remove(_ ids: Set<UUID>) {
     guard !ids.isEmpty else { return }
     for id in ids { previews.removeValue(forKey: id)?.cancel() }
-    items.removeAll { ids.contains($0.id) }
+    items.removeAll { item in
+      guard ids.contains(item.id) else { return false }
+      willRemove?(item)
+      return true
+    }
+  }
+
+  // Retain only ordering and version information while a pre-merge undo is
+  // still possible. A re-copy changes the revision even if the ID is reused.
+  struct BackupBoundary {
+    let offset: UInt64
+    let olderCopies: Set<UUID>
+
+    init(_ saved: [ClipItem]) {
+      offset = saved.map(\.recency).max() ?? 0
+      olderCopies = Set(saved.lazy.filter { !$0.pinned }.map(\.searchRevision))
+    }
   }
 
   // Never evict a newer copy or extend the original privacy deadline for undo.
-  func restore(_ cards: [(Int, ClipItem)], lifetime: Int) -> Set<UUID> {
+  func restore(_ cards: [(Int, ClipItem)], lifetime: Int, inheritedPins: Set<UUID> = [],
+               backup: BackupBoundary? = nil) -> Set<UUID> {
     let cutoff = lifetime > 0 ? Date().addingTimeInterval(-Double(lifetime)) : Date.distantPast
     var updated = items
     var bytes = items.reduce(0) { $0 + $1.byteCount }
     var restored = Set<UUID>()
-    for (index, item) in cards {
-      guard item.pinned || item.date > cutoff, updated.count < capacity,
-        bytes + item.byteCount <= 96 * Self.mib,
+    for (index, var item) in cards {
+      guard item.pinned || item.date > cutoff,
         !updated.contains(where: { $0.id == item.id || $0.matches(item) }) else { continue }
+      // Match restoreBackup's live-first ordering. A delayed undo can only
+      // displace older, unchanged non-pins that filled its place at startup.
+      if let backup { item.recency += backup.offset }
+      if updated.count >= capacity || bytes + item.byteCount > 96 * Self.mib {
+        guard let backup else { continue }
+        var candidates = [Int]()
+        var remaining = bytes
+        for i in updated.indices.reversed() {
+          if updated.count - candidates.count < capacity && remaining + item.byteCount <= 96 * Self.mib { break }
+          guard !updated[i].pinned, updated[i].recency <= backup.offset,
+                backup.olderCopies.contains(updated[i].searchRevision) else { continue }
+          candidates.append(i)
+          remaining -= updated[i].byteCount
+        }
+        // No partial eviction if the item still does not fit.
+        guard updated.count - candidates.count < capacity,
+              remaining + item.byteCount <= 96 * Self.mib else { continue }
+        for i in candidates { previews.removeValue(forKey: updated.remove(at: i).id)?.cancel() }
+        bytes = remaining
+      }
+      // Only inherit a saved pin after checking the live copy's own deadline.
+      if inheritedPins.contains(item.id) { item.pinned = true }
       let position = item.pinned ? min(index, updated.prefix(while: \.pinned).count)
         : updated.firstIndex { !$0.pinned && $0.recency < item.recency } ?? updated.count
       updated.insert(item, at: position)
@@ -731,6 +1046,7 @@ final class ClipHistory: ObservableObject {
         bytes += data.count
       }
     }
+    guard !ClipPayload.containsAPIKey(value, url: url, formats: formats) else { return nil }
     let address = url ?? value
     let link =
       address.utf8.count <= 8192 ? URL(string: address, encodingInvalidCharacters: false) : nil
@@ -744,21 +1060,76 @@ final class ClipHistory: ObservableObject {
       suggestion: ClipSuggestion.classify(isLink ? address : value))
   }
 
-  // Rebuild transient UI state only after the full backup has been authenticated.
-  func restoreBackup(_ records: [(ClipPosition, ClipRecord)]) {
-    guard items.isEmpty else { return }
-    var restored = [ClipItem]()
-    for (position, record) in records {
-      var item = record.item()
-      item.id = position.id
-      item.searchRevision = position.revision
-      item.recency = position.recency
-      item.pinned = position.pinned
-      item.date = position.date
-      item.sourceName = record.source
-      item.sourceBundleID = record.bundleID
-      if let id = record.bundleID, let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) {
-        item.sourceIcon = NSWorkspace.shared.icon(forFile: url.path)
+  // Copies made during authentication keep their live IDs, content and ordering.
+  // Remap older group references to those IDs without reviving a deleted copy.
+  func restoreBackup(_ saved: [ClipItem], removed: [ClipItem], lifetime: Int)
+    -> (active: [UUID: UUID], deleted: [UUID: UUID]) {
+    guard !saved.isEmpty else { return ([:], [:]) }
+    let cutoff = lifetime > 0 ? Date().addingTimeInterval(-Double(lifetime)) : .distantPast
+    let offset = saved.map(\.recency).max() ?? 0
+    recency += offset
+    var live = items
+    for i in live.indices { live[i].recency += offset }
+    let liveIDs = Set(live.map(\.id))
+    var merged = [ClipItem]()
+    var old = [ClipItem]()
+    var ids = [UUID: UUID]()
+    // Undo restores the same ID. A new copy after deletion has a fresh ID
+    // and must not recover the deleted record's group or pin.
+    let missing = removed.filter { !liveIDs.contains($0.id) }
+    var deleted = [UUID: UUID]()
+    let available = saved.filter { item in
+      guard item.pinned || item.date > cutoff else { return false }
+      guard let match = missing.first(where: { $0.matches(item) }) else { return true }
+      deleted[item.id] = match.id
+      return false
+    }
+    var room = 96 * Self.mib - available.filter(\.pinned).reduce(0) { $0 + $1.byteCount }
+    for item in available {
+      if let i = live.firstIndex(where: { $0.matches(item) }) {
+        ids[item.id] = live[i].id
+        if item.pinned {
+          var fresh = live.remove(at: i)
+          fresh.pinned = true
+          // A re-copy may have larger rich-text attachments.
+          if fresh.byteCount <= room + item.byteCount {
+            room += item.byteCount - fresh.byteCount
+            merged.append(fresh)
+          } else {
+            merged.append(item)
+          }
+        }
+      } else if item.pinned {
+        merged.append(item)
+      } else {
+        old.append(item)
+      }
+    }
+
+    // The user can lower capacity or copy more items while loading. Reserve
+    // existing favorites first, then keep live copies ahead of old non-pins.
+    // As with capacity.didSet, a smaller preference never removes favorites.
+    var bytes = merged.reduce(0) { $0 + $1.byteCount }
+    for item in live + old {
+      guard merged.count < 500, item.pinned || merged.count < capacity,
+            bytes + item.byteCount <= 96 * Self.mib else { continue }
+      merged.append(item)
+      bytes += item.byteCount
+    }
+    let retained = Set(merged.map(\.id))
+    for id in Array(previews.keys) where !retained.contains(id) {
+      previews.removeValue(forKey: id)?.cancel()
+    }
+    ids = ids.filter { retained.contains($0.value) }
+    var icons = [String: NSImage]()
+    for i in merged.indices where !liveIDs.contains(merged[i].id) {
+      var item = merged[i]
+      ids[item.id] = item.id
+      if let id = item.sourceBundleID {
+        if icons[id] == nil, let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) {
+          icons[id] = NSWorkspace.shared.icon(forFile: url.path)
+        }
+        item.sourceIcon = icons[id]
       }
       switch item.payload {
       case .image: item.isPreviewPending = true
@@ -770,11 +1141,19 @@ final class ClipHistory: ObservableObject {
         }
       case .text: break
       }
-      recency = max(recency, item.recency)
-      restored.append(item)
+      merged[i] = item
     }
-    items = restored
-    for item in restored where item.isPreviewPending { loadThumbnail(item.payload, id: item.id) }
+    // Pin order is explicit and can differ from copy recency. Preserve the
+    // live ordering first, then the saved index order within each section.
+    let livePins = Dictionary(uniqueKeysWithValues: merged.lazy
+      .filter { $0.pinned && liveIDs.contains($0.id) }.map { ($0.id, $0) })
+    let freshPins = items.compactMap { livePins[$0.id] }
+    let savedPins = merged.filter { $0.pinned && !liveIDs.contains($0.id) }
+    items = freshPins + savedPins + merged.filter { !$0.pinned }
+    for item in merged where item.isPreviewPending && !liveIDs.contains(item.id) {
+      loadThumbnail(item.payload, id: item.id)
+    }
+    return (ids, deleted)
   }
 
   func releaseThumbnails() {
@@ -782,6 +1161,7 @@ final class ClipHistory: ObservableObject {
     for i in next.indices where next[i].isImagePreview {
       next[i].thumbnail = nil
       next[i].thumbnailIsFullSize = false
+      next[i].isPreviewPending = true
     }
     items = next
   }
@@ -857,7 +1237,7 @@ struct ClipRecord: Codable {
     byteCount = item.byteCount
   }
 
-  func item() -> ClipItem {
+  func item(at position: ClipPosition? = nil) -> ClipItem {
     let searchable: String
     var suggestion: ClipSuggestion?
     switch payload {
@@ -868,7 +1248,17 @@ struct ClipRecord: Codable {
     case .files(let urls): searchable = urls.map(\.lastPathComponent).joined(separator: "\n")
     case .image: searchable = "图片 截图 \(detail)"
     }
-    return ClipItem(kind: kind, title: title, detail: detail, searchable: searchable,
-                    payload: payload, byteCount: byteCount, suggestion: suggestion)
+    var item = ClipItem(kind: kind, title: title, detail: detail, searchable: searchable,
+                        payload: payload, byteCount: byteCount, suggestion: suggestion)
+    if let position {
+      item.id = position.id
+      item.searchRevision = position.revision
+      item.recency = position.recency
+      item.pinned = position.pinned
+      item.date = position.date
+      item.sourceName = source
+      item.sourceBundleID = bundleID
+    }
+    return item
   }
 }

@@ -11,6 +11,7 @@ final class IslandHotkey {
   private let modifiers: UInt32
   private let token: UInt32
   var pressed: () -> Void = {}
+  var released: (() -> Void)?
 
   init(clipboard: Bool = false, capture: Bool = false, extra: UInt32? = nil) {
     precondition(!(clipboard && capture))
@@ -26,8 +27,11 @@ final class IslandHotkey {
     }
     guard enabled else { return true }
     if handler == nil {
-      var type = EventTypeSpec(
-        eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
+      var types = [EventTypeSpec(
+        eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))]
+      if released != nil {
+        types.append(EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyReleased)))
+      }
       let result = InstallEventHandler(
         GetApplicationEventTarget(),
         { _, event, context in
@@ -43,10 +47,14 @@ final class IslandHotkey {
             guard id.signature == listener.signature && id.id == listener.token else {
               return OSStatus(eventNotHandledErr)
             }
-            listener.pressed()
+            if GetEventKind(event) == UInt32(kEventHotKeyReleased) {
+              listener.released?()
+            } else {
+              listener.pressed()
+            }
             return noErr
           }
-        }, 1, &type, Unmanaged.passUnretained(self).toOpaque(), &handler)
+        }, types.count, &types, Unmanaged.passUnretained(self).toOpaque(), &handler)
       if result != noErr { return false }
     }
     let id = EventHotKeyID(signature: signature, id: token)
@@ -108,22 +116,21 @@ struct ShelfBadge: View {
     HStack(spacing: compact ? 6 : 9) {
       if model.busy && !showsLive {
         ZStack {
-          Circle().stroke(Color.primary.opacity(0.12), lineWidth: 3)
+          Circle().stroke(Color(nsColor: .separatorColor), lineWidth: 3)
           Circle().trim(from: 0, to: model.progress).stroke(
-            .blue, style: StrokeStyle(lineWidth: 3, lineCap: .round)
+            ButtonTheme.current.color, style: StrokeStyle(lineWidth: 3, lineCap: .round)
           ).rotationEffect(.degrees(-90))
         }.frame(width: 20, height: 20)
         Text(model.operation?.info.0 ?? "处理中")
         Spacer()
-        Text("\(Int(model.progress*100))%").monospacedDigit().foregroundStyle(Mono.ink)
+        Text("\(Int(model.progress*100))%").monospacedDigit()
       } else if !model.error.isEmpty {
         Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
         Text("查看提示")
         Spacer(minLength: 0)
         Image(systemName: "chevron.down").foregroundStyle(.secondary)
       } else if model.showsClock {
-        Image(systemName: clock.state == .paused ? "pause.fill" : clock.resting ? "cup.and.saucer.fill" : "timer")
-          .foregroundStyle(clock.resting ? Color.teal : .orange)
+        Image(systemName: clock.symbol).foregroundStyle(clock.symbolColor).frame(width: 18)
         Text(clock.label)
         Spacer(minLength: 0)
         Text(clock.state == .finished ? "已结束" : clock.time).monospacedDigit()
@@ -136,7 +143,7 @@ struct ShelfBadge: View {
           LiveBadge(live: live)
         }
       } else if model.files.isEmpty {
-        Image(systemName: "note.text").foregroundStyle(Mono.ink)
+        Image(systemName: "note.text").foregroundStyle(ButtonTheme.current.color)
         Text("文字草稿")
         Spacer()
         Image(systemName: "chevron.down").foregroundStyle(.secondary)
@@ -152,25 +159,25 @@ struct ShelfBadge: View {
                 .frame(width: 23, height: 23).clipShape(RoundedRectangle(cornerRadius: 4))
                 .rotationEffect(.degrees(Double(offset - (small.count - 1) / 2) * 9))
                 .offset(x: CGFloat(offset) * 8 - CGFloat(small.count - 1) * 4)
-                .shadow(color: .black.opacity(0.14), radius: 1, y: 1)
+                .shadow(color: Color(nsColor: .shadowColor).opacity(0.14), radius: 1, y: 1)
             }
           }
         }.frame(width: 37)
         Text(model.outcome == nil ? "\(model.entries.count) 项" : "已完成").fontWeight(.medium)
         Spacer(minLength: 1)
         Label("拖出", systemImage: "arrow.up.right").font(.system(size: 11, weight: .medium))
-          .foregroundStyle(Mono.ink)
+          .foregroundStyle(ButtonTheme.current.color)
       }
     }
     .lineLimit(1)
     .font(.system(size: compact ? 12 : 13, weight: .medium)).padding(.horizontal, compact ? 11 : 14)
     .frame(width: model.badgeSize.width, height: model.badgeSize.height)
-    .background(Mono.paper, in: Capsule())
+    .foregroundStyle(Color(nsColor: .labelColor))
     .overlay(
       DragSource(
         urls: draggable ? model.files : [], onClick: activate, onSuccess: model.finishDrag)
     )
-    .help(page != nil ? "打开提醒网页" : draggable ? "点击展开，拖动胶囊可取出全部项目" : "点击展开Islet")
+    .help(page != nil ? "打开提醒网页" : draggable ? "点击展开，拖动胶囊可取出全部项目" : "点击展开轻屿")
     .accessibilityElement(children: .combine)
     .accessibilityAction { activate() }
   }
@@ -196,10 +203,11 @@ extension Desktop {
     area.compact = true
     area.frame = frame
     area.didDrop = { [weak self] in self?.dropCommitted = true }
-    let host = NSHostingView(rootView: ShelfBadge(model: model))
+    let host = NSHostingView(rootView: ShelfBadge(model: model).isletButtonTheme())
     host.sizingOptions = []
     host.frame = area.bounds
     host.autoresizingMask = [.width, .height]
+    area.addGlass(radius: .greatestFiniteMagnitude)
     area.addSubview(host)
     badge.contentView = area
     badge.setFrame(frame, display: true)

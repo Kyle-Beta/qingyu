@@ -2,6 +2,8 @@ import AppKit
 import Carbon.HIToolbox
 
 enum ShortcutAction: String, CaseIterable, Codable {
+  case commands = "命令面板"
+  case split = "窗口分屏"
   case live = "实时任务"
   case pause = "暂停或恢复记录"
   case clear = "清空当前暂存页"
@@ -49,7 +51,30 @@ struct Shortcut: Codable, Hashable {
 
 struct Shortcuts: Codable, Equatable {
   static let pinKey = Shortcut(7, [.shift, .command])
-  var extra: [ShortcutAction: Shortcut] = [.pinCapture: Self.pinKey]
+  static let commandKey = Shortcut(40, [.option, .command])
+  static let splitKey = Shortcut(13, [.control, .option])
+  var extra: [ShortcutAction: Shortcut] = [
+    .pinCapture: Self.pinKey, .commands: Self.commandKey, .split: Self.splitKey
+  ]
+  private var hasSplitPreference: Bool? = true
+  mutating func upgradeSplit() {
+    guard hasSplitPreference == nil else { return }
+    hasSplitPreference = true
+    if extra[.split] == nil {
+      extra[.split] = Self.splitKey
+      if !valid { extra[.split] = nil }
+    }
+  }
+  private var hasCommandPreference: Bool? = true
+
+  mutating func upgradeCommands() {
+    guard hasCommandPreference == nil else { return }
+    hasCommandPreference = true
+    if extra[.commands] == nil {
+      extra[.commands] = Self.commandKey
+      if !valid { extra[.commands] = nil }
+    }
+  }
   private var hasPinPreference: Bool? = true
 
   mutating func upgradePinPreference() {
@@ -83,7 +108,7 @@ struct Shortcuts: Codable, Equatable {
   }
   var valid: Bool {
     let all = [panel, clipboard, capture] + Array(extra.values)
-    return Set(extra.keys).isSubset(of: [.live, .pause, .clear, .draft, .pinCapture]) && all.allSatisfy(\.valid)
+    return Set(extra.keys).isSubset(of: [.live, .pause, .clear, .draft, .pinCapture, .commands, .split]) && all.allSatisfy(\.valid)
       && Set(all).count == all.count
   }
 }
@@ -100,14 +125,27 @@ enum Theme: String, Codable, CaseIterable {
   case dark = "深色"
 }
 enum ToolItem: String, Codable, CaseIterable {
+  case search = "统一搜索"
+  case recording = "录屏"
   case camera = "截图"
   case clipboard = "剪贴板"
   case share = "隔空投送"
+  case pin = "固定面板"
+  case more = "更多菜单"
+  case collapse = "收起面板"
 }
 
 struct SettingsStore: Codable, Equatable {
+  var statusActions: Set<StatusAction>?
   var order = ToolItem.allCases
   var theme = Theme.system
+  // Absent in older profiles. Keeping the default absent also makes a reset
+  // round-trip identically to the original preferences.
+  private var buttonTint: ButtonTheme?
+  var buttonTheme: ButtonTheme {
+    get { buttonTint ?? .system }
+    set { buttonTint = newValue == .system ? nil : newValue }
+  }
   var scene = SceneMode.work
   var grid = false
   var adaptive = false
@@ -128,9 +166,28 @@ struct SettingsStore: Codable, Equatable {
   private static let key = "Islet.interface.v1"
   var version = 1
   var size = PanelSize.standard
-  var showCamera = true
-  var showClipboard = true
-  var showAirDrop = true
+  // Earlier exports stored three individual toolbar flags.
+  private var showCamera: Bool?
+  private var showClipboard: Bool?
+  private var showAirDrop: Bool?
+  private var toolbarHidden: Bool?
+  private var hiddenTools: Set<ToolItem>?
+  var showToolbar: Bool {
+    get { toolbarHidden != true }
+    set { toolbarHidden = newValue ? nil : true }
+  }
+  func toolEnabled(_ tool: ToolItem) -> Bool { hiddenTools?.contains(tool) != true }
+  func toolVisible(_ tool: ToolItem) -> Bool { showToolbar && toolEnabled(tool) }
+  mutating func setTool(_ tool: ToolItem, enabled: Bool) {
+    var hidden = hiddenTools ?? []
+    if enabled { hidden.remove(tool) } else { hidden.insert(tool) }
+    hiddenTools = hidden.isEmpty ? nil : hidden
+  }
+  mutating func resetToolbar() {
+    order = ToolItem.allCases
+    hiddenTools = nil
+    toolbarHidden = nil
+  }
   var hoverExpand = true
   var motion = true
   var removeAfterDrop = false
@@ -138,15 +195,47 @@ struct SettingsStore: Codable, Equatable {
   var automatic = true
   var shakeEnabled = true
   var shortcuts = Shortcuts()
+  private var windowSpacing: Int?
+  private var disableEdgeSnap: Bool?
+  private var plainSnap: Bool?
+  // Keep the original Codable key so previous wheel opt-outs survive the trigger change.
+  private var globeWheel: Bool?
+  var snapWithoutShift: Bool {
+    get { plainSnap ?? true }
+    set { plainSnap = newValue ? nil : false }
+  }
+  var splitWithOption: Bool {
+    get { globeWheel ?? true }
+    set { globeWheel = newValue ? nil : false }
+  }
+  var splitGap: Int {
+    get { windowSpacing ?? 0 }
+    set { windowSpacing = newValue == 0 ? nil : newValue }
+  }
+  var edgeSnap: Bool {
+    get { disableEdgeSnap != true }
+    set { disableEdgeSnap = newValue ? nil : true }
+  }
 
   static func decode(_ data: Data) throws -> Self {
     var result = try JSONDecoder().decode(Self.self, from: data)
     result.shortcuts.upgradePinPreference()
-    guard result.order.count == 3, Set(result.order) == Set(ToolItem.allCases),
+    result.shortcuts.upgradeCommands()
+    result.shortcuts.upgradeSplit()
+    if result.order.count == 3, Set(result.order) == [.camera, .clipboard, .share] {
+      result.order = [.search, .recording] + result.order + [.pin, .more, .collapse]
+      if result.showCamera == false { result.setTool(.camera, enabled: false) }
+      if result.showClipboard == false { result.setTool(.clipboard, enabled: false) }
+      if result.showAirDrop == false { result.setTool(.share, enabled: false) }
+      result.showCamera = nil
+      result.showClipboard = nil
+      result.showAirDrop = nil
+    }
+    guard result.order.count == ToolItem.allCases.count, Set(result.order) == Set(ToolItem.allCases),
       (0...100).contains(result.badgeWidth), (0...16).contains(result.badgeHeight),
       (-100...100).contains(result.position), (1...60).contains(result.duration),
       [0.75, 1.0, 1.4].contains(result.speed), result.version == 1,
-      (0...2).contains(result.sensitivity), result.shortcuts.valid
+      (0...2).contains(result.sensitivity), (0...24).contains(result.splitGap), result.shortcuts.valid
     else { throw CocoaError(.fileReadCorruptFile) }
     return result
   }

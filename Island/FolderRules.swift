@@ -35,6 +35,11 @@ struct FolderRule: Codable, Identifiable, Equatable {
 
 /// All filesystem operations are relative to the selected directory or one direct child.
 final class SortFolder: @unchecked Sendable {
+  private struct FileID: Hashable {
+    let device: dev_t
+    let inode: ino_t
+  }
+
   struct Stamp: Equatable {
     let device: dev_t
     let inode: ino_t
@@ -118,25 +123,74 @@ final class SortFolder: @unchecked Sendable {
     }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
   }
 
-  /// Revalidate the preview and refuse to replace an existing item, including on undo.
-  func apply(_ moves: [Move], undo: Bool, protected: Set<String>) -> [Move] {
-    moves.filter { move in
-      let path = url.appendingPathComponent(undo ? move.target : move.name).standardizedFileURL.path
-      guard !protected.contains(path), current, move.stamp.size > 0 else { return false }
-      let child = move.destination
-      if !undo, Stamp(fd, move.name) != move.stamp { return false }
-      if !undo, mkdirat(fd, child, 0o755) != 0, errno != EEXIST { return false }
-      let subdir = openat(fd, child, Self.flags)
-      guard subdir >= 0 else { return false }
-      defer { close(subdir) }
-      let subURL = url.appendingPathComponent(child, isDirectory: true)
-      guard let values = try? subURL.resourceValues(forKeys: [.isPackageKey, .isHiddenKey]),
-        values.isPackage != true, values.isHidden != true
-      else { return false }
-      let from = undo ? subdir : fd
-      let to = undo ? fd : subdir
-      return Stamp(from, move.name) == move.stamp
-        && renameatx_np(from, move.name, to, move.name, UInt32(RENAME_EXCL)) == 0
+  struct Protection {
+    let paths: Set<String>
+    private let held: Set<FileID>
+    private let aliases: [String]
+
+    // A link (including a parent directory) can change targets without
+    // changing the set of shelf URLs. Cache only direct file identities.
+    init(_ paths: Set<String>) {
+      self.paths = paths
+      var direct = Set<FileID>()
+      var aliases: [String] = []
+      var linkedParents: [String: Bool] = [:]
+      for path in paths {
+        var info = stat()
+        guard lstat(path, &info) == 0, info.st_mode & S_IFMT != S_IFLNK else {
+          aliases.append(path)
+          continue
+        }
+        let parent = (path as NSString).deletingLastPathComponent
+        if linkedParents[parent] == nil {
+          linkedParents[parent] = URL(fileURLWithPath: parent, isDirectory: true)
+            .resolvingSymlinksInPath().path != parent
+        }
+        if linkedParents[parent] == true {
+          aliases.append(path)
+        } else {
+          direct.insert(FileID(device: info.st_dev, inode: info.st_ino))
+        }
+      }
+      held = direct
+      self.aliases = aliases
     }
+
+    func contains(_ stamp: Stamp, at path: String) -> Bool {
+      paths.contains(path) || held.contains(FileID(device: stamp.device, inode: stamp.inode))
+        || referencesTarget(stamp)
+    }
+
+    fileprivate func referencesTarget(_ stamp: Stamp) -> Bool {
+      aliases.contains { path in
+        var info = stat()
+        return stat(path, &info) == 0 && info.st_dev == stamp.device && info.st_ino == stamp.inode
+      }
+    }
+  }
+
+  func apply(_ moves: [Move], undo: Bool, protected: Set<String>) -> [Move] {
+    let protection = Protection(protected)
+    return moves.filter { apply($0, undo: undo, protection: protection) }
+  }
+
+  /// Revalidate the preview and refuse to replace an existing item, including on undo.
+  func apply(_ move: Move, undo: Bool, protection: Protection) -> Bool {
+    let path = url.appendingPathComponent(undo ? move.target : move.name).standardizedFileURL.path
+    guard !protection.contains(move.stamp, at: path), current, move.stamp.size > 0 else { return false }
+    let child = move.destination
+    if !undo, Stamp(fd, move.name) != move.stamp { return false }
+    if !undo, mkdirat(fd, child, 0o755) != 0, errno != EEXIST { return false }
+    let subdir = openat(fd, child, Self.flags)
+    guard subdir >= 0 else { return false }
+    defer { close(subdir) }
+    let subURL = url.appendingPathComponent(child, isDirectory: true)
+    guard let values = try? subURL.resourceValues(forKeys: [.isPackageKey, .isHiddenKey]),
+      values.isPackage != true, values.isHidden != true
+    else { return false }
+    let from = undo ? subdir : fd
+    let to = undo ? fd : subdir
+    return !protection.referencesTarget(move.stamp) && Stamp(from, move.name) == move.stamp
+      && renameatx_np(from, move.name, to, move.name, UInt32(RENAME_EXCL)) == 0
   }
 }

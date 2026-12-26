@@ -1,0 +1,310 @@
+import AppKit
+import CryptoKit
+
+@MainActor
+enum ClipboardRegressionTests {
+  static func waitForRestore(_ backup: ClipBackup) async throws {
+    for _ in 0..<500 where backup.isRestoring { try await Task.sleep(for: .milliseconds(10)) }
+    precondition(!backup.isRestoring)
+  }
+
+  static func run() async throws {
+    let board = NSPasteboard.withUniqueName()
+    defer { board.releaseGlobally() }
+    let history = ClipHistory(board: board)
+    let state = ClipState(history)
+    func copy(_ value: String?, url: String? = nil, html: String? = nil, rtf: String? = nil) {
+      let item = NSPasteboardItem()
+      if let value { precondition(item.setString(value, forType: .string)) }
+      if let url { precondition(item.setString(url, forType: .URL)) }
+      if let html { precondition(item.setData(Data(html.utf8), forType: .html)) }
+      if let rtf { precondition(item.setData(Data(rtf.utf8), forType: .rtf)) }
+      board.clearContents()
+      precondition(board.writeObjects([item]))
+      history.poll()
+    }
+
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let key = SymmetricKey(size: .bits256)
+    func store() -> ClipStore { ClipStore(directory: directory, key: { _ in key }) }
+    let token = "sk-" + String(repeating: "X", count: 24)
+    let safeURL = "https://example.invalid/"
+    let sensitiveURL = safeURL + "?id=" + token
+    let encodedURL = sensitiveURL.replacingOccurrences(of: "sk-", with: "%73k%2D")
+    let html = #"<a href="\#(encodedURL)">Preview</a>"#
+    let rtf = #"{\rtf1\ansi{\field{\*\fldinst HYPERLINK "\#(sensitiveURL)"}{\fldrslt Preview}}}"#
+    let entities = ["&lowbar;", "&UnderBar;", "&#0000000000095;", "&#x00000000005F;",
+                    "&#95", "&percnt;5F", "&fjlig;", "&#9;", "&Tab;", "&#x0a;", "&#13;",
+                    "&NewLine;", "\t", "\n", "\r\n"].map { separator in
+      let hidden = "sk-" + String(repeating: "K", count: 10) + separator + String(repeating: "Z", count: 18)
+      return #"<a href="\#(safeURL)?id=\#(hidden)">Preview</a>"#
+    }
+    let split = ["{\\b \(token.suffix(12))}", "{\(token.suffix(12))}", "\\i \(token.suffix(12))"]
+      .map { "{\\rtf1\\ansi " + token.dropLast(12) + $0 + "}" }
+    for raw in split {
+      precondition(NSAttributedString(rtf: Data(raw.utf8), documentAttributes: nil)?.string == token)
+    }
+
+    // Simulate a link that was admitted by an older version, including its group.
+    let legacy = ClipItem(kind: .link, title: sensitiveURL, detail: "example.invalid",
+      searchable: sensitiveURL, payload: .text("Preview", url: sensitiveURL, formats: [:]),
+      byteCount: sensitiveURL.utf8.count + 7)
+    let formats = [(NSPasteboard.PasteboardType.html, html), (.rtf, rtf)]
+      + entities.map { (.html, $0) } + split.map { (.rtf, $0) }
+    let rich = formats.map { type, value in
+      ClipItem(kind: .text, title: "Preview", detail: "", searchable: "Preview",
+               payload: .text("Preview", url: nil, formats: [type.rawValue: Data(value.utf8)]),
+               byteCount: value.utf8.count + 7)
+    }
+    let previous = [legacy] + rich
+    let group = ClipGroup(name: "Saved", members: Set(previous.map(\.id)))
+    try store().save(.init(items: previous, groups: [group]), records: previous.map(ClipRecord.init))
+    let backup = ClipBackup(store: store())
+    backup.start(state, enabled: true)
+    defer { backup.stop() }
+    try await waitForRestore(backup)
+    precondition(history.items.isEmpty && state.groups.first?.members.isEmpty == true)
+    copy(token)
+    copy(token, url: safeURL)
+    copy(nil, url: sensitiveURL)
+    copy("Preview", url: sensitiveURL)
+    let ascii = safeURL + "sk-" + String(repeating: "K", count: 24)
+    let lookalike = ascii.replacingOccurrences(of: "K", with: "\u{212a}")
+    precondition(lookalike == ascii && !lookalike.utf8.elementsEqual(ascii.utf8))
+    precondition(ClipPayload.containsAPIKey(lookalike, url: ascii))
+    copy("Preview", url: encodedURL)
+    copy(encodedURL)
+    copy("Preview", html: html)
+    for value in entities { copy("Preview", html: value) }
+    for raw in split { copy("Preview", rtf: raw) }
+    copy("Preview", rtf: rtf)
+    copy("Preview", html: html.replacingOccurrences(of: "%2D", with: "&#x2d;"))
+    let wide = html.replacingOccurrences(of: "%2D", with: "&#x2d;")
+      .replacingOccurrences(of: "%73", with: "%2573")
+    for encoding: String.Encoding in [.utf16LittleEndian, .utf16BigEndian] {
+      let formats = [NSPasteboard.PasteboardType.html.rawValue: wide.data(using: encoding)!]
+      precondition(ClipPayload.containsAPIKey("Preview", url: nil, formats: formats))
+    }
+    copy("Preview", rtf: rtf.replacingOccurrences(of: "sk-", with: #"sk\'2d"#))
+    copy(String(repeating: "%", count: 100_000) + encodedURL)
+    precondition(history.items.isEmpty)
+    copy("Preview", url: safeURL)
+    precondition(history.items.count == 1 && history.items[0].kind == .link)
+    precondition(backup.flush())
+    let (saved, _) = try store().load(lifetime: 0)
+    precondition(saved.count == 1 && saved[0].1.payload == history.items[0].payload)
+    let oldFile = directory.appendingPathComponent(legacy.searchRevision.uuidString + ".clip")
+    precondition(!FileManager.default.fileExists(atPath: oldFile.path))
+    for item in rich {
+      let file = directory.appendingPathComponent(item.searchRevision.uuidString + ".clip")
+      precondition(!FileManager.default.fileExists(atPath: file.path))
+    }
+    print("PASS · plain, encoded, HTML and RTF sensitive addresses blocked on capture and restore")
+
+    state.clear()
+    state.lifetime = { 60 }
+    var previews = [UUID]()
+    state.showPreview = { previews.append($0.id) }
+    copy("preview expiry")
+    let preview = history.items[0]
+    state.requestPreview(preview, now: preview.date.addingTimeInterval(59))
+    state.requestPreview(preview, now: preview.date.addingTimeInterval(60))
+    precondition(previews == [preview.id] && history.items.isEmpty)
+    copy("pin expiry")
+    let stale = history.items[0]
+    state.pin(stale, now: stale.date.addingTimeInterval(60))
+    precondition(history.items.isEmpty)
+    copy("pinned until released")
+    let favorite = history.items[0]
+    state.pin(favorite, now: favorite.date.addingTimeInterval(59))
+    state.requestPreview(favorite, now: favorite.date.addingTimeInterval(61))
+    precondition(previews.last == favorite.id && history.items.first?.pinned == true)
+    state.pin(favorite, now: favorite.date.addingTimeInterval(61))
+    precondition(history.items.isEmpty && backup.flush())
+    let (afterExpiry, _) = try store().load(lifetime: 0)
+    precondition(afterExpiry.isEmpty)
+    print("PASS · expired cards cannot be previewed, pinned or retained after unpinning")
+
+    state.lifetime = { 0 }
+    copy("other")
+    copy("A", html: "<b>A</b>")
+    copy("B")
+    let initial = history.items[1]
+    state.choose(history.items[0], modifiers: .command)
+    state.choose(initial, modifiers: .command)
+    state.deleteSelection()
+    precondition(state.confirmingClear && state.pendingDeletionCount == 2)
+    copy("A", html: "<i>A</i>")
+    let replacement = history.items[0]
+    precondition(replacement.id == initial.id && replacement.searchRevision != initial.searchRevision)
+    state.confirmRemoval()
+    precondition(history.items.map(\.title) == ["A", "other"] && state.deletedCount == 1)
+    state.undoRemoval()
+    precondition(history.items.map(\.title) == ["A", "B", "other"])
+    precondition(history.items[0].payload == replacement.payload)
+    state.markAllVisible()
+    state.deleteSelection()
+    for name in ["other", "B", "A"] { copy(name) }
+    state.confirmRemoval()
+    precondition(history.items.count == 3 && !state.canUndoRemoval)
+    state.requestClear()
+    state.confirmRemoval()
+    precondition(history.items.isEmpty)
+    print("PASS · batch delete and undo preserve repeat copies made while confirmation is open")
+    try await checkConcurrentRestore(board: board, store: store)
+  }
+
+  private static func checkConcurrentRestore(board: NSPasteboard, store: () -> ClipStore) async throws {
+    func copy(_ text: String, into state: ClipState) {
+      board.clearContents()
+      precondition(board.setString(text, forType: .string))
+      state.history.poll()
+    }
+    let seed = ClipState(ClipHistory(board: board))
+    for text in ["old", "duplicate", "deleted"] { copy(text, into: seed) }
+    seed.pin(seed.history.items[1])
+    let items = seed.history.items
+    let group = ClipGroup(name: "Earlier", members: Set(items.map(\.id)))
+    try store().save(.init(items: items, groups: [group]), records: items.map(ClipRecord.init))
+
+    let state = ClipState(ClipHistory(board: board))
+    let backup = ClipBackup(store: store())
+    backup.start(state, enabled: true)
+    // No suspension between starting and these mutations. Even on a very fast
+    // disk the main-actor completion must not have applied its snapshot yet.
+    precondition(backup.isRestoring && state.history.items.isEmpty)
+    copy("deleted", into: state)
+    state.remove(state.history.items[0])
+    copy("duplicate", into: state)
+    let fresh = state.history.items[0]
+    copy("latest", into: state)
+    state.groups = [ClipGroup(name: "New", members: [fresh.id])]
+    try await waitForRestore(backup)
+    precondition(state.history.items.map(\.title) == ["duplicate", "latest", "old"])
+    precondition(state.history.items[0].id == fresh.id && state.history.items[0].pinned)
+    precondition(state.groups.count == 2 && state.groups[0].members == [fresh.id])
+    precondition(state.groups[1].members == [fresh.id, items.last!.id])
+    backup.stop()
+
+    let next = ClipBackup(store: store())
+    let quitting = ClipState(ClipHistory(board: board))
+    next.start(quitting, enabled: true)
+    copy("last copy", into: quitting)
+    next.stop()
+    let (saved, _) = try store().load(lifetime: 0)
+    precondition(saved.map { $0.1.title } == ["duplicate", "last copy", "latest", "old"])
+
+    // A lower preference must not evict pinned items while the old index is
+    // loading, even when a newer unpinned copy temporarily fills the shelf.
+    seed.pin(items[2]) // Pin an older copy last to put it ahead of a newer one.
+    let favorites = seed.history.items
+    precondition(favorites.prefix(2).map(\.title) == ["old", "duplicate"])
+    try store().save(.init(items: favorites, groups: [group]), records: favorites.map(ClipRecord.init))
+    let limited = ClipState(ClipHistory(board: board))
+    let constrained = ClipBackup(store: store())
+    constrained.start(limited, enabled: true)
+    limited.history.capacity = 1
+    copy("fills capacity", into: limited)
+    try await waitForRestore(constrained)
+    precondition(limited.history.items.count == 2 && limited.history.items.allSatisfy(\.pinned))
+    constrained.stop()
+    let (pinned, _) = try store().load(lifetime: 0)
+    precondition(pinned.map { $0.0.id } == favorites.prefix(2).map(\.id))
+    print("PASS · lower capacity during restore retains every pin in its explicit order on disk")
+
+    let favorite = favorites[0]
+    for undoBeforeMerge in [true, false] {
+      try store().save(.init(items: [favorite], groups: [group]), records: [ClipRecord(favorite)])
+      let current = ClipState(ClipHistory(board: board))
+      let reader = ClipBackup(store: store())
+      reader.start(current, enabled: true)
+      copy(favorite.title, into: current)
+      let pending = current.history.items[0]
+      current.remove(pending)
+      if !undoBeforeMerge {
+        precondition(reader.flush())
+        let (removed, groups) = try store().load(lifetime: 0)
+        precondition(removed.isEmpty && groups.first?.members.isEmpty == true)
+      }
+      current.undoRemoval()
+      reader.stop()
+      let (restored, groups) = try store().load(lifetime: 0)
+      precondition(restored.count == 1 && restored[0].0.pinned)
+      precondition(restored[0].0.id == pending.id && restored[0].0.revision == pending.searchRevision)
+      precondition(groups.count == 1 && groups[0].members == [pending.id])
+    }
+    // A second copy after deletion is a new record. It must survive undo
+    // without inheriting metadata belonging to the removed ID.
+    let newer = ClipState(ClipHistory(board: board))
+    let restoring = ClipBackup(store: store())
+    restoring.start(newer, enabled: true)
+    copy(favorite.title, into: newer)
+    let removed = newer.history.items[0]
+    newer.remove(removed)
+    copy(favorite.title, into: newer)
+    let freshCopy = newer.history.items[0]
+    precondition(removed.id != freshCopy.id && restoring.flush())
+    newer.undoRemoval()
+    restoring.stop()
+    let (kept, keptGroups) = try store().load(lifetime: 0)
+    precondition(kept.count == 1 && kept[0].0.id == freshCopy.id && !kept[0].0.pinned)
+    precondition(keptGroups.first?.members.isEmpty == true)
+    print("PASS · startup undo preserves pins and groups on either side of restore and respects newer copies")
+    try checkFullUndo(board: board, store: store)
+
+    for clearing in [true, false] {
+      let reset = ClipState(ClipHistory(board: board))
+      let reader = ClipBackup(store: store())
+      reader.start(reset, enabled: true)
+      if clearing { reset.clear() } else { reader.setEnabled(false) }
+      try await Task.sleep(for: .milliseconds(20))
+      precondition(reset.history.items.isEmpty && reset.groups.isEmpty)
+      reader.stop()
+      let (empty, groups) = try store().load(lifetime: 0)
+      precondition(empty.isEmpty && groups.isEmpty)
+      if clearing {
+        try store().save(.init(items: items, groups: [group]), records: items.map(ClipRecord.init))
+      }
+    }
+    print("PASS · asynchronous restore merges copies, group and pin, honors deletion, quit, clear and disable")
+  }
+
+  private static func checkFullUndo(board: NSPasteboard, store: () -> ClipStore) throws {
+    func copy(_ value: String, into state: ClipState) {
+      board.clearContents()
+      precondition(board.setString(value, forType: .string))
+      state.history.poll()
+    }
+    let source = ClipState(ClipHistory(board: board))
+    for i in 1...49 { copy("old-\(i)", into: source) }
+    let oldest = source.history.items.last!
+    source.pin(source.history.items[0])
+    let otherPin = source.history.items[0]
+    copy("A", into: source)
+    source.pin(source.history.items.first { $0.title == "A" }!)
+    let saved = source.history.items
+    let group = ClipGroup(name: "Original", members: [saved[0].id, oldest.id, otherPin.id])
+    for undoBeforeMerge in [true, false] {
+      try store().save(.init(items: saved, groups: [group]), records: saved.map(ClipRecord.init))
+      let current = ClipState(ClipHistory(board: board))
+      let backup = ClipBackup(store: store())
+      backup.start(current, enabled: true)
+      copy("A", into: current)
+      let pending = current.history.items[0]
+      current.remove(pending)
+      copy("B", into: current)
+      let newer = current.history.items[0]
+      if !undoBeforeMerge { precondition(backup.flush()) }
+      current.undoRemoval()
+      backup.stop()
+      let (restored, groups) = try store().load(lifetime: 0)
+      precondition(restored.count == 50 && restored.prefix(2).allSatisfy { $0.0.pinned })
+      precondition(restored.prefix(3).map { $0.0.id } == [pending.id, otherPin.id, newer.id])
+      precondition(restored[0].0.revision == pending.searchRevision)
+      precondition(!restored.contains { $0.0.id == oldest.id })
+      precondition(groups.count == 1 && groups[0].members == [pending.id, otherPin.id])
+    }
+    print("PASS · full startup undo preserves newer copies, pins and groups before and after restore")
+  }
+}

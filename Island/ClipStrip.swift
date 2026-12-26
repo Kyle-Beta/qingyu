@@ -15,12 +15,20 @@ extension ClipKind {
 
 struct ClipStrip: View {
   @ObservedObject var state: ClipState
+  @AppStorage("commands.smart") private var smart = true
+  @ViewState private var position = ScrollPosition()
+  @ViewState private var offset: CGFloat = 0
+  @ViewState private var maxOffset: CGFloat = 0
   @FocusState private var searching: Bool
   @FocusState private var naming: Bool
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
-  private let groupColors: [Color] = [.red, .orange, .yellow, .teal, .indigo, .pink]
   private var searchOpen: Bool { state.searchEditing || !state.query.isEmpty }
   private var searchAnimation: Animation? { reduceMotion ? nil : .smooth(duration: 0.24) }
+
+  private var pageIndex: Int {
+    if let id = state.group, let index = state.groups.firstIndex(where: { $0.id == id }) { return index + 2 }
+    return state.pinnedOnly ? 1 : 0
+  }
 
   var body: some View {
     let items = state.filtered
@@ -28,24 +36,59 @@ struct ClipStrip: View {
       let width = bounds.size.width
       VStack(spacing: 0) {
         header(width)
-          .frame(height: 60).padding(.horizontal, 16)
-        if items.isEmpty {
-          placeholder.frame(maxWidth: .infinity, maxHeight: .infinity)
-        } else {
-          cards(items, width: width)
+          .frame(height: 56).padding(.horizontal, 20)
+        ZStack {
+          if items.isEmpty {
+            placeholder.frame(maxWidth: .infinity, maxHeight: .infinity)
+          } else {
+            cards(items)
+          }
         }
+        .tabTransition(pageIndex, duration: state.pageDuration())
       }
       .frame(width: width, height: bounds.size.height)
     }
     .foregroundStyle(Color(nsColor: .labelColor))
-    .tint(Mono.ink)
-    // A delayed focus request must not reopen search after navigating or reopening the panel.
-    .onChange(of: state.focusToken, initial: true) { focusSearch() }
+    .isletButtonTheme()
+    .overlay(alignment: .top) { Divider() }
     .onChange(of: state.searchToken) { focusSearch() }
-    .onChange(of: state.creating) { naming = state.creating }
-    .onChange(of: state.confirmingClear) {
-      if !state.confirmingClear && !state.creating { searching = true }
+    .disabled(state.pendingLinkPrompt != nil)
+    .accessibilityHidden(state.pendingLinkPrompt != nil)
+    .overlay {
+      if let prompt = state.pendingLinkPrompt, let item = state.pendingLinkItem,
+        let address = CommandInput(item.payload).text
+      {
+        linkConfirmation(address, task: prompt.task)
+      }
     }
+  }
+
+  // The matching title may be unrelated to the URL, and a card preview can
+  // truncate its query. Show the entire address before submitting a link.
+  private func linkConfirmation(_ address: String, task: String) -> some View {
+    VStack(alignment: .leading, spacing: 12) {
+      Label("AI " + task, systemImage: "sparkles").font(.headline)
+      Text("将完整链接及其参数发送给 AI 服务？")
+      ScrollView {
+        Text(verbatim: address)
+          .font(.system(size: 13, design: .monospaced))
+          .frame(maxWidth: .infinity, alignment: .leading)
+          .padding(10)
+      }
+      .background(.background, in: RoundedRectangle(cornerRadius: 8))
+      HStack {
+        Spacer()
+        Button("取消") { state.pendingLinkPrompt = nil }
+        Button("发送链接") { state.confirmLinkAI() }.buttonStyle(.borderedProminent)
+      }
+    }
+    .padding(20)
+    .frame(maxWidth: 600, maxHeight: 270)
+    .background(Color(nsColor: .windowBackgroundColor), in: RoundedRectangle(cornerRadius: 15))
+    .shadow(color: .black.opacity(0.12), radius: 10, y: 3)
+    .frame(maxWidth: .infinity, maxHeight: .infinity)
+    .background(.thinMaterial)
+    .isletButtonTheme()
   }
 
   @ViewBuilder private func header(_ width: CGFloat) -> some View {
@@ -61,6 +104,12 @@ struct ClipStrip: View {
       HStack {
         TextField("分组名称", text: $state.groupName)
           .textFieldStyle(.roundedBorder).frame(width: 185).focused($naming)
+          .task {
+            // Wait for the search field to release the window's field editor.
+            await Task.yield()
+            guard !Task.isCancelled, state.creating else { return }
+            naming = true
+          }
         Button("取消") {
           state.creating = false
           state.focusToken += 1
@@ -70,102 +119,101 @@ struct ClipStrip: View {
           .disabled(state.groupName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
       }
     } else {
-      // Keep the tabs centered when both margins fit. Give the search field
-      // priority over secondary controls on smaller displays.
-      let left: CGFloat = !state.marked.isEmpty ? 256 : state.enabled ? 0 : 114
-      let right: CGFloat = 0
-      let side = max(left, right)
-      let reserved: CGFloat = searchOpen ? 271 : 68
-      let centered = width - 32 - side * 2 > reserved + 360
-      let available = width - 32 - (centered ? side * 2 : left + right) - reserved
-      HStack(spacing: 0) {
-        leading.frame(width: centered ? side : nil, alignment: .leading)
-        Spacer(minLength: 0)
-        HStack(spacing: 6) {
-          search
-          typeFilter
-          if available > 350 || (available > 230 && state.groups.isEmpty) {
-            tab(
-              "剪贴板", symbol: "clock.arrow.circlepath",
-              active: !state.pinnedOnly && state.group == nil
-            ) {
-              state.showGroup()
-            }.contextMenu { historyActions }
-              .help("右键可管理剪贴板历史")
-            tab("已固定", symbol: "pin.fill", active: state.pinnedOnly, tint: .orange) {
-              state.showGroup(pins: true)
+      let multi = !state.marked.isEmpty
+      let room = width - (multi ? 235 : 0)
+      HStack(spacing: 8) {
+        if multi {
+          Button { state.island() } label: {
+            Label("送到暂存区 \(state.marked.count) 项", systemImage: "tray.and.arrow.down")
+          }.buttonStyle(.borderedProminent).help("按选择顺序送到暂存区  ⌘↩")
+          Button(state.canPaste ? "合并粘贴" : "合并复制") { state.useSelection() }
+          Divider().frame(height: 18)
+        } else if width >= 880 {
+          Label("剪贴板历史", systemImage: "clock.arrow.circlepath")
+            .font(.system(size: 14, weight: .semibold))
+          Text("\(state.filtered.count) 条").monospacedDigit().foregroundStyle(.secondary)
+            .padding(.trailing, 8)
+        }
+        if !state.enabled && room >= 780 {
+          Label("已暂停记录", systemImage: "pause.circle").foregroundStyle(.secondary)
+        }
+        search(expanded: room >= 730 || searchOpen)
+        typeFilter
+        if room > 520 || !searchOpen {
+          Divider().frame(height: 18)
+          if state.groups.isEmpty {
+            Picker("历史范围", selection: Binding(get: { state.pinnedOnly }, set: {
+              state.showGroup(pins: $0)
+            })) {
+              Text("全部").tag(false)
+              Text("已固定").tag(true)
             }
-          }
-          if !state.groups.isEmpty && available > 150 {
-            if state.groups.count <= 3 && available > 240 + CGFloat(state.groups.count) * 150 {
-              ForEach(Array(state.groups.enumerated()), id: \.element.id) { index, group in
-                tab(group.name, symbol: "circle.fill", active: group.id == state.group,
-                    tint: groupColors[index % groupColors.count]) {
-                  state.showGroup(group.id)
-                }.draggable("islet-group-" + group.id.uuidString)
-                  .dropDestination(for: String.self) { strings, _ in
-                    guard let value = strings.first, value.hasPrefix("islet-group-"),
-                          let from = state.groups.firstIndex(where: { "islet-group-" + $0.id.uuidString == value }),
-                          let to = state.groups.firstIndex(where: { $0.id == group.id }) else { return false }
-                    var groups = state.groups
-                    groups.insert(groups.remove(at: from), at: to)
-                    state.groups = groups
-                    return true
-                  }.contextMenu {
-                  Button("移除分组，保留历史") { state.deleteGroup(group.id) }
-                }
-              }
-            } else {
-              Menu(state.groups.first { $0.id == state.group }?.name ?? "分组") {
-                ForEach(state.groups) { group in
-                  Button(group.name) { state.showGroup(group.id) }
-                }
-                if let group = state.group {
-                  Divider()
-                  Button("移除分组，保留历史") { state.deleteGroup(group) }
-                }
-              }.lineLimit(1).frame(maxWidth: 110)
-            }
-          }
-          if available > 42 {
-            Button {
-              state.groupName = ""
-              state.creating = true
-            } label: {
-              Image(systemName: "plus").font(.system(size: 17, weight: .medium)).frame(
-                width: 30, height: 30)
-            }.buttonStyle(.plain).accessibilityLabel("新建分组").help("新建分组")
+            .labelsHidden().pickerStyle(.segmented).frame(width: 138)
+            .contextMenu { historyActions }
+          } else {
+            tab("全部", symbol: "clock.arrow.circlepath",
+                active: !state.pinnedOnly && state.group == nil) { state.showGroup() }
+              .contextMenu { historyActions }
+            tab("已固定", symbol: "pin.fill", active: state.pinnedOnly) { state.showGroup(pins: true) }
+            groups(expanded: room >= 940 + 142 * CGFloat(state.groups.count))
           }
         }
         Spacer(minLength: 0)
-        Color.clear.frame(width: centered ? side : 0, height: 1).accessibilityHidden(true)
+        if room > 580 {
+          Button { newGroup() } label: { IslandToolGlyph(symbol: "plus") }
+            .buttonStyle(.plain).accessibilityLabel("新建分组").help("新建分组")
+        }
+        Menu {
+          if room <= 580 { Button("新建分组…") { newGroup() } }
+          if room <= 520 && searchOpen {
+            Button("全部") { state.showGroup() }
+            Button("已固定") { state.showGroup(pins: true) }
+            ForEach(state.groups) { group in Button(group.name) { state.showGroup(group.id) } }
+            Divider()
+          }
+          historyActions
+        } label: { IslandToolGlyph(symbol: "ellipsis") }
+        .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+        .accessibilityLabel("管理剪贴板").help("管理剪贴板")
+        Button { state.close() } label: { IslandToolGlyph(symbol: "xmark") }
+          .buttonStyle(.plain).accessibilityLabel("关闭剪贴板历史").help("关闭剪贴板历史  Esc")
       }
-      .animation(searchAnimation, value: searchOpen)
+      .lineLimit(1).animation(searchAnimation, value: searchOpen)
     }
   }
 
-  private var leading: some View {
-    HStack(spacing: 8) {
-      if !state.marked.isEmpty {
-        Button {
-          state.island()
-        } label: {
-          Label { Text("送到Islet \(state.marked.count) 项") } icon: { Image(nsImage: IslandMark.template) }
-            .padding(.horizontal, 12).frame(height: 30)
-            .foregroundStyle(Mono.inverse).background(Mono.ink, in: Capsule())
-        }.help("按选择顺序送到Islet  ⌘↩")
-        Button {
-          state.useSelection()
-        } label: {
-          Text(state.canPaste ? "合并粘贴" : "合并复制")
-            .padding(.horizontal, 12).frame(height: 30)
-            .background(Color.primary.opacity(0.08), in: Capsule())
-        }
-      } else if !state.enabled {
-        Label("已暂停记录", systemImage: "pause.circle").foregroundStyle(.secondary)
+  private func newGroup() {
+    state.groupName = ""
+    state.creating = true
+  }
+
+  @ViewBuilder private func groups(expanded: Bool) -> some View {
+    if state.groups.count <= 3 && expanded {
+      ForEach(state.groups) { group in
+        tab(group.name, symbol: "folder", active: group.id == state.group) {
+          state.showGroup(group.id)
+        }.draggable("islet-group-" + group.id.uuidString)
+          .dropDestination(for: String.self) { strings, _ in
+            guard let value = strings.first, value.hasPrefix("islet-group-"),
+                  let from = state.groups.firstIndex(where: { "islet-group-" + $0.id.uuidString == value }),
+                  let to = state.groups.firstIndex(where: { $0.id == group.id }) else { return false }
+            var groups = state.groups
+            groups.insert(groups.remove(at: from), at: to)
+            state.groups = groups
+            return true
+          }.contextMenu {
+            Button("移除分组，保留历史") { state.deleteGroup(group.id) }
+          }
       }
+    } else {
+      Menu(state.groups.first { $0.id == state.group }?.name ?? "分组") {
+        ForEach(state.groups) { group in Button(group.name) { state.showGroup(group.id) } }
+        if let group = state.group {
+          Divider()
+          Button("移除分组，保留历史") { state.deleteGroup(group) }
+        }
+      }.lineLimit(1).frame(maxWidth: 110)
     }
-    .buttonStyle(.plain).font(.system(size: 13, weight: .medium)).lineLimit(1)
   }
 
   private var typeFilter: some View {
@@ -182,13 +230,12 @@ struct ClipStrip: View {
         }
       }.pickerStyle(.inline)
     } label: {
-      Image(systemName: "line.3.horizontal.decrease")
-        .font(.system(size: 15, weight: .medium))
-        .foregroundStyle(state.filter == nil && !state.colorsOnly ? Color.secondary : Color.accentColor)
-        .frame(width: 26, height: 30)
+      IslandToolGlyph(symbol: "line.3.horizontal.decrease", selected: state.filter != nil || state.colorsOnly)
     }
-    .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().tint(.primary)
-    .accessibilityLabel("筛选类型").help(state.filter.map { "筛选：\($0.appearance.label)" } ?? "按类型筛选")
+    .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+    .accessibilityLabel("筛选类型")
+    .accessibilityValue(state.colorsOnly ? "颜色" : state.filter?.appearance.label ?? "全部类型")
+    .help(state.colorsOnly ? "仅显示颜色" : state.filter.map { "仅显示" + $0.appearance.label } ?? "按类型筛选")
   }
 
   @ViewBuilder private var historyActions: some View {
@@ -201,24 +248,25 @@ struct ClipStrip: View {
       Button("暂停 10 分钟") { state.pause(600) }
       Button("暂停 1 小时") { state.pause(3600) }
     }
+    Divider()
     Button("剪贴板设置…") { state.settings() }
     Button("清空全部历史…") { state.requestClear() }
     Button("关闭    Esc") { state.close() }
   }
 
-  private func tab(_ label: String, symbol: String, active: Bool, tint: Color = .secondary,
+  private func tab(_ label: String, symbol: String, active: Bool,
                    action: @escaping () -> Void)
     -> some View
   {
     Button(action: action) {
       HStack(spacing: 7) {
         Image(systemName: symbol).font(.system(size: symbol == "clock.arrow.circlepath" ? 16 : 12))
-          .foregroundStyle(tint)
+          .foregroundStyle(active ? ButtonTheme.current.color : Color.secondary)
         Text(label).font(.system(size: 13, weight: active ? .semibold : .regular))
           .lineLimit(1).frame(maxWidth: 100).fixedSize(horizontal: true, vertical: false)
       }
       .padding(.horizontal, 10).frame(height: 30)
-      .background(Color.primary.opacity(active ? 0.11 : 0), in: RoundedRectangle(cornerRadius: 8))
+      .background(ButtonTheme.current.color.opacity(active ? 0.14 : 0), in: RoundedRectangle(cornerRadius: 8))
     }.buttonStyle(.plain)
       .accessibilityLabel(Text(label))
       .accessibilityAddTraits(active ? .isSelected : [])
@@ -235,13 +283,12 @@ struct ClipStrip: View {
     if !state.creating && !state.confirmingClear { searching = true }
   }
 
-  private var search: some View {
-    let open = searchOpen
+  private func search(expanded open: Bool) -> some View {
     return HStack(spacing: 0) {
       Button {
-        setSearch(open: !open || !state.query.isEmpty)
+        setSearch(open: !state.searchEditing || !state.query.isEmpty)
       } label: {
-        Image(systemName: "magnifyingglass").font(.system(size: 17, weight: .medium))
+        Image(systemName: "magnifyingglass").font(.system(size: 14, weight: .medium)).foregroundStyle(.secondary)
           .frame(width: 28, height: 28)
       }
       .buttonStyle(.plain)
@@ -252,6 +299,13 @@ struct ClipStrip: View {
       TextField("搜索内容或来源应用", text: $state.query)
         .textFieldStyle(.plain)
         .focused($searching)
+        .task(id: state.focusToken) {
+          // Request focus after the group field has left the window. Removing
+          // this field cancels pending requests, including on panel dismissal.
+          await Task.yield()
+          guard !Task.isCancelled else { return }
+          focusSearch()
+        }
         .simultaneousGesture(TapGesture().onEnded { state.searchEditing = true })
         .frame(width: 166, alignment: .leading)
         .frame(width: open ? 166 : 1, alignment: .leading)
@@ -268,28 +322,34 @@ struct ClipStrip: View {
           .frame(width: 22, height: 28)
       }
       .buttonStyle(.plain)
-      .accessibilityLabel("清除搜索并收起")
-      .opacity(open ? 1 : 0)
+      .accessibilityLabel("清除搜索")
+      .opacity(searchOpen ? 1 : 0)
       .frame(width: open ? 22 : 0, alignment: .leading)
       .clipped()
-      .allowsHitTesting(open)
-      .accessibilityHidden(!open)
+      .allowsHitTesting(searchOpen)
+      .accessibilityHidden(!searchOpen)
     }
     .padding(.leading, 4).padding(.trailing, open ? 8 : 0).frame(height: 32)
-    .background(Color.primary.opacity(open ? 0.07 : 0), in: Capsule())
+    .background(Color.primary.opacity(open ? 0.055 : 0), in: RoundedRectangle(cornerRadius: 8))
+    .overlay {
+      if state.searchEditing && searching {
+        RoundedRectangle(cornerRadius: 8).strokeBorder(ButtonTheme.current.color, lineWidth: 1.5)
+          .allowsHitTesting(false)
+      }
+    }
   }
 
   private var undoButton: some View {
     HStack(spacing: 8) {
       Text(state.feedback.isEmpty ? "已删除 \(state.deletedCount) 条记录" : state.feedback)
-      Button(state.searchEditing ? "撤销删除" : "撤销  ⌘Z") { state.undoRemoval() }.buttonStyle(.link)
+      Button(state.searchEditing ? "撤销删除" : "撤销  ⌘Z") { state.undoRemoval() }.isletLink()
     }
   }
 
   private var placeholder: some View {
     VStack(spacing: 10) {
-      Image(systemName: "doc.on.clipboard").font(.system(size: 32))
-        .foregroundStyle(.secondary).frame(height: 44)
+      Image(systemName: state.query.isEmpty ? "doc.on.clipboard" : "magnifyingglass")
+        .font(.system(size: 32)).symbolRenderingMode(.hierarchical).foregroundStyle(ButtonTheme.current.color).frame(height: 44)
       if state.searchingHistory {
         ProgressView("正在搜索…").controlSize(.small)
       } else if state.canUndoRemoval {
@@ -318,22 +378,35 @@ struct ClipStrip: View {
     }.padding(.bottom, 34)
   }
 
-  private func cards(_ items: [ClipItem], width: CGFloat) -> some View {
+  private func cards(_ items: [ClipItem]) -> some View {
     ScrollViewReader { scroller in
       ScrollView(.horizontal) {
-        LazyHStack(spacing: 19) {
+        LazyHStack(spacing: 14) {
           ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
-            ClipCard(state: state, item: item, number: index + 1)
-              .frame(width: 244, height: 246).id(item.id)
+            ClipCard(state: state, item: item, number: index + 1, smart: smart)
+              .frame(width: 244, height: 236).id(item.id)
           }
         }
         .padding(.top, 5)
-        .frame(height: 254, alignment: .topLeading)
+        .frame(height: 244, alignment: .topLeading)
       }
       .scrollIndicators(.never, axes: .horizontal)
       .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
       .defaultScrollAnchor(.leading, for: .alignment)
       .contentMargins(.horizontal, 20, for: .scrollContent)
+      .scrollPosition($position)
+      .onScrollGeometryChange(for: CGPoint.self) { geometry in
+        let insets = geometry.contentInsets
+        let travel = geometry.contentSize.width + insets.leading + insets.trailing - geometry.containerSize.width
+        return CGPoint(x: geometry.contentOffset.x + insets.leading, y: max(0, travel))
+      } action: { _, metrics in
+        offset = metrics.x
+        maxOffset = metrics.y
+      }
+      .onReceive(state.wheelScroll) { delta in
+        offset = min(maxOffset, max(0, offset + delta))
+        position.scrollTo(x: offset)
+      }
       .onChange(of: state.selectedID, initial: true) {
         guard let id = state.selectedID else { return }
         withAnimation(reduceMotion ? nil : .easeOut(duration: 0.13)) { scroller.scrollTo(id) }
@@ -343,13 +416,96 @@ struct ClipStrip: View {
       }
     }
     .id(state.focusToken)
-    .overlay(alignment: .bottomTrailing) {
-      if state.canUndoRemoval {
-        undoButton.font(.caption).padding(.trailing, 24).padding(.bottom, 2)
+    .overlay(alignment: .bottomLeading) {
+      if state.creating || state.confirmingClear {
+        // While the header owns the keyboard, Return acts on the dialog.
+        EmptyView()
+      } else if state.canUndoRemoval {
+        undoButton.font(.caption).padding(.horizontal, 22).padding(.bottom, 6)
       } else if !state.feedback.isEmpty {
-        Text(state.feedback).font(.caption).padding(.trailing, 24).padding(.bottom, 2)
+        Text(state.feedback).font(.caption).lineLimit(1).help(state.feedback)
+          .padding(.horizontal, 22).padding(.bottom, 6)
+      } else {
+        HStack(spacing: 18) {
+          if state.searchEditing {
+            Text("↑ ↓  选择")
+            Text("Esc  结束输入")
+          } else {
+            Text("← →  选择")
+            if let item = state.spaceTarget {
+              switch item.spaceAction(smart: smart) {
+              case .preview: Text("空格  预览图片")
+              case .suggestion(let tip): Text("空格  " + tip.title)
+              case .commands: Text(smart ? "空格  推荐操作" : "空格  可用操作")
+              }
+            }
+          }
+          Text(state.canPaste ? "↩  粘贴" : "↩  复制")
+          Text("⌘↩  送到暂存区")
+        }
+        .font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
+        .padding(.horizontal, 22).padding(.bottom, 6).allowsHitTesting(false)
       }
     }
+  }
+}
+
+private extension ClipItem {
+  // History limits URL parsing to 8 KB. A longer plain-text address (or
+  // one copied with a trailing newline) still deserves the same review.
+  var needsLinkReview: Bool {
+    if kind == .link { return true }
+    guard case .text(let text, let url, _) = payload else { return false }
+    if url != nil { return true }
+    // Skip large runs of ASCII whitespace without grapheme segmentation.
+    let first = text.utf8.drop(while: { $0 <= 32 }).startIndex
+    let scalars = text.unicodeScalars[first...].drop { $0.properties.isWhitespace || $0 == "\u{feff}" }
+    let start = String(scalars.prefix(8)).lowercased()
+    return ["https://", "http://", "ftp://", "mailto:"].contains { start.hasPrefix($0) }
+  }
+}
+
+extension ClipState {
+  // Keep only the revision in the prompt. Removed or recopied entries must
+  // never substitute a different URL after the user has reviewed it.
+  var pendingLinkItem: ClipItem? {
+    guard let prompt = pendingLinkPrompt else { return nil }
+    return history.items.first {
+      $0.id == prompt.id && $0.searchRevision == prompt.revision && allowsPreview($0)
+    }
+  }
+
+  func requestQuickAI(_ item: ClipItem, task: String) {
+    guard item.needsLinkReview else {
+      quickAI(item, task)
+      return
+    }
+    history.expire(after: lifetime())
+    guard let current = history.items.first(where: { $0.id == item.id && $0.searchRevision == item.searchRevision }),
+      allowsPreview(current), let address = CommandInput(current.payload).text
+    else {
+      feedback = "链接已过期、变化或移除，请重新选择。"
+      return
+    }
+    do {
+      _ = try CommandAI.Input(address)
+      _ = cancelPreview()
+      pendingLinkPrompt = LinkPrompt(id: current.id, revision: current.searchRevision, task: task)
+    } catch {
+      feedback = error.localizedDescription
+    }
+  }
+
+  func confirmLinkAI() {
+    guard let prompt = pendingLinkPrompt else { return }
+    let item = pendingLinkItem
+    pendingLinkPrompt = nil
+    guard let item else {
+      history.expire(after: lifetime())
+      feedback = "链接已过期、变化或移除，请重新选择。"
+      return
+    }
+    quickAI(item, prompt.task)
   }
 }
 
@@ -357,28 +513,11 @@ private struct ClipCard: View {
   @ObservedObject var state: ClipState
   let item: ClipItem
   let number: Int
+  let smart: Bool
+  private var spaceAction: ClipItem.SpaceAction { item.spaceAction(smart: smart) }
   @ViewState private var hovered = false
-  @Environment(\.colorScheme) private var scheme
   private let shape = RoundedRectangle(cornerRadius: 13, style: .continuous)
-  private let selectedBlue = Color(red: 0.08, green: 0.51, blue: 1)
-  private var surface: Color {
-    scheme == .dark ? Color(red: 0.125, green: 0.14, blue: 0.17) : Color.white
-  }
-
-  private var headerColor: Color {
-    let name = item.sourceName?.lowercased() ?? ""
-    if name.contains("chatgpt") || name.contains("codex") {
-      return Color(red: 0.055, green: 0.10, blue: 0.22)
-    }
-    if name.contains("chrome") || name.contains("safari") {
-      return Color(red: 0.16, green: 0.39, blue: 0.77)
-    }
-    switch item.kind {
-    case .text, .link: return Color(red: 0.16, green: 0.39, blue: 0.77)
-    case .image: return Color(red: 0.20, green: 0.32, blue: 0.60)
-    case .files: return Color(red: 0.14, green: 0.30, blue: 0.39)
-    }
-  }
+  private let surface = Color(nsColor: .controlBackgroundColor).opacity(0.60)
 
   var body: some View {
     let image = item.isImagePreview ? item.thumbnail : nil
@@ -392,7 +531,7 @@ private struct ClipCard: View {
     Button {
       state.choose(item)
     } label: {
-      card(image: image, showSuggestion: item.suggestion != nil && !showNumber && rank == nil)
+      card(image: image, showSuggestion: smart && (item.suggestion != nil || hovered || selected) && !showNumber && rank == nil)
     }
     .buttonStyle(.plain)
     .help(item.sourceName ?? "")
@@ -401,7 +540,7 @@ private struct ClipCard: View {
     .accessibilityAddTraits(selected ? .isSelected : [])
     .accessibilityActions { cardActions(pinTitle, shortcuts: false) }
     .overlay(alignment: .topTrailing) {
-      HStack(spacing: 4) {
+      HStack(spacing: 2) {
         if hovered {
           Button {
             state.remove(item)
@@ -411,9 +550,9 @@ private struct ClipCard: View {
           Button {
             state.island(item)
           } label: {
-            Image(nsImage: IslandMark.template).frame(width: 24, height: 24)
-          }.help("送到Islet  ⌘↩").accessibilityLabel("送到Islet")
-          if item.canPreview || item.isPreviewPending {
+            Image(systemName: "tray.and.arrow.down").frame(width: 24, height: 24)
+          }.help("送到暂存区  ⌘↩").accessibilityLabel("送到暂存区")
+          if spaceAction == .preview {
             Button {
               state.requestPreview(item)
             } label: {
@@ -426,16 +565,15 @@ private struct ClipCard: View {
             state.pin(item)
           } label: {
             Image(systemName: item.pinned ? "pin.fill" : "pin").frame(width: 24, height: 24)
-          }.help(item.pinned ? "拖动图钉到其他固定卡片排序，点按取消固定" : pinTitle)
+          }.foregroundStyle(item.pinned ? ButtonTheme.current.color : Color.secondary)
+            .help(item.pinned ? "拖动图钉到其他固定卡片排序，点按取消固定" : pinTitle)
             .accessibilityLabel(pinTitle).draggable(item.id.uuidString)
         }
-      }.foregroundStyle(.white).buttonStyle(.plain).font(.system(size: 12, weight: .medium))
-        .padding(.vertical, 3).padding(.horizontal, hovered ? 5 : 0)
-        .background(hovered ? Color.black.opacity(0.24) : Color.clear, in: Capsule())
-        .padding(.top, 11).padding(.trailing, hovered ? 12 : 61)
+      }.foregroundStyle(.secondary).buttonStyle(.plain).font(.system(size: 12, weight: .medium))
+        .padding(.top, 13).padding(.trailing, 9)
     }
     .overlay(alignment: .bottom) {
-      if let tip = item.suggestion, !showNumber, rank == nil {
+      if let tip = item.suggestion, smart, !showNumber, rank == nil {
         Button { state.useSuggestion(item) } label: {
           HStack(spacing:5) {
             if case let .color(r,g,b) = tip {
@@ -443,9 +581,14 @@ private struct ClipCard: View {
                 .overlay(Circle().stroke(.secondary.opacity(0.3))).frame(width:13,height:13)
             } else { Image(systemName: tip.category == "网址" ? "arrow.up.right" : "doc.on.doc") }
             Text(tip.title)
-          }.font(.system(size:12,weight:.medium)).foregroundStyle(Mono.ink)
-            .padding(.horizontal,11).frame(height:25).background(Mono.ink.opacity(0.09),in:Capsule())
-        }.buttonStyle(.plain).padding(.bottom,4)
+          }.font(.system(size:12,weight:.medium)).foregroundStyle(ButtonTheme.current.color)
+            .lineLimit(1).truncationMode(.middle).padding(.horizontal, 8).frame(maxWidth: 180).frame(height: 24)
+        }.buttonStyle(.plain).padding(.bottom, 5)
+      } else if smart, !showNumber, rank == nil, hovered || selected {
+        Button { state.commands(item) } label: {
+          Label("推荐操作", systemImage: "sparkles").font(.system(size:12,weight:.medium))
+            .foregroundStyle(ButtonTheme.current.color).padding(.horizontal, 8).frame(height: 24)
+        }.buttonStyle(.plain).padding(.bottom, 5)
       }
     }
     .overlay(alignment: .bottomLeading) {
@@ -460,11 +603,12 @@ private struct ClipCard: View {
     .overlay(alignment: .bottomTrailing) {
       if let rank {
         Text("\(rank)").font(.system(size: 11, weight: .semibold)).monospacedDigit()
-          .foregroundStyle(.white).frame(width: 21, height: 21)
-          .background(Color(red: 0.13, green: 0.35, blue: 0.68), in: Circle())
+          .foregroundStyle(.primary).padding(.horizontal, 4)
+          .frame(minWidth: 21, minHeight: 21)
+          .background(ButtonTheme.current.color.opacity(0.22), in: Capsule())
           .padding(.trailing, 10).padding(.bottom, 5).allowsHitTesting(false)
       } else {
-        Label("\(number)", systemImage: "text.justify.left")
+        Text("\(number)")
           .font(.system(size: 10)).monospacedDigit().foregroundStyle(.secondary)
           .padding(.trailing, 10).padding(.bottom, 9)
           .accessibilityHidden(true).allowsHitTesting(false)
@@ -473,12 +617,19 @@ private struct ClipCard: View {
     .background(surface)
     .clipShape(shape)
     .overlay {
-      shape.strokeBorder(selected ? selectedBlue : Color.primary.opacity(0.06),
-                         lineWidth: selected ? 3 : 1)
+      shape.strokeBorder(selected ? ButtonTheme.current.color : Color(nsColor: .separatorColor),
+                         lineWidth: selected ? 2 : 0.5)
         .allowsHitTesting(false)
     }
-    .shadow(color: .black.opacity(hovered ? 0.15 : 0.09), radius: hovered ? 5 : 3, y: 2)
-    .onHover { hovered = $0 }
+    .shadow(color: .black.opacity(hovered ? 0.10 : 0.045), radius: 3, y: 1)
+    .onHover { inside in
+      hovered = inside
+      if inside { state.hoveredID = item.id }
+      else if state.hoveredID == item.id { state.hoveredID = nil }
+    }
+    .onDisappear {
+      if state.hoveredID == item.id { state.hoveredID = nil }
+    }
     .dropDestination(for: String.self) { payloads, _ in
       guard let id = payloads.first.flatMap(UUID.init(uuidString:)) else { return false }
       return state.history.reorderPinned(id, before: item.id)
@@ -487,11 +638,27 @@ private struct ClipCard: View {
   }
 
   @ViewBuilder private func cardActions(_ pinTitle: String, shortcuts: Bool) -> some View {
-    if item.canPreview || item.isPreviewPending {
-      Button(shortcuts ? "快速查看    空格" : "快速查看") { state.requestPreview(item) }
+    let space = shortcuts ? "    空格" : ""
+    if spaceAction == .preview {
+      Button("快速查看" + space) { state.requestPreview(item) }
+    } else if item.canPreview {
+      Button("查看全文") { state.requestPreview(item) }
     }
-    if let tip = item.suggestion { Button(tip.title) { state.useSuggestion(item) } }
-    Button(shortcuts ? "送到Islet    ⌘↩" : "送到Islet") { state.island(item) }
+    if let tip = item.suggestion {
+      Button(tip.title + (spaceAction == .suggestion(tip) ? space : "")) { state.useSuggestion(item) }
+    }
+    if case .text = item.payload, CommandAI.saved != nil {
+      // Only inspect the full text on invocation, never on a menu redraw.
+      let review = item.kind == .link
+      Button(review ? "AI 翻译链接地址…" : "AI 翻译为中文") {
+        state.requestQuickAI(item, task: "翻译为中文")
+      }
+      Button(review ? "AI 润色链接地址…" : "AI 润色") {
+        state.requestQuickAI(item, task: "润色")
+      }
+    }
+    Button("用统一搜索处理…" + (spaceAction == .commands ? space : "")) { state.commands(item) }
+    Button(shortcuts ? "送到暂存区    ⌘↩" : "送到暂存区") { state.island(item) }
     Button(pinTitle) { state.pin(item) }
     ForEach(state.groups) { group in
       Button(group.members.contains(item.id) ? "移出「\(group.name)」" : "加入「\(group.name)」") {
@@ -531,16 +698,17 @@ private struct ClipCard: View {
     .accessibilityLabel(item.isPreviewPending ? "\(item.title)，正在载入" : item.title)
   }
 
-  private var highlightedTitle: Text {
+  private var highlightedTitle: Text { highlighted(state.cardTitle(item)) }
+
+  private func highlighted(_ title: String) -> Text {
     let term = state.searchTerm
-    guard !term.isEmpty else { return Text(item.title) }
-    let title = state.cardTitle(item)
+    guard !term.isEmpty else { return Text(title) }
     var output = AttributedString()
     var value = title
     while let range = value.localizedStandardRange(of: term), !range.isEmpty {
       output += AttributedString(value[..<range.lowerBound])
       var marked = AttributedString(value[range])
-      marked.backgroundColor = Color.yellow.opacity(0.45)
+      marked.backgroundColor = ButtonTheme.current.color.opacity(0.22)
       output += marked
       value = String(value[range.upperBound...])
     }
@@ -551,10 +719,18 @@ private struct ClipCard: View {
   private func card(image: NSImage?, showSuggestion: Bool) -> some View {
     let type = item.hasImageCard ? ClipKind.image.appearance : item.kind.appearance
     return VStack(spacing: 0) {
-      HStack(spacing: 4) {
+      HStack(spacing: 8) {
+        Group {
+          if let icon = item.sourceIcon {
+            Image(nsImage: icon).resizable().interpolation(.high).scaledToFit()
+          } else {
+            Image(systemName: type.symbol).font(.system(size: 16, weight: .medium))
+              .foregroundStyle(.secondary)
+          }
+        }.frame(width: 27, height: 27).accessibilityHidden(true)
         VStack(alignment: .leading, spacing: 2) {
           Text(item.hasImageCard && item.kind == .files ? "图片文件" : (item.suggestion?.category ?? type.label))
-            .font(.system(size: 15, weight: .semibold)).lineLimit(1)
+            .font(.system(size: 13, weight: .semibold)).lineLimit(1)
           TimelineView(.periodic(from: item.date, by: 60)) { time in
             let minutes = max(0, Int(time.date.timeIntervalSince(item.date) / 60))
             Group {
@@ -562,37 +738,16 @@ private struct ClipCard: View {
               else if minutes < 60 { Text("\(minutes) 分钟前") }
               else if minutes < 1440 { Text("\(minutes / 60) 小时前") }
               else { Text(item.date, style: .date) }
-            }.font(.system(size: 11, weight: .medium)).foregroundStyle(.white.opacity(0.9))
+            }.font(.system(size: 11)).foregroundStyle(.secondary)
           }.lineLimit(1)
-        }.frame(maxWidth: hovered ? 82 : 132, alignment: .leading)
-        Spacer(minLength: 0)
-        if !hovered {
-          Group {
-            if let icon = item.sourceIcon {
-              Image(nsImage: icon).resizable().interpolation(.high).scaledToFit()
-                .frame(width: 43, height: 43)
-            } else {
-              Image(systemName: type.symbol).font(.system(size: 23, weight: .medium))
-                .foregroundStyle(headerColor)
-            }
-          }
-          .frame(width: 54, height: 54)
-          .background(surface.opacity(0.97), in: UnevenRoundedRectangle(
-            topLeadingRadius: 12, bottomLeadingRadius: 12))
-          .accessibilityHidden(true)
         }
+        Spacer(minLength: hovered ? (spaceAction == .preview ? 98 : 72) : 26)
       }
-      .padding(.leading, 14).frame(height: 54)
-      .foregroundStyle(.white).background(headerColor)
+      .padding(.horizontal, 12).frame(height: 50)
+      Divider().padding(.horizontal, 12)
       if item.hasImageCard {
-        imageBody(image)
-      } else if item.kind == .link {
-        Image(systemName: "safari").font(.system(size: 34, weight: .regular))
-          .foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity)
-          .background(Color.primary.opacity(0.035)).accessibilityHidden(true)
-        highlightedTitle.lineLimit(2).truncationMode(.middle).font(.system(size: 12))
-          .foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading)
-          .padding(.horizontal, 13).padding(.top, 7)
+        imageBody(image).clipShape(RoundedRectangle(cornerRadius: 7))
+          .padding(.horizontal, 10).padding(.top, 8)
       } else {
         preview.frame(maxWidth: .infinity, maxHeight: .infinity,
                       alignment: item.kind == .text ? .topLeading : .center)
@@ -600,9 +755,9 @@ private struct ClipCard: View {
       }
       Text(showSuggestion ? "" : item.detail)
         .font(.system(size: 11)).monospacedDigit().lineLimit(1).truncationMode(.middle)
-        .foregroundStyle(.secondary).frame(height: 29).padding(.horizontal, 48)
+        .foregroundStyle(.secondary).frame(height: 34).padding(.horizontal, 43)
     }
-    .frame(width: 244, height: 246).contentShape(shape)
+    .frame(width: 244, height: 236).contentShape(shape)
   }
 
   @ViewBuilder private var preview: some View {
@@ -612,8 +767,13 @@ private struct ClipCard: View {
         .multilineTextAlignment(.leading).truncationMode(.tail)
     case .link:
       VStack(spacing: 7) {
-        Image(systemName: "globe").foregroundStyle(Mono.ink).font(.system(size: 29))
-        Text(item.title).lineLimit(3).font(.callout)
+        Image(systemName: "globe").foregroundStyle(ButtonTheme.current.color).font(.system(size: 29))
+        highlightedTitle.lineLimit(3).truncationMode(.middle).font(.callout)
+        let match = state.matchedExcerpt(item)
+        if match != item.title {
+          (Text("匹配内容 · ") + highlighted(match))
+            .font(.caption).foregroundStyle(.secondary).lineLimit(2)
+        }
       }.multilineTextAlignment(.center)
     case .image:
       if let image = item.thumbnail {
@@ -652,7 +812,7 @@ struct ClipImagePreview: View {
         Text(item.detail).font(.callout).monospacedDigit().foregroundStyle(.secondary)
       }.lineLimit(1).frame(height: 26).padding(.horizontal, 4)
       ZStack {
-        Color.black.opacity(0.05)
+        Color.primary.opacity(0.05)
         if let image {
           Image(nsImage: image).resizable().interpolation(.high).scaledToFit()
             .accessibilityLabel(item.title)

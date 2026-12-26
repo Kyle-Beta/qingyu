@@ -7,9 +7,11 @@ struct SettingsReset: View {
 
   private var detail: String? {
     switch pane {
+    case .statusMenu: "仅在右键菜单保留打开轻屿、统一搜索、剪贴板历史、设置和退出。保留快捷键和现有贴图。"
     case .general: "恢复提醒声音和自动接收系统截图。保留登录项与暂存恢复设置。"
-    case .appearance: "恢复面板、工具栏、主题、显示器、胶囊和动画的默认设置。"
-    case .shortcuts: "恢复三个默认全局快捷键并移除额外组合。保留快捷键开关。"
+    case .appearance: "恢复面板、按钮主题色、工具栏、显示器、胶囊和动画的默认设置。"
+    case .shortcuts: "恢复默认快捷键（含统一搜索、窗口分屏与截屏贴图）并移除额外组合。保留快捷键开关。"
+    case .split: "开启 Option（⌥）轮盘和直接拖动贴边，并将窗口间距设为零。"
     case .modes: "切换为办公模式，开启各项声音和实时模块。保留免打扰应用列表。"
     case .drag: "恢复顶部唤出、摇动和拖出行为。保留导出目录。"
     case .clipboard: "恢复自动粘贴和未固定记录不自动过期的设置。保留容量、记录开关、排除列表和备份。"
@@ -37,23 +39,22 @@ struct SettingsReset: View {
     var options = model.profile
     let defaults = SettingsStore()
     switch pane {
+    case .statusMenu: options.statusActions = nil
     case .general:
       UserDefaults.standard.set(true, forKey: "reminderSound")
       model.systemScreenshots = true
     case .appearance:
-      options.order = defaults.order
+      options.resetToolbar()
       options.size = defaults.size
       options.grid = false
       options.adaptive = false
       options.theme = .system
+      options.buttonTheme = .system
       options.badgeWidth = 0
       options.badgeHeight = 0
       options.position = 0
       options.duration = defaults.duration
       options.speed = defaults.speed
-      options.showAirDrop = true
-      options.showCamera = true
-      options.showClipboard = true
       options.motion = true
       options.hoverExpand = true
       model.capsuleEnabled = true
@@ -64,6 +65,11 @@ struct SettingsReset: View {
       model.recording = nil
       model.shortcutMessage = ""
       options.shortcuts = Shortcuts()
+    case .split:
+      options.splitGap = defaults.splitGap
+      options.edgeSnap = defaults.edgeSnap
+      options.snapWithoutShift = defaults.snapWithoutShift
+      options.splitWithOption = defaults.splitWithOption
     case .modes:
       options.scene = .work
       options.ai = true

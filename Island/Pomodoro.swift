@@ -81,24 +81,33 @@ final class Pomodoro: ObservableObject {
   }
 }
 
+extension Pomodoro {
+  var symbol: String {
+    state == .paused ? "pause.fill" : resting ? "cup.and.saucer.fill" : "timer"
+  }
+  var symbolColor: Color { ButtonTheme.current.color }
+}
+
 struct PomodoroBar: View {
   @ObservedObject var clock: Pomodoro
+  let pageDuration: TimeInterval
   var body: some View {
-    HStack(spacing: 10) {
-      Image(systemName: clock.resting ? "cup.and.saucer.fill" : "timer")
-        .foregroundStyle(clock.resting ? Color.teal : .orange)
+    HStack(spacing: 8) {
+      Image(systemName: clock.symbol).foregroundStyle(clock.symbolColor)
+        .frame(width: 18, height: 18)
       if clock.active {
         Text(clock.label + (clock.state == .finished ? "结束" : clock.state == .paused ? "暂停" : "中"))
       } else {
         Text("番茄钟").fontWeight(.semibold)
-        Picker("番茄钟", selection: Binding(get: { clock.resting }, set: { clock.reset(resting: $0) }))
-        {
-          Text("专注").tag(false)
-          Text("休息").tag(true)
-        }.labelsHidden().pickerStyle(.segmented).frame(width: 96)
+        SlidingPicker(title: "番茄钟", first: "专注", second: "休息",
+                      isSecond: clock.resting, duration: pageDuration) { resting in
+          guard !clock.active else { return }
+          clock.reset(resting: resting)
+        }
+        .help("点按或左右拖动，切换专注和休息")
       }
       Text(clock.time).font(.system(size: 16, weight: .semibold, design: .rounded))
-        .monospacedDigit()
+        .monospacedDigit().frame(width: 54)
       if !clock.active {
         Stepper(
           "分钟", value: Binding(get: { clock.minutes }, set: { clock.configure($0) }), in: 1...90
@@ -108,7 +117,7 @@ struct PomodoroBar: View {
       Spacer(minLength: 0)
       Text("已完成 \(clock.rounds) 轮").foregroundStyle(.secondary)
       if clock.active {
-        Button("重置") { clock.reset(resting: false) }.buttonStyle(.link)
+        Button("重置") { clock.reset(resting: false) }.isletLink()
       }
       Button(
         clock.state == .finished
@@ -118,10 +127,8 @@ struct PomodoroBar: View {
         clock.toggle()
       }.buttonStyle(.borderedProminent)
     }.font(.system(size: 12, weight: .medium)).controlSize(.small)
-      .padding(.horizontal, 10).frame(width: 448, height: 38)
-      .background(
-        (clock.resting ? Color.teal : .orange).opacity(0.10), in: RoundedRectangle(cornerRadius: 11)
-      )
+      .padding(.horizontal, 12).frame(maxWidth: .infinity).frame(height: 42)
+      .shelfSurface()
       .help("番茄钟 · 完成轮数按本次启动统计")
   }
 }

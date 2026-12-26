@@ -1,0 +1,287 @@
+import AppKit
+
+@MainActor
+func checkClipLinkAI(_ desktop: Desktop, board: NSPasteboard) {
+  let state = desktop.clips.state
+  let original = desktop.model.quickAI
+  defer { desktop.model.quickAI = original }
+  var sent = [String]()
+  desktop.model.quickAI = { value, _ in sent.append(value); return nil }
+  state.history.clear()
+  let title = "Quarterly " + String(repeating: "report ", count: 50)
+  func copyLink(_ url: String) -> ClipItem {
+    let link = NSPasteboardItem()
+    precondition(link.setString(title, forType: .string))
+    precondition(link.setString(url, forType: .URL))
+    board.clearContents()
+    precondition(board.writeObjects([link]))
+    state.history.poll()
+    return state.history.items.first { CommandInput($0.payload).text == url }!
+  }
+  let url = "https://example.invalid/docs?access_code=synthetic"
+  let card = copyLink(url)
+  state.query = "Quarterly"
+  precondition(state.filtered.first?.id == card.id)
+  precondition(state.cardTitle(card) == url && state.matchedExcerpt(card).contains("Quarterly"))
+  state.requestQuickAI(card, task: "翻译为中文")
+  precondition(sent.isEmpty && state.pendingLinkItem?.id == card.id)
+  state.pendingLinkPrompt = nil
+  state.confirmLinkAI()
+  precondition(sent.isEmpty)
+  let longURL = url + String(repeating: "a", count: 300) + "&end=visible"
+  let long = copyLink(longURL)
+  state.requestQuickAI(long, task: "润色")
+  precondition(sent.isEmpty && CommandInput(state.pendingLinkItem!.payload).text == longURL)
+  state.confirmLinkAI()
+  precondition(sent == [longURL] && state.pendingLinkPrompt == nil)
+  state.requestQuickAI(card, task: "润色")
+  state.history.remove(card.id)
+  state.confirmLinkAI()
+  state.requestQuickAI(card, task: "润色")
+  precondition(state.pendingLinkPrompt == nil && sent == [longURL])
+  let secret = copyLink("https://example.invalid/?db_pass%77ord=DEMO")
+  state.requestQuickAI(secret, task: "润色")
+  precondition(state.pendingLinkPrompt == nil && sent == [longURL] && state.feedback.contains("敏感"))
+  state.query = ""
+  for text in [
+    url + String(repeating: "x", count: 8192), " \nHTTPS://example.invalid/docs\n",
+    String(repeating: " ", count: 20_000) + "\u{3000}\u{feff}" + url,
+  ] {
+    board.clearContents()
+    precondition(board.setString(text, forType: .string))
+    state.history.poll()
+    let plain = state.history.items.first { CommandInput($0.payload).text == text }!
+    state.requestQuickAI(plain, task: "润色")
+    precondition(state.pendingLinkItem?.id == plain.id && sent == [longURL])
+    state.pendingLinkPrompt = nil
+  }
+  board.clearContents()
+  precondition(board.setString(title, forType: .string))
+  state.history.poll()
+  let plain = state.history.items.first { CommandInput($0.payload).text == title }!
+  state.requestQuickAI(plain, task: "润色")
+  precondition(state.pendingLinkPrompt == nil && sent == [longURL, title])
+  print("PASS · link cards keep the URL visible and only submit the reviewed link after confirmation")
+}
+
+@MainActor
+func checkLinkExpiry(board: NSPasteboard) async throws {
+  let address = "https://example.invalid/" + String(repeating: "x", count: 250) + "?id=private"
+  let link = ClipItem(kind: .link, title: String(address.prefix(200)), detail: "example.invalid",
+    searchable: address, payload: .text("Preview", url: address, formats: [:]), byteCount: address.utf8.count)
+  var sent = 0
+  func makeState() -> ClipState {
+    let state = ClipState(ClipHistory(board: board))
+    state.lifetime = { 1 }
+    state.quickAI = { _, _ in sent += 1 }
+    precondition(state.history.restore([(0, link)], lifetime: 0) == [link.id])
+    return state
+  }
+  let reviewing = makeState(), stale = makeState(), pinned = makeState()
+  reviewing.requestQuickAI(link, task: "润色")
+  pinned.requestQuickAI(link, task: "翻译")
+  pinned.pin(link)
+  precondition(reviewing.pendingLinkItem?.id == link.id && pinned.pendingLinkItem?.pinned == true)
+  for _ in 0..<150 where reviewing.pendingLinkPrompt != nil {
+    try await Task.sleep(for: .milliseconds(20))
+  }
+  precondition(Date().timeIntervalSince(link.date) >= 1)
+  precondition(reviewing.pendingLinkPrompt == nil && reviewing.history.items.isEmpty)
+  reviewing.confirmLinkAI()
+  // A delay between the privacy deadline and the regular cleanup must not
+  // reveal the complete URL when a truncated card is subsequently clicked.
+  precondition(stale.history.items.count == 1)
+  stale.requestQuickAI(link, task: "润色")
+  precondition(stale.pendingLinkPrompt == nil && stale.history.items.isEmpty)
+  stale.confirmLinkAI()
+  precondition(pinned.pendingLinkItem?.id == link.id)
+  pinned.pin(link)
+  precondition(pinned.pendingLinkPrompt == nil && pinned.history.items.isEmpty && sent == 0)
+  print("PASS · expired link parameters stay hidden before and during confirmation, pins keep their lifetime")
+}
+
+@MainActor
+func checkSearchRegression(in screenshots: URL) async throws {
+  let desktop = Desktop()
+  let board = NSPasteboard.withUniqueName()
+  defer { board.releaseGlobally() }
+  desktop.clips = ClipboardController(model: desktop.model, board: board)
+  let search = UnifiedSearch()
+  let commands = desktop.commands
+  let capture = desktop.model.capture
+  func read(_ name: String) async throws -> PaletteItem {
+    capture.receive(screenshots.appendingPathComponent(name), model: desktop.model, systemFile: true)
+    for _ in 0..<600 where capture.reading { try await Task.sleep(for: .milliseconds(50)) }
+    precondition(!capture.reading && !capture.failed && !capture.text.isEmpty)
+    var rows = [PaletteItem]()
+    await search.find("", scope: .captures, desktop: desktop) { rows = $0 }
+    precondition(rows.count == 1)
+    return rows[0]
+  }
+  let old = try await read("welcome.png")
+  commands.execute(old)
+  let copied = board.string(forType: .string)
+  precondition(copied == capture.text)
+  let current = try await read("rename.png")
+  precondition(old.id != current.id && copied != capture.text)
+  for keep in [false, true] {
+    commands.feedback = ""
+    commands.execute(old, keep: keep)
+    precondition(commands.feedback.contains("重新选择") && commands.input == nil)
+    precondition(board.string(forType: .string) == copied)
+  }
+  commands.feedback = ""
+  commands.processTextResult(old, task: "润色")
+  precondition(commands.feedback.contains("重新选择") && !commands.sending && commands.aiTask == nil)
+  commands.execute(current, keep: true)
+  precondition(commands.input?.text == capture.text)
+  print("PASS · stale screenshot rows cannot copy, load or send replacement OCR results")
+
+  // Exercise the actual subscription, including the case where the previous
+  // search had no screenshot matches and the selected item was row zero.
+  desktop.panel = IslandPanel(contentRect: .zero, styleMask: [.borderless], backing: .buffered, defer: false)
+  desktop.panel.model = desktop.model
+  let term = String(capture.text.split(separator: "\n").max { $0.count < $1.count }!)
+  precondition(commands.preparePanel(nil) != nil)
+  commands.query = term
+  func settled() async throws {
+    for _ in 0..<300 where commands.searching || commands.indexingApps {
+      try await Task.sleep(for: .milliseconds(25))
+    }
+    precondition(commands.window != nil && !commands.searching && !commands.indexingApps)
+  }
+  try await settled()
+  precondition(commands.rows.contains { $0.id == current.id })
+  commands.index = commands.rows.firstIndex { $0.route == .useText }!
+  capture.resetOCR()
+  try await settled()
+  precondition(!commands.rows.contains { $0.id == current.id })
+  precondition(commands.rows[commands.index].route == .useText && commands.feedback.isEmpty)
+  let replacement = try await read("rename.png")
+  try await settled()
+  precondition(commands.rows[commands.index].route == .useText && commands.feedback.isEmpty)
+  commands.index = commands.rows.firstIndex { $0.id == replacement.id }!
+  capture.resetOCR()
+  try await settled()
+  precondition(commands.index == -1 && commands.feedback.contains("重新选择"))
+  commands.close()
+  print("PASS · incoming OCR refreshes all results without displacing unrelated selections")
+
+  // Both representations are unsuitable for sending, for different reasons.
+  // The AI action must screen the displayed URL rather than the hidden title.
+  let link = NSPasteboardItem()
+  let address = "https://example.invalid/page?password=DEMO"
+  precondition(link.setString("Confidential" + String(repeating: "x", count: 100_000), forType: .string))
+  precondition(link.setString(address, forType: .URL))
+  board.clearContents()
+  precondition(board.writeObjects([link]))
+  desktop.clips.state.history.poll()
+  var links = [PaletteItem]()
+  await search.find("Confidential", scope: .clips, desktop: desktop) { links = $0 }
+  precondition(links.count == 1 && links[0].title == address)
+  commands.processTextResult(links[0], task: "润色")
+  precondition(commands.feedback.contains("敏感") && !commands.sending)
+  commands.execute(links[0], keep: true)
+  precondition(commands.input?.text == address)
+  print("PASS · clipboard links display, process and screen the same URL for AI")
+  checkClipLinkAI(desktop, board: board)
+  try await checkLinkExpiry(board: board)
+
+  let api = try CommandAI(address: "https://example.invalid/v1", model: "test")
+  let checked = try CommandAI.Input("public")
+  for secret in [
+    "\u{feff}" + #"{"pa\u0073sword":"DEMO"}"#,
+    "\u{feff} \n" + #"[{"child":{"Api\u005fKey":"DEMO"}}]"#,
+    #"{"child":"\u0073k-abcdefghijk"}"#,
+    "https://example.invalid/?id=%73k%2D" + String(repeating: "K", count: 28),
+    "https://example.invalid/?id=%2573k%252D" + String(repeating: "K", count: 28),
+    "password: DEMO", #"{"password":"DEMO"}"#, #"{"api_key":"DEMO"}"#,
+    #"{"accounts":[{"AccESS_ToKeN":"DEMO"}]}"#, #"[{"nested":{"pa\u0073sword":"DEMO"}}]"#,
+    #"{"items":[{"API-Key":"DEMO"}]}"#, #"{"验证码":"DEMO"}"#,
+    #"{"db_password":"DEMO"}"#, #"{"smtpPassword":"DEMO"}"#,
+    #"{"old_password":"DEMO"}"#, #"{"newPassword":"DEMO"}"#,
+    #"{"client_api_key":"DEMO"}"#, #"{"service_access_token":"DEMO"}"#,
+    #"{"数据库密码":"DEMO"}"#, #"{"短信验证码":1234}"#,
+    #"{"child":[{"db\u005fpassword":"DEMO"}]}"#,
+    #"{"key":"{\"smtp\\u0050assword\":\"DEMO\"}"}"#,
+    #"{"password\u200b":"DEMO"}"#, #"{"api_key\u200b":"DEMO"}"#,
+    #"{"api_key\uDB40\uDC7F":"DEMO"}"#, #"{"password\uDB40\uDD00":"DEMO"}"#,
+    #"{"api_\uDB40\uDD00key":"DEMO"}"#,
+    #"{"nested":"{\"client_api\\u200d_key\\u2060\":\"DEMO\"}"}"#,
+    #"{"pa\u200bssword\ufeff":"DEMO"}"#, #"{"db_password\u202c":"DEMO"}"#,
+    #"{"服务密\u200b码\u200e":"DEMO"}"#, "access\u{200c}_token\u{200b}=DEMO",
+    "https://example.invalid/?db_password+=DEMO",
+    "https://example.invalid/?pass%E2%80%8Bword%E2%80%8B=DEMO",
+    #"{"child":"\uD83D\uDE00sk-abcdefghijk"}"#, #"{"child":"\fsk-abcdefghijk"}"#,
+    "context:\n\u{feff}" + #"{"pa\u0073sword":"DEMO"}"# + "\nend",
+    #"{"hasPassword":false,"db_password":"false"}"#,
+    #"{"isApiKey":"true"}"#, #"{"db_password":0}"#,
+    "https://example.invalid/?pass%77ord=DEMO",
+    "https://example.invalid/?bad=%xx&client%255Fapi%255Fkey=DEMO",
+    "https://example.invalid/?%E5%AF%86%E7%A0%81=DEMO",
+  ] {
+    precondition(PaletteItem.sensitive(secret))
+    precondition((try? CommandAI.Input(secret, reusing: checked)) == nil)
+    let (_, actions) = PaletteItem.context(.text(secret), smart: false, ai: true)
+    precondition(!actions.contains { $0.route == .ai("总结") })
+    precondition((try? api.request(text: secret, task: "总结", key: "test")) == nil)
+  }
+  let publicText = #"{"description":"password","items":[{"name":"API key","count":1}]}"#
+  precondition(!PaletteItem.sensitive(publicText))
+  precondition(!PaletteItem.sensitive("https://example.invalid/a%20normal%20link"))
+  _ = try api.request(text: publicText, task: "总结", key: "test")
+  let metadata = #"{"hasPassword":false,"requires_password":false,"isApiKey":false,"nested":[{"token":"none"}]}"#
+  precondition(!PaletteItem.sensitive(metadata))
+  _ = try api.request(text: metadata, task: "总结", key: "test")
+  let flags = #"{"items":[{"has\u0050assword": true,"需要验证码": false,"isAccessToken":true}]}"#
+  precondition(!PaletteItem.sensitive(flags))
+  _ = try api.request(text: flags, task: "总结", key: "test")
+  let harmless = "{\"hasPassword\u{200b}\":false,\"note\":\"👩‍🔬\"}"
+  let original = try CommandAI.Input(harmless)
+  precondition(original.text.utf8.elementsEqual(harmless.utf8))
+  let array = "[" + String(repeating: "1,", count: 49_998) + "1]"
+  precondition(!PaletteItem.sensitive(array))
+  precondition(PaletteItem.sensitive(" 123456 \n"))
+  print("PASS · nested and escaped JSON credentials are blocked before AI request construction")
+
+  let domain = "islet.test.ai." + UUID().uuidString
+  let defaults = UserDefaults(suiteName: domain)!
+  defer { defaults.removePersistentDomain(forName: domain) }
+  let config = try JSONEncoder().encode(api)
+  defaults.set(config, forKey: CommandAI.preference)
+  for reason in ["stop", nil, "length", "content_filter", "tool_calls"] {
+    var choice: [String: Any] = ["message": ["content": "answer"]]
+    if let reason { choice["finish_reason"] = reason }
+    let data = try JSONSerialization.data(withJSONObject: ["choices": [choice]])
+    if reason == "stop" || reason == nil {
+      precondition((try? api.answer(data, status: 200, defaults: defaults)) == "answer")
+    } else {
+      precondition((try? api.answer(data, status: 200, defaults: defaults)) == nil)
+    }
+    precondition(defaults.data(forKey: CommandAI.verifiedKey) == config)
+  }
+  precondition((try? api.answer(Data(), status: 401, defaults: defaults)) == nil)
+  precondition(defaults.data(forKey: CommandAI.verifiedKey) == nil)
+  let filtered = Data(#"{"choices":[{"finish_reason":"content_filter"}]}"#.utf8)
+  precondition((try? api.answer(filtered, status: 200, defaults: defaults)) == nil)
+  precondition(defaults.data(forKey: CommandAI.verifiedKey) == nil)
+  print("PASS · filtered and incomplete replies preserve verification, invalid credentials clear it")
+  print("PASS · complete and legacy replies accepted, truncated and filtered Chat replies rejected")
+
+  for terminal in ["done", "failed", "resume"] {
+    let live = IslandLive()
+    func report(_ kind: String, session: String) {
+      live.receive(Notification(name: IslandLive.event, object: "ai|claude|\(kind)|\(session)|0|"))
+    }
+    let first = "1234567890abcdef", second = "fedcba0987654321"
+    report("approval", session: first)
+    precondition(live.active && live.attention != nil)
+    live.acceptEvent = { _ in false }
+    report("input", session: second)
+    report(terminal, session: second)
+    precondition(live.rows.count == 1 && live.attention != nil)
+    report(terminal, session: first)
+    precondition(!live.active && live.attention == nil && live.recent.isEmpty)
+  }
+  print("PASS · disabled AI events clear only the pending session without creating a reminder")
+}

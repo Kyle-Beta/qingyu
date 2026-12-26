@@ -7,25 +7,34 @@ import Vision
 final class IslandCapture: ObservableObject {
   @Published private(set) var selecting = false
   @Published private(set) var image: URL?
-  @Published private(set) var text = ""
+  // A fresh recognition (even at the same path) invalidates the previous search row.
+  private(set) var textID = UUID()
+  @Published private(set) var text = "" { didSet { textID = UUID() } }
   @Published private(set) var reading = false
   @Published private(set) var failed = false
   private var selection: Task<Void, Never>?
   private var recognition: Task<Void, Never>?
+  private let captureEditor = CaptureEditor()
+  var recentImages:[NSImage] {captureEditor.recent}
   private var editor: SnipCapture?
 
-  let pictures = PinnedPictures()
+  #if INTEGRATION
+  let pictures = PinnedPictures(defaults: .standard)
+  #else
+  let pictures = PinnedPictures(defaults: .standard, sessionDirectory:
+    URL.applicationSupportDirectory.appending(path: "local.kyle.DropIsland/PinSession", directoryHint: .isDirectory))
+  #endif
 
   func pinClipboard(_ model: Model) {
-    guard let image = NSImage(pasteboard: .general), pictures.pin(image) else {
+    guard pictures.pinClipboard(.general) else {
       model.present()
-      model.error = "剪贴板中没有可贴出的图片。"
+      model.error = "剪贴板中没有可贴出的内容。"
       return
     }
     model.hide()
   }
 
-  func start(_ model: Model, pin: Bool = false) {
+  func start(_ model: Model, pin: Bool = false, classic: Bool = false) {
     guard !selecting, !model.busy, !model.isChoosing, !model.sharing, !model.translating,
       model.archiveScreen == nil else { return }
     guard CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess() else {
@@ -36,6 +45,7 @@ final class IslandCapture: ObservableObject {
     selecting = true
     model.isChoosing = true
     model.closePreview()
+    pictures.windows.forEach { $0.hideTools() }
     model.hide()
     let target = model.scratch.appendingPathComponent("截图-" + UUID().uuidString.prefix(8) + ".png")
     selection = Task { [weak model] in
@@ -50,6 +60,56 @@ final class IslandCapture: ObservableObject {
       }
       do {
         try await Task.sleep(for: .milliseconds(180))
+        if !classic {
+          let result = try await captureEditor.select(pin: pin)
+          try Task.checkCancellation()
+          guard case .finish(let image, let action) = result else {
+            showPanel = false
+            return
+          }
+          if action == .pin {
+            showPanel = !pictures.pin(image)
+            if !showPanel { captureEditor.remember(image) }
+            if showPanel { model.error = "未能贴出截图，请重试。" }
+            return
+          }
+          var destination = target
+          if action == .save {
+            let panel = NSSavePanel()
+            panel.directoryURL = model.outputRoot
+            panel.allowedContentTypes = [.png]
+            panel.nameFieldStringValue = target.lastPathComponent
+            NSApp.activate(ignoringOtherApps: true)
+            guard panel.runModal() == .OK, let url = panel.url else { showPanel = false; return }
+            destination = url
+          } else if action == .quickSave {
+            destination = model.outputRoot.appendingPathComponent(target.lastPathComponent)
+          }
+          guard let pixels = image.cgImage(forProposedRect: nil, context: nil, hints: nil),
+                let encoded = await ScreenshotMarkup.encode(pixels, size: image.size, forCopy: action == .copy)
+          else {
+            throw IslandError("无法生成截图。")
+          }
+          try Task.checkCancellation()
+          if action == .copy {
+            guard Self.copy(png: encoded.png, tiff: encoded.tiff, generation: captureEditor.copyGeneration,
+                            to: .general, model: model, redactions: .of(image)) else {
+              captureEditor.remember(image)
+              return
+            }
+          } else {
+            try await Self.write(encoded.png, to: destination, action: action, redactions: .of(image))
+            try Task.checkCancellation()
+          }
+          if action == .shelf {
+            model.outcome = nil
+            receive(target, model: model)
+            model.showingLive = false
+          }
+          captureEditor.remember(image)
+          showPanel = action == .shelf
+          return
+        }
         let picker = SnipCapture(preferPin: pin, folder: model.outputRoot)
         editor = picker
         guard let edited = try await picker.capture() else {
@@ -59,28 +119,34 @@ final class IslandCapture: ObservableObject {
         try Task.checkCancellation()
         switch edited.destination {
         case .shelf:
-          try FileManager.default.createDirectory(at: model.scratch, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-          try edited.data.write(to: target, options: .atomic)
+          try await Self.write(edited.data, to: target, action: .shelf, redactions: picker.redactions)
+          try Task.checkCancellation()
           // Dismiss a previous export only on success, keeping its source entries.
           model.outcome = nil
           receive(target, model: model)
           model.showingLive = false
         case .pin:
           defer { try? FileManager.default.removeItem(at: target) }
-          guard let image = NSImage(data: edited.data), pictures.pin(image) else {
+          let image = NSImage(data: edited.data)
+          if let image { picker.redactions.attach(to: image) }
+          guard let image, pictures.pin(image) else {
             model.error = "未能贴出截图，请重试。"
             return
           }
           showPanel = false
         case .copy:
           defer { try? FileManager.default.removeItem(at: target) }
-          guard ScreenshotMarkup.copy(edited.data) else {
-            model.error = "无法复制截图，请重试。"
+          guard Self.copy(png: edited.data, tiff: edited.tiff, generation: edited.copyGeneration,
+                          to: .general, model: model, redactions: picker.redactions) else {
+            if let image = NSImage(data: edited.data) {
+              picker.redactions.attach(to: image)
+              captureEditor.remember(image)
+            }
             return
           }
           showPanel = false
         case .save(let url):
-          try edited.data.write(to: url, options: .atomic)
+          try await Self.write(edited.data, to: url, action: .save)
           try? FileManager.default.removeItem(at: target)
           showPanel = false
         }
@@ -91,6 +157,39 @@ final class IslandCapture: ObservableObject {
     }
   }
 
+  static func copy(png: Data, tiff: Data?, generation: Int?, to board: NSPasteboard, model: Model,
+                   redactions: CaptureRedactions = .empty) -> Bool {
+    guard let generation,
+      ScreenshotMarkup.write(png: png, tiff: tiff, to: board, ifUnchangedSince: generation,
+                             redactions: redactions) else {
+      model.error = generation != board.changeCount
+        ? "剪贴板已更新，截图保留在回看中。" : "无法复制截图，请重试。"
+      return false
+    }
+    return true
+  }
+
+  nonisolated static func write(_ data: Data, to url: URL, action: CaptureEditor.Destination,
+                                redactions: CaptureRedactions = .empty) async throws {
+    try Task.checkCancellation()
+    if action == .quickSave || action == .shelf {
+      try FileManager.default.createDirectory(at: url.deletingLastPathComponent(),
+        withIntermediateDirectories: true, attributes: action == .shelf ? [.posixPermissions: 0o700] : nil)
+    }
+    try Task.checkCancellation()
+    if action == .shelf && !redactions.isEmpty {
+      // Publish the final name only once the pixels and exclusions are both ready.
+      let stage = url.deletingLastPathComponent().appendingPathComponent("." + UUID().uuidString)
+      try data.write(to: stage, options: .withoutOverwriting)
+      defer { try? FileManager.default.removeItem(at: stage) }
+      try redactions.store(on: stage)
+      try Task.checkCancellation()
+      try FileManager.default.moveItem(at: stage, to: url)
+      return
+    }
+    try data.write(to: url, options: action == .quickSave ? .withoutOverwriting : .atomic)
+  }
+
   func receive(_ url: URL, model: Model, systemFile: Bool = false) {
     guard !model.busy, model.outcome == nil,
       systemFile || url.deletingLastPathComponent().standardizedFileURL.path == model.scratch.standardizedFileURL.path
@@ -98,7 +197,8 @@ final class IslandCapture: ObservableObject {
     resetOCR()
     model.add([url])
     image = url
-    recognizeImage(at: url)
+    recognizeImage(at: url, managed: url.deletingLastPathComponent().standardizedFileURL.path
+      == model.scratch.standardizedFileURL.path)
   }
 
   func renamed(to url: URL) {
@@ -106,15 +206,17 @@ final class IslandCapture: ObservableObject {
     image = url
     if reading {
       recognition?.cancel()
-      recognizeImage(at: url)
+      recognizeImage(at: url, managed: managedImage)
     }
   }
 
-  private func recognizeImage(at url: URL) {
+  private var managedImage = false
+  private func recognizeImage(at url: URL, managed: Bool) {
+    managedImage = managed
     reading = true
     recognition = Task { [weak self] in
       do {
-        let result = try await Self.recognize(url)
+        let result = try await Self.recognize(url, managed: managed)
         guard !Task.isCancelled else { return }
         self?.text = result
       } catch {
@@ -125,7 +227,8 @@ final class IslandCapture: ObservableObject {
     }
   }
 
-  nonisolated static func recognize(_ url: URL) async throws -> String {
+  nonisolated static func recognize(_ url: URL, managed: Bool = false) async throws -> String {
+    let redactions = managed ? try CaptureRedactions.load(from: url) : .empty
     let request = VNRecognizeTextRequest()
     request.recognitionLevel = .accurate
     request.recognitionLanguages = ["zh-Hans", "en-US", "zh-Hant"]
@@ -133,7 +236,9 @@ final class IslandCapture: ObservableObject {
     try Task.checkCancellation()
     try VNImageRequestHandler(url: url, options: [:]).perform([request])
     try Task.checkCancellation()
-    return (request.results ?? []).compactMap { $0.topCandidates(1).first?.string }
+    return (request.results ?? []).compactMap {
+      redactions.overlaps($0.boundingBox) ? nil : $0.topCandidates(1).first?.string
+    }
       .joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
   }
 
@@ -165,8 +270,10 @@ final class IslandCapture: ObservableObject {
   }
 
   func stop() {
+    pictures.saveSession()
     pictures.closeAll()
     selection?.cancel()
+    captureEditor.cancel()
     editor?.abort()
     resetOCR()
   }
@@ -177,21 +284,21 @@ struct CaptureButton: View {
   @ObservedObject var capture: IslandCapture
   var body: some View {
     Button { capture.start(model) } label: {
-      Image(systemName: "camera.viewfinder").font(.system(size: 15, weight: .medium))
-        .foregroundStyle(Color(nsColor: .labelColor))
-        .frame(width: 28, height: 28).background(Color.primary.opacity(0.06), in: Circle())
+      IslandToolGlyph(symbol: "camera.viewfinder")
     }.buttonStyle(.plain).accessibilityLabel("截图上岛")
       .contextMenu {
         Button("截屏贴图") { capture.start(model, pin: true) }
-        Button("贴出剪贴板图片") { capture.pinClipboard(model) }
-        Button("关闭全部贴图") { capture.pictures.closeAll() }
+        Button("贴出剪贴板内容") { capture.pinClipboard(model) }
+        Button("经典截图") { capture.start(model, classic: true) }
       }
-      .help("截图上岛 "+(model.captureKey ? model.profile.shortcuts.capture.title : "")+" · 原地框选或点击窗口，选区旁标注，Esc 取消 · 右键贴图")
+      .help("截图上岛 "+(model.captureKey ? model.profile.shortcuts.capture.title : "")+" · 拖动框选或点击窗口，回车复制，⌘↩ 上岛，Esc 取消 · 右键贴图")
       .disabled(capture.selecting || model.busy || model.outcome != nil || model.archiveScreen != nil)
   }
 }
 
 struct CaptureActions: View {
+  @ObservedObject private var availability=AIAvailability.shared
+  @AppStorage(CommandAI.verifiedKey) private var verifiedAI: Data?
   @State private var copied = false
   @ObservedObject var model: Model
   @ObservedObject var capture: IslandCapture
@@ -199,7 +306,7 @@ struct CaptureActions: View {
     if let url = capture.image, !model.editing,
       model.entries.contains(where: { $0.url == url && $0.id == model.selectedID }) {
       HStack(spacing: 8) {
-        Image(systemName: "text.viewfinder").foregroundStyle(Mono.ink)
+        Image(systemName: "text.viewfinder").foregroundStyle(ButtonTheme.current.color)
         Text(capture.reading ? "正在识别…" : capture.failed ? "识别失败" :
           capture.text.isEmpty ? "未找到文字" : "已识别 \(capture.text.count) 字")
           .lineLimit(1).minimumScaleFactor(0.85).foregroundStyle(Color(nsColor: .labelColor))
@@ -211,30 +318,22 @@ struct CaptureActions: View {
           Button(copied ? "已复制" : "复制文字") {
             copied = capture.copyText()
             if !copied { model.error = "未能复制识别文字，请重试。" }
-          }.foregroundStyle(Mono.ink).fontWeight(.medium)
+          }.fontWeight(.medium)
           .task(id: copied) {
             guard copied else { return }
             do { try await Task.sleep(for: .seconds(2)) } catch { return }
             copied = false
           }.onChange(of: capture.image) { copied = false }
           Button("追加草稿") { capture.appendText(to: model) }
-          Button("翻译") { model.translating = true }
-            .translationPresentation(isPresented: $model.translating, text: capture.text)
+          if verifiedAI != nil, availability.ready {
+            Button("AI 翻译") {
+              if let reason=model.quickAI(capture.text,"翻译为中文"){model.error=reason}
+            }
+          }
         }
         Button("压缩截图") { model.start(.jpg, inputs: [url]) }
           .help("只压缩本次截图，保存为 JPG 副本")
-      }.buttonStyle(CaptureActionStyle()).font(.system(size: 12)).frame(height: 24)
+      }.buttonStyle(.bordered).controlSize(.small).font(.system(size: 12)).frame(height: 24)
     }
-  }
-}
-
-private struct CaptureActionStyle: ButtonStyle {
-  func makeBody(configuration: Configuration) -> some View {
-    configuration.label
-      .lineLimit(1)
-      .padding(.horizontal, 8).frame(height: 24)
-      .foregroundStyle(Color(nsColor: .labelColor))
-      .background(Color.primary.opacity(configuration.isPressed ? 0.15 : 0.065),
-                  in: RoundedRectangle(cornerRadius: 7))
   }
 }
