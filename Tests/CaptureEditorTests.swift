@@ -162,13 +162,18 @@ struct CaptureEditorTests {
         return ["🌊", "中文", overflow, "末行"]
       }
     }
-    func show() -> CaptureOCRView {
+    func editors(_ view: NSView) -> [NSTextView] {
+      if let editor = view as? NSTextView { return [editor] }
+      return view.subviews.flatMap { editors($0) }
+    }
+    func show(prepare: CaptureOCRView.PreparePixels? = nil) -> CaptureOCRView {
       CaptureOCRView.present(in: host, selection: host.bounds, pixels: image, excluding: masks,
-                             copyBoard: board, translate: true) { _, _ in
+                             copyBoard: board, translate: true, prepare: prepare, apply: { _, _ in
         preconditionFailure("Overflow must never apply")
-      }
+      })
       let dialog = CaptureOCRView.current(in: host)!
       dialog.layoutSubtreeIfNeeded()
+      precondition(dialog.recognizedText.isEmpty && dialog.translatedText.isEmpty && editors(dialog).isEmpty)
       return dialog
     }
     func snapshot(_ dialog: CaptureOCRView, _ name: String) {
@@ -186,7 +191,29 @@ struct CaptureEditorTests {
     precondition(dismissed.recognizedText.isEmpty && dismissed.isReading)
     cancel.performClick(nil)
     precondition(!dismissed.isReading && dismissed.superview == nil)
-    let dialog = show()
+    precondition(editors(dismissed).isEmpty)
+    var attempts = 0
+    let unavailable = show {
+      attempts += 1
+      if attempts == 1 { throw CocoaError(.fileReadUnknown) }
+      // Composition cannot change the coordinate space of the exclusions.
+      return image.cropping(to: CGRect(x: 0, y: 0, width: 16, height: 16))!
+    }
+    for attempt in 1...2 {
+      let limit = Date(timeIntervalSinceNow: 3)
+      while unavailable.isReading && Date() < limit {
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01))
+      }
+      precondition(!unavailable.isReading && attempts == attempt && calls == 0)
+      precondition(editors(unavailable).isEmpty && unavailable.recognizedText.isEmpty)
+      let retry = unavailable.subviews.compactMap { $0 as? NSButton }.first { $0.title == "重新识别" }
+      precondition(retry?.isHidden == false)
+      if attempt == 1 { retry?.performClick(nil) }
+    }
+    unavailable.dismiss()
+    precondition(editors(unavailable).isEmpty)
+    print("PASS · OCR opening, cancellation and failed composition never create editors or expose source pixels")
+    let dialog = show { image }
     dialog.firstOverflow = { _, rows in rows.firstIndex(of: overflow) }
     let deadline = Date(timeIntervalSinceNow: 15)
     var snapshotted = false
@@ -202,6 +229,7 @@ struct CaptureEditorTests {
       RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01))
     }
     precondition(calls == 1 && !dialog.isReading && !dialog.isTranslating)
+    precondition(editors(dialog).count == 2 && editors(dialog).allSatisfy { $0.writingToolsBehavior == .none })
     precondition(dismissed.recognizedText.isEmpty && dismissed.translatedText.isEmpty)
     let apply = dialog.subviews.compactMap { $0 as? NSButton }.first { $0.title == "应用到截图" }!
     apply.performClick(nil)
@@ -737,11 +765,159 @@ struct CaptureEditorTests {
     print("PASS · translation excludes covered and mosaicked lines, replay moves preserve undo/redo pixels")
   }
 
+  private final class OriginalImage: NSImage {
+    @MainActor private(set) var draws = 0
+
+    override func draw(in rect: NSRect) {
+      MainActor.assumeIsolated { draws += 1 }
+      super.draw(in: rect)
+    }
+
+    override func draw(in rect: NSRect, from source: NSRect, operation: NSCompositingOperation, fraction: CGFloat) {
+      MainActor.assumeIsolated { draws += 1 }
+      super.draw(in: rect, from: source, operation: operation, fraction: fraction)
+    }
+  }
+
+  @MainActor private static func checkMarkedLongBitmap() {
+    // Fractional zoom, a short last strip and translucent wide-gamut pixels.
+    let w = 373, h = 4213
+    let source = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
+      space: CGColorSpace(name: CGColorSpace.displayP3)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+    for row in 1..<(h - 1) {
+      source.setFillColor(red: CGFloat(row % 251) / 250, green: 0.6, blue: 0.2, alpha: 0.73)
+      source.fill(CGRect(x: 0, y: row, width: w, height: 1))
+    }
+    let original = OriginalImage(cgImage: source.makeImage()!, size: CGSize(width: CGFloat(w)/2, height: CGFloat(h)/2))
+    let inherited = CGRect(x: 0.1, y: 0.8, width: 0.1, height: 0.02)
+    try! CaptureRedactions.restore([inherited]).attach(to: original)
+    let bounds = CGRect(x: 0, y: 0, width: 720, height: 650)
+    let panel = TestPanel(contentRect: bounds, styleMask: [.borderless, .nonactivatingPanel],
+                          backing: .buffered, defer: false)
+    let canvas = CaptureCanvas(frame: bounds)
+    let board = NSPasteboard.withUniqueName()
+    defer { board.releaseGlobally() }
+    canvas.copyBoard = board
+    panel.contentView = canvas
+    canvas.installLong(original)
+    precondition(canvas.ocrSelection()?.prepare == nil)
+    func drag(_ start: CGPoint, _ end: CGPoint) {
+      for type in [NSEvent.EventType.leftMouseDown, .leftMouseDragged, .leftMouseUp] {
+        let event = NSEvent.mouseEvent(with: type, location: type == .leftMouseDown ? start : end,
+          modifierFlags: [], timestamp: 1, windowNumber: panel.windowNumber, context: nil,
+          eventNumber: 0, clickCount: 1, pressure: 1)!
+        switch type {
+        case .leftMouseDown: canvas.mouseDown(with: event)
+        case .leftMouseDragged: canvas.mouseDragged(with: event)
+        default: canvas.mouseUp(with: event)
+        }
+      }
+    }
+    func click(_ action: CaptureCanvas.Action) {
+      let r = canvas.button(action), p = CGPoint(x: r.midX, y: r.midY)
+      drag(p, p)
+    }
+    click(.pen)
+    drag(CGPoint(x: 350, y: 310), CGPoint(x: 370, y: 340))
+    click(.mosaic)
+    drag(CGPoint(x: 347, y: 230), CGPoint(x: 374, y: 248))
+    var options = canvas.options
+    options.smooth = true
+    options.area.remove(.mosaic)
+    options.blurSize = 3
+    canvas.apply(options)
+    drag(CGPoint(x: 347, y: 261), CGPoint(x: 374, y: 273))
+    // Cover most of the image. A second blur overlaps the freehand brush
+    // at another strength and must still sample only the original pixels.
+    options.area.insert(.mosaic)
+    options.blurSize = 6
+    canvas.apply(options)
+    drag(CGPoint(x: 343, y: 110), CGPoint(x: 377, y: 525))
+    click(.eraser)
+    options.area.remove(.eraser)
+    canvas.apply(options)
+    drag(CGPoint(x: 352, y: 310), CGPoint(x: 360, y: 317))
+    options.area.insert(.eraser)
+    canvas.apply(options)
+    drag(CGPoint(x: 342, y: 114), CGPoint(x: 378, y: 486))
+    let lines = (0..<18).map {
+      CaptureLine(text: "Test", box: CGRect(x: 0.3, y: 0.55 + CGFloat($0) * 0.02, width: 0.5, height: 0.015))
+    }
+    canvas.applyTranslations(lines, lines.map(\.text))
+    var exported: NSImage?
+    canvas.complete = { if case .finish(let image, .copy) = $0 { exported = image } }
+    click(.copy)
+    let expected = exported!.cgImage(forProposedRect: nil, context: nil, hints: nil)!
+    let job = canvas.ocrSelection()!
+    precondition(job.redactions.savedBoxes.count == 5 && job.redactions.overlaps(inherited))
+    precondition(job.redactions.savedBoxes == CaptureRedactions.of(exported).savedBoxes)
+    let generation = board.changeCount
+    let shortcut = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [.command, .shift],
+      timestamp: 1, windowNumber: panel.windowNumber, context: nil, characters: "O",
+      charactersIgnoringModifiers: "O", isARepeat: false, keyCode: 31)!
+    let dismissed = (0..<3).map { _ in
+      canvas.keyDown(with: shortcut)
+      let overlay = CaptureOCRView.current(in: canvas)!
+      precondition(overlay.isReading)
+      overlay.dismiss()
+      return overlay
+    }
+    let prepare = job.prepare!
+    let cancelled = Task { try await prepare() }
+    cancelled.cancel()
+    var finished = false
+    Task {
+      do { _ = try await cancelled.value; preconditionFailure("Cancelled composition returned pixels") }
+      catch is CancellationError {} catch { preconditionFailure("Unexpected cancellation error") }
+      let actual = try! await prepare()
+      precondition(actual.width == w && actual.height == h && expected.width == w && expected.height == h)
+      let a = actual.dataProvider!.data!, b = expected.dataProvider!.data!
+      for row in 0..<h {
+        precondition(memcmp(CFDataGetBytePtr(a)! + actual.bytesPerRow * row,
+                            CFDataGetBytePtr(b)! + expected.bytesPerRow * row, w * 4) == 0)
+      }
+      precondition(dismissed.allSatisfy { !$0.isReading && $0.recognizedText.isEmpty && $0.superview == nil })
+      precondition(CaptureOCRView.current(in: canvas) == nil && board.changeCount == generation)
+      // The reduced, lazily filtered preview must never become the OCR
+      // input. Rendering twice must reuse the preview at each strength.
+      let display = canvas.bitmapImageRepForCachingDisplay(in: bounds)!
+      let ready = Date(timeIntervalSinceNow: 3)
+      while canvas.longPreview == nil && Date() < ready { try! await Task.sleep(for: .milliseconds(5)) }
+      let sourceDraws = original.draws
+      precondition(sourceDraws > 0, "Export must draw the full-size source")
+      canvas.cacheDisplay(in: bounds, to: display)
+      while canvas.blurPreviews.count < 2 && Date() < ready { try! await Task.sleep(for: .milliseconds(5)) }
+      let previews = canvas.blurPreviews
+      precondition(previews.count == 2 && previews.values.allSatisfy { $0.representations[0].pixelsHigh < h })
+      canvas.cacheDisplay(in: bounds, to: display)
+      precondition(original.draws == sourceDraws, "Screen erasers and mosaics must use the same reduced preview")
+      precondition(previews.allSatisfy { canvas.blurPreviews[$0.key] === $0.value })
+      CaptureRedactions.excludeAll.attach(to: original)
+      let changed = try? await prepare()
+      precondition(changed == nil, "A previous job must not ignore newly inherited exclusions")
+      let updated = canvas.ocrSelection()!.prepare!
+      click(.undo)
+      let obsolete = try? await updated()
+      precondition(obsolete == nil, "A changed mark must invalidate pending composition")
+      let current = canvas.ocrSelection()!.prepare!
+      canvas.clearSelection()
+      precondition(canvas.blurPreviews.isEmpty)
+      let stale = try? await current()
+      precondition(stale == nil, "A stale long capture must not reach recognition")
+      finished = true
+    }
+    let deadline = Date(timeIntervalSinceNow: 10)
+    while !finished && Date() < deadline { RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01)) }
+    precondition(finished)
+    print("PASS · marked long OCR matches exported pixels and inherited masks across cancellation and retry")
+  }
+
   @MainActor static func main() {
     checkScrollViewports()
     _ = NSApplication.shared
     checkRedactions()
     checkLongOCR()
+    checkMarkedLongBitmap()
     for separator in ["\n", "\r", "\r\n", "\u{b}", "\u{c}", "\u{85}", "\u{2028}", "\u{2029}"] {
       let prefix = "🌊" + separator + "中文" + separator
       let pasted = prefix + "超长👩‍💻"

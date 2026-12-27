@@ -111,9 +111,7 @@ final class ClipStore {
       guard (0...remaining).contains(record.byteCount) else { throw CocoaError(.fileReadCorruptFile) }
       remaining -= record.byteCount
       // Older backups may contain a sensitive address only in HTML or RTF.
-      if case .text(let value, let url, let formats) = record.payload,
-        ClipPayload.containsAPIKey(value, url: url, formats: formats) { continue }
-      records.append((position, record))
+      if let screened = record.screened(at: position) { records.append(screened) }
     }
     let active = Set(records.map { $0.0.id })
     var groups = index.groups

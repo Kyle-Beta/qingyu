@@ -129,15 +129,33 @@ func checkSearchRegression(in screenshots: URL) async throws {
       preconditionFailure("Detector backlog must be bounded")
     } catch is CaptureVision.Busy {}
     let host = NSView(frame: NSRect(x: 0, y: 0, width: 520, height: 520))
-    let pixels = CGContext(data: nil, width: 64, height: 64, bitsPerComponent: 8,
-      bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
-      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!.makeImage()!
-    CaptureOCRView.present(in: host, selection: host.bounds, pixels: pixels,
-                           excluding: .excludeAll, copyBoard: board)
+    func bitmap() -> CGImage {
+      CGContext(data: nil, width: 64, height: 64, bitsPerComponent: 8,
+        bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!.makeImage()!
+    }
+    let generation = board.changeCount
+    var preparations = 0
+    weak var composed: CGImage?
+    CaptureOCRView.present(in: host, selection: host.bounds, pixels: bitmap(),
+                           excluding: .excludeAll, copyBoard: board, prepare: {
+      preparations += 1
+      let image = bitmap()
+      composed = image
+      return image
+    })
     let dialog = CaptureOCRView.current(in: host)!
     for _ in 0..<200 where dialog.isReading { try await Task.sleep(for: .milliseconds(5)) }
     let retry = dialog.subviews.compactMap { $0 as? NSButton }.first { $0.title == "重新识别" }
     precondition(!dialog.isReading && dialog.recognizedText.isEmpty && retry?.isHidden == false)
+    // A retry after a Vision failure must retain the composed pixels, not
+    // re-render the canvas or fall back to its unmarked source.
+    precondition(preparations == 1 && composed != nil)
+    retry?.performClick(nil)
+    for _ in 0..<200 where dialog.isReading { try await Task.sleep(for: .milliseconds(5)) }
+    precondition(!dialog.isReading && !dialog.isTranslating && dialog.recognizedText.isEmpty)
+    precondition(preparations == 1 && composed != nil && board.changeCount == generation)
+    print("PASS · repeated busy OCR retries keep the marked frame without recomposing or copying")
     blocked.signal()
     blocked.signal()
     // Completion releases the slots asynchronously on the operation queue.

@@ -290,6 +290,126 @@ struct ClipTests {
       print("PASS · HTML URL whitespace and RTF style splits are screened without joining paragraphs")
     }
     do {
+      let start = "sk-" + String(repeating: "A", count: 10)
+      let end = String(repeating: "Z", count: 22)
+      func pasteWide(_ text: String, _ markup: String, _ encoding: String.Encoding,
+                     extra: NSPasteboard.PasteboardType? = nil) {
+        let item = NSPasteboardItem()
+        precondition(item.setString(text, forType: .string))
+        precondition(item.setData(markup.data(using: encoding)!, forType: .html))
+        if let extra { precondition(item.setString("https://example.invalid", forType: extra)) }
+        put([item])
+      }
+      func onlyPlain(_ text: String) {
+        precondition(history.items.count == 1)
+        let card = history.items[0]
+        precondition(card.payload == .text(text, url: nil, formats: [:]))
+        precondition(card.byteCount == text.utf8.count && history.stage(card, on: staging))
+        precondition(staging.string(forType: .string) == text && staging.data(forType: .html) == nil)
+        precondition(history.write(card) && board.string(forType: .string) == text)
+        precondition(board.data(forType: .html) == nil)
+        history.clear()
+      }
+      for encoding in [String.Encoding.utf16, .utf16BigEndian, .utf16LittleEndian] {
+        for text in [start + "中华" + end, start + "中午" + end, start + "中中" + end,
+                     start + "也也" + end, "sk-中" + end, "sk-A中" + end, start + "中" + end] {
+          for tag in ["p", "span", "div"] {
+            pasteWide(text, "<\(tag)>\(text)</\(tag)>", encoding)
+            onlyPlain(text)
+          }
+        }
+        let text = start + "中华" + end
+        let wrapped = "<p>\(text)</p>"
+        for ending in ["", "\r", "\n", "\r\n"] {
+          let paragraph = "中文说明：\(text)，请确认。"
+          pasteWide(paragraph, "<p>\(paragraph)</p>" + ending, encoding)
+          onlyPlain(paragraph)
+        }
+        // Previously accepted isolated ideographs must keep other safe formats
+        // and never replay the ambiguous HTML itself.
+        let single = "中文  " + start + "中" + end
+        for paragraph in ["严格 " + single, "並 " + single, "50% 引用 " + single,
+                          single + " mask-test", single + " %20 &amp;"] {
+          pasteWide(paragraph, "<p>\(paragraph)</p>", encoding)
+          onlyPlain(paragraph)
+        }
+        for encoded in ["%73k-", "%2573k-", "&#115;k-", "s&#8203;k-",
+                        "s<b>&#107;</b>-", "s<b></b>%6B-", "s<b></b>k-"] {
+          let paragraph = single + " A" + encoded + end
+          pasteWide(paragraph, "<p>\(paragraph)</p>", encoding)
+          precondition(history.items.isEmpty)
+        }
+        let rtf = Data(#"{\rtf1 safe}"#.utf8)
+        let item = NSPasteboardItem()
+        precondition(item.setString(single, forType: .string))
+        precondition(item.setData("<p>\(single)</p>\r\n".data(using: encoding)!, forType: .html))
+        precondition(item.setData(rtf, forType: .rtf))
+        put([item])
+        precondition(history.items.count == 1 && history.items[0].byteCount == single.utf8.count + rtf.count)
+        precondition(history.stage(history.items[0], on: staging))
+        precondition(staging.data(forType: .html) == nil && staging.data(forType: .rtf) == rtf)
+        history.clear()
+        let ordinary = "中文段落"
+        let markup = "<p>\(ordinary)</p>"
+        pasteWide(ordinary, markup, encoding)
+        precondition(history.items.count == 1 && history.stage(history.items[0], on: staging))
+        precondition(staging.data(forType: .html) == markup.data(using: encoding))
+        history.clear()
+        for other in [text + "!", "Preview"] {
+          pasteWide(other, wrapped, encoding)
+          precondition(history.items.isEmpty)
+        }
+        for markup in [wrapped + "<!--extra-->", wrapped + "<p>\(start)\(end)</p>",
+                       "<p hidden>\(text)</p>", "<p>\(text)<a href='https://example.invalid'>x</a></p>"] {
+          pasteWide(text, markup, encoding)
+          precondition(history.items.isEmpty)
+        }
+        for type in [NSPasteboard.PasteboardType.URL, .rtf, .init("example.unchecked"),
+                     .init("org.nspasteboard.TransientType")] {
+          pasteWide(text, wrapped, encoding, extra: type)
+          precondition(history.items.isEmpty)
+        }
+        for value in [text + " " + start + end, start + "\u{200b}" + end + "中华",
+                      text + "\u{feff}", text + "&#115;", text + "%73k-" + end, text + "<b></b>"] {
+          pasteWide(value, "<p>\(value)</p>", encoding)
+          precondition(history.items.isEmpty)
+        }
+      }
+      // A second prefix can fit into one ideograph, span its neighbours,
+      // or be supplied by an escape. Check both the start and the interior
+      // of the first candidate, including the legacy single-character case.
+      for encoding in [String.Encoding.utf16LittleEndian, .utf16BigEndian] {
+        func pair(_ ascii: String) -> String { String(data: Data(ascii.utf8), encoding: encoding)! }
+        for middle in [pair("sk") + "-", pair("-s") + "k-", "s" + pair("k-"),
+                       pair("Qs") + pair("k-"), pair("Q%") + "73k-", pair("Q%") + "2573k-"] {
+          for pad in ["", "A", "AA", "-"] {
+            let candidate = "sk-" + pad + middle + end
+            for value in [candidate, start + "中华" + end + " " + candidate] {
+              let markup = "<p>\(value)</p>"
+              let bytes = markup.data(using: encoding)!
+              let folded = bytes.filter { $0 != 0 }
+              precondition(ClipPayload.containsAPIKey("Preview", url: nil,
+                formats: [NSPasteboard.PasteboardType.html.rawValue: folded]))
+              pasteWide(value, markup, encoding)
+              precondition(history.items.isEmpty, "Mixed prefix survived a UTF-16 exception")
+            }
+          }
+        }
+      }
+      // These narrow bytes all decode as CJK units in UTF-16LE. Even a
+      // byte-identical plain string cannot justify a separate raw key.
+      let narrow = Data(("sk-" + String(repeating: "Z", count: 21)).utf8)
+      let mixed = start + "中华" + end + " " + String(data: narrow, encoding: .utf16LittleEndian)!
+      pasteWide(mixed, "<p>\(mixed)</p>", .utf16LittleEndian)
+      precondition(history.items.isEmpty)
+      let large = String(repeating: "x ", count: 40_000) + start + "中华" + end
+      pasteWide(large, "<p>\(large)</p>", .utf16)
+      precondition(history.isScreening)
+      for _ in 0..<1000 where history.isScreening { try await Task.sleep(for: .milliseconds(5)) }
+      onlyPlain(large)
+      print("PASS · only independent, byte-matching plain text survives ambiguous UTF-16 HTML")
+    }
+    do {
       let body = String(repeating: "x", count: 3 * 1_048_576)
       let html = Data(("<html>&amp;" + body + "</html>").utf8)
       let rtf = Data((#"{\rtf1\ansi "# + body + "}").utf8)
