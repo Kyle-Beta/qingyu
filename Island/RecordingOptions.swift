@@ -21,6 +21,16 @@ final class RecordingOptionsPanel: NSObject, NSWindowDelegate {
   struct Choice: Equatable {
     let mode: ScreenRecorder.Mode
     let audio: Bool
+    let displayID: CGDirectDisplayID?
+  }
+
+  // Return can confirm the panel while the pointer is on another display.
+  // Bind full-screen capture to the display named when the panel opened.
+  private let displayID: CGDirectDisplayID?
+  private let displayDescription: String
+  static func isAvailable(_ displayID: CGDirectDisplayID?, matching size: CGSize? = nil) -> Bool {
+    guard let displayID else { return false }
+    return NSScreen.screens.contains { $0.displayID == displayID && (size == nil || $0.frame.size == size) }
   }
 
   private let panel: SetupPanel
@@ -33,6 +43,9 @@ final class RecordingOptionsPanel: NSObject, NSWindowDelegate {
 
   init(screen: NSScreen, completion: @escaping (Choice?) -> Void) {
     self.completion = completion
+    displayID = screen.displayID
+    let number = NSScreen.screens.firstIndex(of: screen).map { " \($0 + 1)" } ?? ""
+    displayDescription = "将录制显示器\(number)「\(screen.localizedName)」"
     let size = CGSize(width: 404, height: 234)
     let center = CGPoint(x: screen.visibleFrame.midX, y: screen.visibleFrame.midY)
     panel = SetupPanel(contentRect: CGRect(x: center.x - size.width / 2, y: center.y - size.height / 2,
@@ -74,7 +87,8 @@ final class RecordingOptionsPanel: NSObject, NSWindowDelegate {
     }
     detail.textColor = .secondaryLabelColor
     detail.font = .systemFont(ofSize: 12)
-    detail.maximumNumberOfLines = 2
+    detail.maximumNumberOfLines = 1
+    detail.lineBreakMode = .byTruncatingTail
 
     let sound = NSTextField(labelWithString: "录制系统声音")
     sound.font = .systemFont(ofSize: 13, weight: .medium)
@@ -139,7 +153,7 @@ final class RecordingOptionsPanel: NSObject, NSWindowDelegate {
   @objc private func modeChanged() {
     switch selectedMode {
     case .display:
-      detail.stringValue = "点击开始后立即录制当前显示器。"
+      detail.stringValue = displayDescription
       start.title = "开始录屏"
     case .region:
       detail.stringValue = "拖动框选范围，松开鼠标开始录制。"
@@ -148,10 +162,12 @@ final class RecordingOptionsPanel: NSObject, NSWindowDelegate {
       detail.stringValue = "在系统选择器中选取要录制的窗口。"
       start.title = "选择窗口"
     }
+    detail.toolTip = detail.stringValue
   }
 
   @objc private func confirm(_ sender: Any?) {
-    finish(Choice(mode: selectedMode, audio: audio.enabled))
+    let mode = selectedMode
+    finish(Choice(mode: mode, audio: audio.enabled, displayID: mode == .display ? displayID : nil))
   }
   @objc func cancel(_ sender: Any?) { finish(nil) }
   func windowWillClose(_ notification: Notification) { finish(nil, close: false) }
@@ -169,5 +185,11 @@ final class RecordingOptionsPanel: NSObject, NSWindowDelegate {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { true }
     override func cancelOperation(_ sender: Any?) { onEscape?() }
+  }
+}
+
+private extension NSScreen {
+  var displayID: CGDirectDisplayID? {
+    deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID
   }
 }

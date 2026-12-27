@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import CoreImage
 import ScreenCaptureKit
 import Synchronization
@@ -101,12 +102,13 @@ final class CaptureEditor: NSObject {
     }
   }
   // Keep only successful crops in memory, never the original desktop.
+  static let recentLimit = 5
   private(set) var recent: [NSImage] = []
   private(set) var copyGeneration: Int?
   private var options: CaptureCanvas.Options?
   func remember(_ image: NSImage) {
     recent.insert(image, at: 0)
-    recent = Array(recent.prefix(5))
+    recent = Array(recent.prefix(Self.recentLimit))
   }
   // Query the underlying application, since the capture overlay covers the display.
   nonisolated private static func controlFrame(_ pid: pid_t, _ point: CGPoint, _ display: CGRect)
@@ -312,16 +314,6 @@ final class CaptureEditor: NSObject {
       }
       panels.removeAll()
     }
-    let visible =
-      CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
-      as? [[String: Any]] ?? []
-    var order: [CGWindowID: Int] = [:]
-    for (index, item) in visible.enumerated() {
-      if let id = item[kCGWindowNumber as String] as? CGWindowID { order[id] = index }
-    }
-    let ordered = content.windows.sorted {
-      (order[$0.windowID] ?? Int.max) < (order[$1.windowID] ?? Int.max)
-    }
     let trusted = AXIsProcessTrusted()
     for screen in screens {
       guard let id = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? UInt32,
@@ -331,11 +323,15 @@ final class CaptureEditor: NSObject {
       config.width = Int(screen.frame.width * screen.backingScaleFactor)
       config.height = Int(screen.frame.height * screen.backingScaleFactor)
       config.showsCursor = false
+      let displayBounds = CGDisplayBounds(id)
+      let visible = try CapturePrivacy.visibleWindows()
       let raw = try await SCScreenshotManager.captureImage(
         contentFilter: SCContentFilter(display: display, excludingWindows: []),
         configuration: config)
       try Task.checkCancellation()
-      let blocks = CapturePrivacy.visibleBlocks(visible, display: CGDisplayBounds(id))
+      guard CGDisplayBounds(id) == displayBounds else { throw CapturePrivacy.Unavailable() }
+      let blocks = try CapturePrivacy.captureBlocks(before: visible, after: CapturePrivacy.visibleWindows(),
+                                                    display: displayBounds)
       let image = try CapturePrivacy.masked(raw, size: screen.frame.size, blocks: blocks)
       let panel = EditorPanel(
         contentRect: screen.frame, styleMask: [.borderless, .nonactivatingPanel],
@@ -355,22 +351,27 @@ final class CaptureEditor: NSObject {
       }
       canvas.source = NSImage(cgImage: image, size: screen.frame.size)
       panel.acceptsMouseMovedEvents = true
-      let displayBounds = CGDisplayBounds(id)
-      var owners: [pid_t?] = []
-      var windowIDs: [CGWindowID] = []
+      var order: [CGWindowID: Int] = [:]
+      for (index, item) in visible.enumerated() {
+        if let id = item[kCGWindowNumber as String] as? CGWindowID { order[id] = index }
+      }
+      let ordered = content.windows.sorted {
+        (order[$0.windowID] ?? Int.max) < (order[$1.windowID] ?? Int.max)
+      }
+      var sources: [ScrollSource] = []
       canvas.windows = ordered.compactMap { window in
         guard window.windowLayer == 0, window.isOnScreen else { return nil }
         let hit = displayBounds.intersection(window.frame)
         guard !hit.isNull, hit.width >= 16, hit.height >= 16 else { return nil }
-        owners.append(window.owningApplication?.processID)
-        windowIDs.append(window.windowID)
+        sources.append(ScrollSource(id: window.windowID, owner: window.owningApplication?.processID,
+                                    frame: window.frame))
         return CGRect(
           x: hit.minX - displayBounds.minX, y: displayBounds.maxY - hit.maxY,
           width: hit.width, height: hit.height)
       }
       canvas.windows.append(canvas.bounds)
       if trusted {
-        let processes = owners
+        let processes = sources.map(\.owner)
         canvas.scrollAt = { point, index in
           guard index < processes.count, let pid = processes[index] else { return nil }
           return CaptureEditor.scrollFrame(pid, point, displayBounds)
@@ -394,9 +395,9 @@ final class CaptureEditor: NSObject {
         session.scrollPoint = canvas.scrollPoint
         if let index = canvas.windows.firstIndex(where: {
           $0.contains(canvas.scrollPoint ?? CGPoint(x: rect.midX, y: rect.midY))
-        }), windowIDs.indices.contains(index) {
-          session.sourceWindow = Int(windowIDs[index])
-          if trusted, let pid = owners[index] {
+        }), sources.indices.contains(index) {
+          session.sourceWindow = sources[index]
+          if trusted, let pid = sources[index].owner {
             let origin = screen.frame.origin
             session.readPosition = { target in
               let anchor = CGPoint(x: target.x - origin.x, y: target.y - origin.y)
@@ -573,7 +574,8 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
     }
   }
   private var message = ""
-  private var translationAvailable = false
+  private(set) var translationAvailable = false
+  private var availabilityObserver: AnyCancellable?
   private func clearMessage() {
     guard !message.isEmpty else { return }
     message = ""
@@ -581,6 +583,13 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
   }
   private var longCapture = false
   private(set) var longPreview: NSImage?
+  private struct TranslationLayer {
+    let image: CGImage
+    let frame: CGRect
+    let labels: [Mark]
+  }
+  private var translationLayer: TranslationLayer?
+  var translationPreview: CGImage? { translationLayer?.image }
   private(set) var blurPreviews: [Int: NSImage] = [:]
   private var blurTasks: [Int: Task<Void, Never>] = [:]
   private var failedBlurs = Set<Int>()
@@ -638,6 +647,7 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
     clearSelection()
     Self.longRasters.add(image)
     recent.insert(image, at: 0)
+    if recent.count > CaptureEditor.recentLimit { recent.removeLast(recent.count - CaptureEditor.recentLimit) }
     replayIndex = 0
     longCapture = true
     let button = NSButton(title: "查看原图", target: self, action: #selector(toggleInspection))
@@ -1016,6 +1026,7 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
   func applyTranslations(_ lines: [CaptureLine], _ values: [String], image: CGImage? = nil,
                          backgrounds: [NSColor]? = nil) {
     checkpoint()
+    translationLayer = nil
     let backgrounds = backgrounds?.count == lines.count ? backgrounds : nil
     let sampler = backgrounds == nil && image != nil ? BackgroundSampler() : nil
     for (index, pair) in zip(lines, values).enumerated() {
@@ -1045,6 +1056,21 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
     didSet {
       hover = nil
       focusedTool = nil
+      // Keep the menu current without consulting AI settings on every pointer move.
+      if toolsOpen {
+        translationAvailable = CaptureOCRView.translationProvider() != nil
+        availabilityObserver = CaptureOCRView.observeTranslationAvailability { [weak self] in
+          guard let self, self.toolsOpen else { return }
+          let available = CaptureOCRView.translationProvider() != nil
+          guard self.translationAvailable != available else { return }
+          self.translationAvailable = available
+          if self.focusedTool == .translate { self.focusedTool = nil }
+          if self.hover == .translate { self.hover = nil }
+          self.needsDisplay = true
+        }
+      } else {
+        availabilityObserver = nil
+      }
       refreshTips()
       needsDisplay = true
     }
@@ -1373,7 +1399,17 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
     }
   }
   private var markRevision: UInt = 0
-  private var marks: [Mark] = [] { didSet { markRevision &+= 1 } }
+  private var marks: [Mark] = [] {
+    didSet {
+      markRevision &+= 1
+      // Every edit invalidates in-flight OCR. Keep the independent display
+      // layer when only a pen stroke, cover or other unrelated mark changes.
+      if let layer = translationLayer, !Self.labels(in: marks).elementsEqual(layer.labels, by: {
+        $0.points == $1.points && $0.ink === $1.ink && $0.translationFill === $1.translationFill
+          && $0.text == $1.text
+      }) { translationLayer = nil }
+    }
+  }
   private var history: [[Mark]] = []
   private var future: [[Mark]] = []
   private var selected: Int?
@@ -1647,7 +1683,51 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
       }
       blurPreviews = blurPreviews.filter { active.contains($0.key) }
     }
+    // Keep one contiguous group in its original paint order. A later cover or
+    // eraser must still draw above the labels, including during a live drag.
+    if let preview, visible.count >= 16 {
+      let labels = Self.labels(in: visible)
+      if labels.count >= 16, let context = NSGraphicsContext.current?.cgContext,
+        let (layer, frame) = previewLabels(labels) {
+        drawMarks(visible[..<labels.startIndex], skipping: editingIndex, preview: preview)
+        context.draw(layer, in: frame)
+        drawMarks(visible[labels.endIndex...], skipping: editingIndex, preview: preview)
+        return
+      }
+    }
     drawMarks(visible[...], skipping: editingIndex, preview: preview)
+  }
+
+  private static func labels(in marks: [Mark]) -> ArraySlice<Mark> {
+    guard let first = marks.firstIndex(where: { $0.kind == .translate }) else { return [] }
+    return marks[first...].prefix { $0.kind == .translate }
+  }
+
+  // A long page can contain hundreds of translated lines. Rasterize those
+  // labels once at display scale. Export and OCR always use the vector marks.
+  private func previewLabels(_ labels: ArraySlice<Mark>) -> (CGImage, CGRect)? {
+    let frame = backingAlignedRect(region, options: .alignAllEdgesOutward)
+    let size = convertToBacking(frame).size
+    let width = Int(size.width.rounded()), height = Int(size.height.rounded())
+    if let layer = translationLayer, layer.frame == frame,
+      layer.image.width == width, layer.image.height == height {
+      return (layer.image, frame)
+    }
+    // Limit the extra layer to 16 MiB, falling back to direct drawing.
+    guard width > 0, height > 0, width <= 4_194_304 / height,
+      let surface = CGContext(data: nil, width: width, height: height,
+        bitsPerComponent: 8, bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(),
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+    surface.scaleBy(x: CGFloat(width) / frame.width, y: CGFloat(height) / frame.height)
+    surface.translateBy(x: -frame.minX, y: -frame.minY)
+    surface.clear(frame)
+    NSGraphicsContext.saveGraphicsState()
+    NSGraphicsContext.current = NSGraphicsContext(cgContext: surface, flipped: false)
+    drawMarks(labels)
+    NSGraphicsContext.restoreGraphicsState()
+    guard let image = surface.makeImage() else { return nil }
+    translationLayer = TranslationLayer(image: image, frame: frame, labels: Array(labels))
+    return (image, frame)
   }
 
   private func drawMarks(
@@ -1656,7 +1736,8 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
     NSGraphicsContext.saveGraphicsState()
     defer { NSGraphicsContext.restoreGraphicsState() }
     region.clip()
-    for (index, mark) in snapshot.enumerated() where index != editingIndex {
+    for index in snapshot.indices where index != editingIndex {
+      let mark = snapshot[index]
       let path = NSBezierPath()
       path.lineWidth = mark.width
       path.lineJoinStyle = .round
@@ -1769,6 +1850,9 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
     complete?(.finish(image, action))
   }
   private func renderedSelection() -> NSImage? {
+    // A second mouse button can request a pin before the first is released.
+    // Only completed marks have matching pixels and OCR exclusions.
+    guard drag == nil, draft == nil else { return nil }
     commitText()
     guard !region.isEmpty, !rejectBlocked(region) else { return nil }
     if let replayImage, marks.isEmpty { return replayImage }
@@ -1836,8 +1920,6 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
     guard enabled(a) else { return }
     // Temporary tools leave the active drawing mode and its selection intact.
     if a == .tools {
-      // Refresh availability when opening the menu, never on every mouse move.
-      translationAvailable = CaptureOCRView.translationProvider() != nil
       toolsOpen.toggle()
       return
     }
@@ -3115,6 +3197,7 @@ extension CaptureCanvas {
     if command && !(123...126).contains(event.keyCode) { return false }
     if key == "," || key == ".", !editingPin, !recent.isEmpty, drag == nil {
       let next = key == "," ? min(recent.count - 1, replayIndex + 1) : max(-1, replayIndex - 1)
+      guard next != replayIndex else { return true }
       clearSelection()
       replayIndex = next
       if let image = replayImage {

@@ -61,7 +61,8 @@ final class RecordingRegionPicker: NSObject {
   func select() async -> Region? {
     for screen in NSScreen.screens {
       guard let id = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? UInt32 else { continue }
-      let panel = SelectionPanel(contentRect: screen.frame, styleMask: [.borderless, .nonactivatingPanel],
+      let bounds = screen.frame
+      let panel = SelectionPanel(contentRect: bounds, styleMask: [.borderless, .nonactivatingPanel],
                                  backing: .buffered, defer: false)
       panel.level = .screenSaver
       panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
@@ -69,12 +70,12 @@ final class RecordingRegionPicker: NSObject {
       panel.isOpaque = false
       panel.hasShadow = false
       panel.hidesOnDeactivate = false
-      let overlay = RegionOverlay(frame: CGRect(origin: .zero, size: screen.frame.size))
+      let overlay = RegionOverlay(frame: CGRect(origin: .zero, size: bounds.size))
       overlay.onSelect = { [weak self] rect in
-        self?.complete(rect.map { Region(displayID: id, bounds: screen.frame, rect: $0) })
+        self?.complete(rect.map { Region(displayID: id, bounds: bounds, rect: $0) })
       }
       panel.contentView = overlay
-      panel.setFrame(screen.frame, display: false)
+      panel.setFrame(bounds, display: false)
       panels.append(panel)
     }
     guard !panels.isEmpty else { return nil }
@@ -104,9 +105,33 @@ final class RecordingRegionPicker: NSObject {
 
   // The flipped overlay and SCStream sourceRect both use display-local points.
   static func selection(from a: CGPoint, to b: CGPoint, in bounds: CGRect) -> CGRect? {
+    guard a.x.isFinite, a.y.isFinite, b.x.isFinite, b.y.isFinite else { return nil }
     let rect = CGRect(x: min(a.x, b.x), y: min(a.y, b.y),
                       width: abs(a.x - b.x), height: abs(a.y - b.y)).integral.intersection(bounds)
-    return rect.width >= 16 && rect.height >= 16 ? rect : nil
+    return valid(rect, in: bounds) ? rect : nil
+  }
+
+  static func valid(_ rect: CGRect, in bounds: CGRect) -> Bool {
+    rect.origin.x.isFinite && rect.origin.y.isFinite && rect.size.width.isFinite && rect.size.height.isFinite &&
+      rect.size.width >= 16 && rect.size.height >= 16 && bounds.contains(rect)
+  }
+
+  // The common interior stays transparent. Only repaint changed edge strips,
+  // with a small margin for the two-point outline and antialiasing.
+  static func selectionDamage(from old: CGRect?, to new: CGRect?) -> [CGRect] {
+    guard old != new else { return [] }
+    guard let old, let new, old.intersects(new) else {
+      return [old, new].compactMap { $0?.insetBy(dx: -3, dy: -3) }
+    }
+    let outer = old.union(new)
+    let edges: [(CGRectEdge, CGFloat)] = [
+      (.minXEdge, abs(old.minX - new.minX)), (.maxXEdge, abs(old.maxX - new.maxX)),
+      (.minYEdge, abs(old.minY - new.minY)), (.maxYEdge, abs(old.maxY - new.maxY)),
+    ]
+    return edges.compactMap { edge, distance in
+      guard distance > 0 else { return nil }
+      return outer.divided(atDistance: distance, from: edge).slice.insetBy(dx: -3, dy: -3)
+    }
   }
 }
 
@@ -121,7 +146,19 @@ private final class SelectionPanel: NSPanel {
 private final class RegionOverlay: NSView {
   var onSelect: ((CGRect?) -> Void)?
   private var anchor: CGPoint?
-  private var region: CGRect? { didSet { needsDisplay = true } }
+  private var region: CGRect? {
+    didSet {
+      guard oldValue != region else { return }
+      for strip in RecordingRegionPicker.selectionDamage(from: oldValue, to: region) { setNeedsDisplay(strip) }
+      let previous = badge.box
+      badge = makeBadge(region)
+      if previous != badge.box { setNeedsDisplay(previous.insetBy(dx: -15, dy: -9)) }
+      setNeedsDisplay(badge.box.insetBy(dx: -15, dy: -9))
+    }
+  }
+  private let attrs: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 14, weight: .medium),
+                                                     .foregroundColor: NSColor.labelColor]
+  private lazy var badge = makeBadge(nil)
   override var isFlipped: Bool { true }
   override var acceptsFirstResponder: Bool { true }
   override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
@@ -154,16 +191,17 @@ private final class RegionOverlay: NSView {
       outline.lineWidth = 2
       outline.stroke()
     }
+    NSColor.windowBackgroundColor.withAlphaComponent(0.96).setFill()
+    NSBezierPath(roundedRect: badge.box.insetBy(dx: -14, dy: -8), xRadius: 10, yRadius: 10).fill()
+    badge.label.draw(at: badge.box.origin, withAttributes: attrs)
+  }
+
+  private func makeBadge(_ region: CGRect?) -> (label: NSString, box: CGRect) {
     let label = (region.map { "\(Int($0.width)) × \(Int($0.height))  ·  松开开始录屏" }
       ?? "拖动框选录屏区域  ·  Esc 取消") as NSString
-    let attrs: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 14, weight: .medium),
-                                               .foregroundColor: NSColor.labelColor]
     let size = label.size(withAttributes: attrs)
     let y = region.map { $0.minY > 52 ? $0.minY - 36 : min(bounds.maxY - 40, $0.maxY + 18) } ?? bounds.midY
     let x = min(bounds.width - size.width - 18, max(18, (region?.midX ?? bounds.midX) - size.width / 2))
-    let box = CGRect(origin: CGPoint(x: x, y: y), size: size)
-    NSColor.windowBackgroundColor.withAlphaComponent(0.96).setFill()
-    NSBezierPath(roundedRect: box.insetBy(dx: -14, dy: -8), xRadius: 10, yRadius: 10).fill()
-    label.draw(at: box.origin, withAttributes: attrs)
+    return (label, CGRect(origin: CGPoint(x: x, y: y), size: size))
   }
 }

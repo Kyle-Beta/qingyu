@@ -177,19 +177,48 @@ struct SnipCaptureTests {
       NSEvent.mouseEvent(with:kind,location:ev.convert(p,to:nil),modifierFlags:[],timestamp:0,windowNumber:ew.windowNumber,
         context:nil,eventNumber:4,clickCount:1,pressure:1)!
     }
-    func edrag(_ a:CGPoint,_ b:CGPoint) {
-      ev.mouseDown(with:ee(.leftMouseDown,a));ev.mouseDragged(with:ee(.leftMouseDragged,b));ev.mouseUp(with:ee(.leftMouseUp,b))
+    func resultKey(_ code:UInt16, _ characters:String, _ flags:NSEvent.ModifierFlags = []) -> NSEvent {
+      NSEvent.keyEvent(with:.keyDown,location:.zero,modifierFlags:flags,timestamp:0,
+        windowNumber:ew.windowNumber,context:nil,characters:characters,charactersIgnoringModifiers:characters,
+        isARepeat:false,keyCode:code)!
+    }
+    func checkDraft() {
+      // Observe the actions without opening a save panel or committing the test session.
+      let finish = ev.onFinish, save = ev.onSave
+      defer { ev.onFinish = finish; ev.onSave = save }
+      var submitted = false
+      ev.onFinish = { _ in submitted = true }
+      ev.onSave = { submitted = true }
+      let current = ev.document?.marks.map(\.points)
+      for key in [resultKey(8, "c", .command), resultKey(1, "s", .command), resultKey(36, "\r"),
+                  resultKey(76, "\r"), ocrShortcut(in: ew), resultKey(6, "z", .command)] {
+        precondition(ev.handleKey(key))
+      }
+      for title in ["贴图", "上岛 / OCR", "保存", "复制 ⌘C", "完成 Enter"] {
+        findButton(title, in: ev)!.performClick(nil)
+      }
+      if ev.selectedMarkID != nil {
+        precondition(ev.handleKey(resultKey(124, "")))
+        precondition(ev.handleKey(resultKey(51, "")))
+      }
+      precondition(!submitted && CaptureOCRView.current(in: ev) == nil && ev.document?.marks.map(\.points) == current,
+                   "Unfinished edits cannot export an older crop or change the committed marks")
+    }
+    func edrag(_ a:CGPoint,_ b:CGPoint, checkPending: Bool = false) {
+      ev.mouseDown(with:ee(.leftMouseDown,a));ev.mouseDragged(with:ee(.leftMouseDragged,b))
+      if checkPending { checkDraft() }
+      ev.mouseUp(with:ee(.leftMouseUp,b))
     }
     for (name,hit) in [("矩形",CGPoint(x:180,y:170)),("椭圆",CGPoint(x:220,y:170)),("箭头",CGPoint(x:220,y:205)),
                        ("画笔",CGPoint(x:220,y:205)),("荧光笔",CGPoint(x:220,y:205)),("马赛克",CGPoint(x:220,y:205))] {
       ev.resetSelection();edrag(CGPoint(x:100,y:100),CGPoint(x:500,y:420))
       findButton(name,in:ev)!.performClick(nil)
-      edrag(CGPoint(x:180,y:170),CGPoint(x:260,y:240))
+      edrag(CGPoint(x:180,y:170),CGPoint(x:260,y:240),checkPending:name == "马赛克")
       let originalMark=ev.document!.marks[0]
       findButton("选择/移动标记或选区",in:ev)!.performClick(nil)
       precondition(ev.selectedMarkID==nil)
       let oldPNG=ev.document!.png()!
-      edrag(hit,CGPoint(x:hit.x+12,y:hit.y+8))
+      edrag(hit,CGPoint(x:hit.x+12,y:hit.y+8),checkPending:name == "马赛克")
       let moved=ev.document!.marks[0]
       precondition(moved.id==originalMark.id && ev.selectedMarkID==originalMark.id && ev.document!.marks.count==1,"Failed to reselect \(name)")
       precondition(moved.points==originalMark.points.map{CGPoint(x:$0.x+24,y:$0.y+16)},"Incorrect displacement for \(name)")
@@ -201,6 +230,7 @@ struct SnipCaptureTests {
       precondition(ev.document!.marks.count==1 && ev.document!.marks[0].points==moved.points,"Failed after changing drawing tool: \(name)")
       print("PASS · native refocus, move and undo \(name)")
     }
+    print("PASS · classic screenshot blocks export, undo and OCR until a mosaic drag or move is committed")
     // Use just the white quadrant. All text comes from the editor, so reading
     // the unannotated crop instead of the rendered selection cannot pass.
     ev.resetSelection()
@@ -222,11 +252,6 @@ struct SnipCaptureTests {
     precondition(ocr.recognizedText.lowercased() == "public notice", "OCR must exclude both pen and mosaic lines")
     guard let ocrEditor = ew.firstResponder as? NSTextView, ocrEditor.isEditable else {
       fatalError("The OCR result must focus its editable text view")
-    }
-    func resultKey(_ code:UInt16, _ characters:String, _ flags:NSEvent.ModifierFlags = []) -> NSEvent {
-      NSEvent.keyEvent(with:.keyDown,location:.zero,modifierFlags:flags,timestamp:0,
-        windowNumber:ew.windowNumber,context:nil,characters:characters,charactersIgnoringModifiers:characters,
-        isARepeat:false,keyCode:code)!
     }
     let original = ocr.recognizedText
     ocrEditor.setSelectedRange(NSRange(location:original.utf16.count,length:0))
