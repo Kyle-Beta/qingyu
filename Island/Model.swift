@@ -316,11 +316,80 @@ final class Model: NSObject, ObservableObject, NSSharingServiceDelegate {
     entries.swapAt(from, from + step)
   }
   @Published var previews = [UUID: NSImage]()
+  let memoryCleanup = MemoryCleanup()
+  private(set) var thumbnailRelease: Task<Void, Never>?
+  var shelfBadgeVisible: () -> Bool = { false }
+  var releaseIdleSearchCache: () -> Int = { 0 }
+  // Ordered-out panels can keep their SwiftUI rows mounted. A nil request
+  // suspends new reads, and each reopen invalidates results from older rows.
+  @Published private(set) var previewRequest: UUID?
+  private var shelfRowsVisible: Bool {
+    previewRequest != nil && !showingLive && !editing && !busy && outcome == nil && archiveScreen == nil
+  }
+
+  func setShelfPanelVisible(_ visible: Bool) {
+    guard visible != (previewRequest != nil) else { return }
+    previewRequest = visible ? UUID() : nil
+  }
+
+  @discardableResult
+  func releaseIdleThumbnails() -> Int {
+    // Updating both collections is atomic from the UI's point of view. Hold
+    // large batches briefly so destroying hundreds of AppKit images doesn't
+    // all happen in the button's event, or on a background thread.
+    let batch = 24
+    var retiring = [NSImage]()
+    if (clipState?.history.items.count ?? 0) + previews.count > batch {
+      for item in clipState?.history.items ?? [] where item.isImagePreview {
+        if let image = item.thumbnail { retiring.append(image) }
+      }
+      if !shelfRowsVisible { retiring.append(contentsOf: previews.values) }
+    }
+    var count = clipState?.releaseIdleThumbnails() ?? 0
+    if !shelfRowsVisible {
+      if previewRequest != nil { previewRequest = UUID() }
+      // A collapsed shelf can still be displaying its first three items.
+      let keep = shelfBadgeVisible() && !badgeShowsLive && !busy && error.isEmpty && outcome == nil
+        ? Set(entries.prefix(3).map(\.id)) : []
+      if !previews.isEmpty {
+        let retained = keep.isEmpty ? [:] : previews.filter { keep.contains($0.key) }
+        count += previews.count - retained.count
+        if retained.count != previews.count { previews = retained }
+      }
+    }
+    if count > batch {
+      let previous = thumbnailRelease
+      thumbnailRelease = Task { @MainActor in
+        await previous?.value
+        while !retiring.isEmpty {
+          autoreleasepool { retiring.removeLast(min(batch, retiring.count)) }
+          if !retiring.isEmpty { try? await Task.sleep(for: .milliseconds(1)) }
+        }
+      }
+    }
+    return count
+  }
+
   let pomodoro = Pomodoro()
   let live = IslandLive()
   let organizer = Organizer()
+  @Published var showingMemory = false
   @Published var showingLive = false {
-    didSet { if showingLive && fileSearch != nil { fileSearch = nil } }
+    didSet {
+      if showingLive && fileSearch != nil { fileSearch = nil }
+      if !showingLive && showingMemory { showingMemory = false }
+    }
+  }
+  var canOpenMemoryOverview: Bool {
+    !isChoosing && !renaming && !sharing && !translating && archiveScreen == nil
+      && !capture.selecting && !capture.pictures.annotating
+  }
+  func openMemoryOverview() {
+    guard canOpenMemoryOverview else { return }
+    closePreview()
+    showingLive = true
+    showingMemory = true
+    present()
   }
   @Published var editing = false {
     didSet {
@@ -472,7 +541,10 @@ final class Model: NSObject, ObservableObject, NSSharingServiceDelegate {
         entries.insert(contentsOf: old.filter { !current.contains($0.url.standardizedFileURL) }, at: 0)
       }
       editing = false
-      if let image, capture.image == nil { capture.receive(image, model: self, systemFile: true) }
+      if let image, capture.image == nil, let source = old.first(where: { $0.url == image }),
+        entries.contains(where: { $0 === source }) {
+        capture.receive(image, model: self, systemFile: true)
+      }
       if let selected, entries.contains(where: { $0.id == selected }) { selectedID = selected }
     }
     refreshCapsule()
@@ -499,7 +571,7 @@ final class Model: NSObject, ObservableObject, NSSharingServiceDelegate {
     try? FileManager.default.removeItem(at: scratch)
   }
 
-  func add(_ urls: [URL]) {
+  func add(_ urls: [URL], refreshImages: Bool = true) {
     guard !busy else { return }
     closePreview()
     editing = false
@@ -518,28 +590,50 @@ final class Model: NSObject, ObservableObject, NSSharingServiceDelegate {
     if repeated.isEmpty {
       entries.append(contentsOf: additions)
     } else {
-      // Re-dropping an archive authorizes the new file at this path. Keep the
-      // selected row and its position while refreshing its file identity.
+      // An explicit drop may authorize a replacement. Retrying OCR or undoing
+      // a removal must not silently authorize a different image at this path.
+      var refreshed = Set<UUID>()
       entries = entries.map { entry in
-        entry.kind == .archive && repeated.contains(entry.url.standardizedFileURL)
-          ? Entry(entry.url, id: entry.id) : entry
+        guard repeated.contains(entry.url.standardizedFileURL),
+          entry.kind == .archive || (refreshImages && entry.kind == .image) else { return entry }
+        if entry.kind == .image { refreshed.insert(entry.id) }
+        return Entry(entry.url, id: entry.id)
       } + additions
+      if !refreshed.isEmpty {
+        if let image = capture.image, repeated.contains(image.standardizedFileURL) { capture.resetOCR() }
+        previews = previews.filter { !refreshed.contains($0.key) }
+      }
     }
     if let last = additions.last { selectedID = last.id }
   }
 
   func preview(_ entry: Entry) async {
-    guard entry.kind == .image, previews[entry.id] == nil else { return }
+    guard entry.kind == .image, previews[entry.id] == nil, let request = previewRequest,
+      shelfRowsVisible, !Task.isCancelled, entries.contains(where: { $0 === entry }) else { return }
     let url = entry.url
-    let thumbnail = await Task.detached(priority: .utility) { () -> CGImage? in
-      guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+    let original = entry.imageSource, received = entry.imageReceivedAt, inode = entry.receivedInode
+    let managed = original?.managed ??
+      (url.deletingLastPathComponent().standardizedFileURL.path == scratch.standardizedFileURL.path)
+    let task = Task.detached(priority: .utility) { () -> (CGImage, CaptureRedactions.OCRSource.Identity)? in
+      guard !Task.isCancelled, let file = try? CaptureRedactions.OCRSource(url, managed: managed)
+      else { return nil }
+      if original == nil {
+        do { try file.validateReceived(at: received, inode: inode) } catch { return nil }
+      }
+      guard let identity = try? file.identity(), original == nil || original == identity,
+        !Task.isCancelled, let src = try? file.source() else { return nil }
       let opts: [CFString: Any] = [
-        kCGImageSourceCreateThumbnailFromImageIfAbsent: true,
+        kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceShouldCacheImmediately: true,
         kCGImageSourceCreateThumbnailWithTransform: true, kCGImageSourceThumbnailMaxPixelSize: 88,
       ]
-      return CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary)
-    }.value
-    if let thumbnail, !Task.isCancelled, entries.contains(where: { $0.id == entry.id }) {
+      guard let image = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary),
+        !Task.isCancelled, (try? file.identity()) == identity else { return nil }
+      return (image, identity)
+    }
+    let result = await withTaskCancellationHandler { await task.value } onCancel: { task.cancel() }
+    if let (thumbnail, identity) = result, !Task.isCancelled, request == previewRequest, shelfRowsVisible,
+      entries.contains(where: { $0 === entry }), entry.imageSource == nil || entry.imageSource == identity {
+      entry.imageSource = identity
       previews[entry.id] = NSImage(cgImage: thumbnail, size: .zero)
     }
   }

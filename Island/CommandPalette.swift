@@ -74,7 +74,15 @@ final class CommandPalette: NSObject, ObservableObject, NSWindowDelegate {
     if favorites.contains(row.id) && Self.enabled("favorites") { return "收藏" }
     return recent.contains(row.id) ? "最近使用" : ""
   }
-  init(_ desktop: Desktop) { self.desktop = desktop }
+  init(_ desktop: Desktop) {
+    self.desktop = desktop
+    super.init()
+    desktop.model.releaseIdleSearchCache = { [weak self] in
+      // A visible OCR row still needs the original result ID to resolve Return.
+      guard let self, self.window == nil else { return 0 }
+      return self.unified.releaseRecognitions()
+    }
+  }
 
   func captureResultChanged() {
     if window != nil, input == nil {
@@ -545,6 +553,11 @@ final class CommandPalette: NSObject, ObservableObject, NSWindowDelegate {
     let content = input
     // Keyboard shortcuts can invoke an action even while its button is disabled.
     if item.route == .record, !StatusAction.recording.enabled(model.screenRecorder.phase) { return }
+    if item.route == .cleanMemory, model.memoryCleanup.running { return }
+    if item.route == .memoryOverview, !model.canOpenMemoryOverview {
+      feedback = "请先结束当前操作"
+      return
+    }
     if [.draft, .group, .pick, .folder, .capture, .pin].contains(item.route)
       && !model.canSwitchGroup
     {
@@ -606,8 +619,11 @@ final class CommandPalette: NSObject, ObservableObject, NSWindowDelegate {
       case .restore: desktop.restorePicture()
       case .manage: model.capture.pictures.showGroupManager()
       case .record: desktop.runStatusAction(.recording)
+      case .memoryOverview: model.openMemoryOverview()
+      case .cleanMemory: desktop.runStatusAction(.cleanMemory)
       case .live:
         desktop.show()
+        model.showingMemory = false
         model.showingLive = true
       case .shelf:
         desktop.show()

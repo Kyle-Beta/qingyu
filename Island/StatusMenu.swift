@@ -3,13 +3,14 @@ import SwiftUI
 
 enum StatusAction: String, CaseIterable, Codable {
   case commands, clipboard, files, capture, pin, recording, paste, groups, visibility, restore,
-    closeAll, split
+    closeAll, split, cleanMemory
 
   static let standard: Set<Self> = [.commands, .clipboard]
 
   var label: (String, String) {
     switch self {
     case .commands: ("统一搜索", "magnifyingglass")
+    case .cleanMemory: ("清理轻屿内存", "memorychip")
     case .split: ("窗口分屏", "rectangle.split.2x1")
     case .clipboard: ("剪贴板历史", "doc.on.clipboard")
     case .files: ("选择文件…", "folder")
@@ -61,6 +62,10 @@ extension Desktop {
       item.target = self
       item.representedObject = action.rawValue
       item.isEnabled = action.enabled(phase)
+      if action == .cleanMemory, model.memoryCleanup.running {
+        item.title = "正在清理轻屿内存…"
+        item.isEnabled = false
+      }
       if action == .groups { item.submenu = model.capture.pictures.groupMenu() }
     }
     menu.addItem(.separator())
@@ -84,6 +89,18 @@ extension Desktop {
   func runStatusAction(_ action: StatusAction) {
     switch action {
     case .commands: openCommands()
+    case .cleanMemory:
+      guard !model.memoryCleanup.running else { return }
+      // Don't reveal task titles, a draft or the active clipboard by opening
+      // another panel just to confirm a cleanup.
+      memoryNotice.dismiss()
+      model.memoryCleanup.start(model) { [weak self] report in
+        guard let self, !NSApp.isHidden, MemorySessionMonitor.shared.active, !self.model.capture.selecting,
+          !self.model.capture.pictures.annotating, self.model.screenRecorder.phase == .idle else { return }
+        if self.model.showingMemory, self.panel?.occlusionState.contains(.visible) == true,
+          self.model.error.isEmpty && self.model.clearNotice.isEmpty { return }
+        self.memoryNotice.show("轻屿内存 · " + report.summary, symbol: "memorychip", duration: 2.5)
+      }
     case .split: split.show()
     case .clipboard: openClips()
     case .files: pickFiles()
@@ -114,7 +131,7 @@ struct StatusMenuSettings: View {
     Section {
       Text("打开开关，将操作加入菜单栏图标的右键菜单。也可以在此直接使用。")
         .foregroundStyle(.secondary)
-      rows([.commands, .split, .clipboard, .files])
+      rows([.commands, .split, .clipboard, .files, .cleanMemory])
     } header: {
       Text("常用操作")
     }
@@ -144,7 +161,7 @@ struct StatusMenuSettings: View {
         Button(action == .groups ? "选择…" : action == .closeAll ? "关闭…" : "使用") {
           if action == .closeAll { confirmClose = true } else { model.runStatusAction(action) }
         }
-        .disabled(!action.enabled(recorder.phase))
+        .disabled(!action.enabled(recorder.phase) || (action == .cleanMemory && model.memoryCleanup.running))
         .accessibilityLabel("使用" + title)
         Toggle(
           "在右键菜单显示" + action.label.0,

@@ -290,6 +290,12 @@ struct IslandTests {
       try await checkSearchFocusLoss(commands)
       print("PASS · command palette, search, pasteboard, private AI request construction")
     }
+    try await checkMemoryCleanup(in: scratch)
+    try await checkShelfPreviews(in: scratch)
+    try await checkMemoryMenu(desktop)
+    try await checkMemorySampling()
+    try await checkClipMemory(in: scratch)
+    try await checkShelfVision(in: scratch)
     do {
       let bounds = CGRect(x: 0, y: 0, width: 1440, height: 900)
       let region = RecordingRegionPicker.selection(from: CGPoint(x: 295, y: 160),
@@ -329,7 +335,10 @@ struct IslandTests {
       try await checkRecordingRegression()
       // Exercise real menu entry and native recording controls, using a fixture
       // confirmation callback instead of capturing the user's displays/audio.
+      desktop.memoryNotice.show("轻屿内存")
+      precondition(desktop.memoryNotice.isVisible)
       desktop.openRecordingOptions()
+      precondition(!desktop.memoryNotice.isVisible)
       precondition(model.screenRecorder.phase == .configuring && model.isChoosing)
       precondition(desktop.statusMenu().item(withTitle: "录屏设置…") != nil)
       func recordingPanel() -> NSPanel {
@@ -509,9 +518,9 @@ struct IslandTests {
     print("PASS · toolbar migration, visibility, order, reset and page animation settings")
     precondition(profile.statusActions == nil && StatusAction.standard == [.commands, .clipboard])
     var menuProfile = profile
-    menuProfile.statusActions = [.groups, .recording]
+    menuProfile.statusActions = [.groups, .recording, .cleanMemory]
     let customMenu = try SettingsStore.decode(JSONEncoder().encode(menuProfile))
-    precondition(customMenu.statusActions == [.groups, .recording])
+    precondition(customMenu.statusActions == [.groups, .recording, .cleanMemory])
     menuProfile.statusActions = []
     let minimalMenu = try SettingsStore.decode(JSONEncoder().encode(menuProfile))
     precondition(minimalMenu.statusActions == [])
@@ -627,14 +636,21 @@ struct IslandTests {
     desktop.updateDrag(down: false, point: top)
     precondition(!panel.isVisible)
     desktop.openPanel()
-    precondition(model.showingLive)
+    precondition(model.showingLive && model.previewRequest != nil)
+    let firstRequest = model.previewRequest
     model.showingLive = false
     desktop.openPanel()
-    precondition(!model.showingLive)
+    precondition(!model.showingLive && model.previewRequest == firstRequest)
+    desktop.applicationWillHide(Notification(name: NSApplication.willHideNotification))
+    precondition(model.previewRequest == nil)
+    desktop.applicationDidUnhide(Notification(name: NSApplication.didUnhideNotification))
+    precondition(model.previewRequest != nil && model.previewRequest != firstRequest)
     desktop.hide()
+    precondition(model.previewRequest == nil)
     model.draft = "保留草稿"
     desktop.openPanel()
-    precondition(model.showingLive && model.draft == "保留草稿")
+    precondition(model.showingLive && model.draft == "保留草稿" && model.previewRequest != nil
+      && model.previewRequest != firstRequest)
     desktop.hide()
     desktop.show(on: screen, forDrop: true)
     precondition(!model.showingLive && model.draft == "保留草稿")
@@ -904,7 +920,10 @@ struct IslandTests {
       precondition(model.canClearFromShortcut)
       var refreshed = false
       let changes = model.objectWillChange.sink { refreshed = true }
+      desktop.memoryNotice.show("轻屿内存")
+      precondition(desktop.memoryNotice.isVisible)
       first.annotate()
+      precondition(!desktop.memoryNotice.isVisible)
       precondition(refreshed && pins.annotating && !model.canClearPage && !model.canClearFromShortcut)
       model.clearPage()
       precondition(model.draft == sample)
@@ -1224,6 +1243,7 @@ struct IslandTests {
     _ = previewHost(fileID)
     key(53, "")
     precondition(clips.previewID == nil && clips.isVisible && pictureHost.window == nil)
+    precondition(state.releaseIdleThumbnails() == 0 && state.filtered.allSatisfy(\.canPreview))
     // Space during a cache rebuild must never open a text panel for an image.
     history.releaseThumbnails()
     precondition(state.filtered.first?.canPreview == false)

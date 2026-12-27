@@ -15,6 +15,7 @@ extension ClipKind {
 
 struct ClipStrip: View {
   @ObservedObject var state: ClipState
+  let session: UUID
   @AppStorage("commands.smart") private var smart = true
   @ViewState private var position = ScrollPosition()
   @ViewState private var offset: CGFloat = 0
@@ -383,7 +384,7 @@ struct ClipStrip: View {
       ScrollView(.horizontal) {
         LazyHStack(spacing: 14) {
           ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
-            ClipCard(state: state, item: item, number: index + 1, smart: smart)
+            ClipCard(state: state, session: session, item: item, number: index + 1, smart: smart)
               .frame(width: 244, height: 236).id(item.id)
           }
         }
@@ -504,6 +505,7 @@ extension ClipState {
 
 private struct ClipCard: View {
   @ObservedObject var state: ClipState
+  let session: UUID
   let item: ClipItem
   let number: Int
   let smart: Bool
@@ -528,6 +530,12 @@ private struct ClipCard: View {
     }
     .buttonStyle(.plain)
     .help(item.sourceName ?? "")
+    // After a cleanup only the cards requested by the lazy stack need pixels.
+    .task(id: item.needsThumbnail ? session : nil) {
+      if !Task.isCancelled, item.needsThumbnail, state.historySession == session {
+        state.history.rebuildThumbnail(item.id)
+      }
+    }
     .accessibilityHint(state.canPaste ? "粘贴到原应用" : "复制到剪贴板")
     .accessibilityValue(Text(status))
     .accessibilityAddTraits(selected ? .isSelected : [])
@@ -778,6 +786,8 @@ private struct ClipCard: View {
       VStack(spacing: 7) {
         if let image = item.thumbnail {
           Image(nsImage: image).resizable().scaledToFit().frame(width: 60, height: 60)
+        } else {
+          Image(systemName: "doc").font(.largeTitle).foregroundStyle(.secondary)
         }
         highlightedTitle.fontWeight(.medium).lineLimit(2)
           .truncationMode(.middle).multilineTextAlignment(.center)

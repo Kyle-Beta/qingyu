@@ -13,6 +13,14 @@ import AppKit
   }
   private let texts = NSMapTable<NSImage, Recognition>(
     keyOptions: [.weakMemory, .objectPointerPersonality], valueOptions: .strongMemory)
+  private var recognitionGeneration = 0
+
+  func releaseRecognitions() -> Int {
+    recognitionGeneration &+= 1
+    let count = texts.count
+    texts.removeAllObjects()
+    return count
+  }
   private struct ClipRow: Sendable {
     let id: String
     let title, body, source: String
@@ -47,13 +55,15 @@ import AppKit
     guard !Task.isCancelled else { return nil }
     if let cached = cachedRecognition(image) { return cached }
     guard let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return nil }
+    let generation = recognitionGeneration
     let redactions = CaptureRedactions.of(image)
     let outcome = try? await CaptureVision.run(priority: .utility, timeout: timeout) { request, begin in
       let lines = try read?(cg, redactions)
         ?? CaptureLine.read(cg, excluding: redactions, request: request, beginSegment: begin)
       return lines.map(\.text).joined(separator: "\n")
     }
-    guard !Task.isCancelled, CaptureRedactions.of(image) === redactions else { return nil }
+    guard !Task.isCancelled, recognitionGeneration == generation,
+      CaptureRedactions.of(image) === redactions else { return nil }
     if let cached = cachedRecognition(image) { return cached }
     // An empty successful read is cacheable. A failed tile must be retried
     // on the next search, without caching partial or unmasked text.

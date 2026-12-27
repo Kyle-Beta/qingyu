@@ -44,9 +44,15 @@ final class Entry: Identifiable {
   let kind: Kind
   let archiveSource: ArchiveTool.Source?
   private let bytes: Int?
+  // Keep the source binding with the shelf item across cleanup, undo and
+  // group changes. No pixels, file handles or OCR text are retained here.
+  @MainActor var imageReceivedAt = clock_gettime_nsec_np(CLOCK_REALTIME)
+  @MainActor var receivedInode: UInt64?
+  @MainActor var imageSource: CaptureRedactions.OCRSource.Identity?
   // Loading a custom Finder icon for every item stalls a large drop. Only the
   // visible rows and the capsule need these display values.
-  @MainActor private(set) lazy var icon = NSWorkspace.shared.icon(forFile: url.path)
+  @MainActor private(set) lazy var icon = kind == .image
+    ? NSWorkspace.shared.icon(for: .image) : NSWorkspace.shared.icon(forFile: url.path)
   @MainActor private(set) lazy var size = bytes.map {
     ByteCountFormatter.string(fromByteCount: Int64($0), countStyle: .file)
   } ?? ""
@@ -56,10 +62,15 @@ final class Entry: Identifiable {
   init(_ file: URL, id: UUID) {
     self.id = id
     url = file
-    let values = try? file.resourceValues(forKeys: [.isDirectoryKey, .fileSizeKey])
+    // Use the same metadata request for the initial identity. The dragged
+    // URL may still cache resource values from an earlier use of this path.
+    var source = file
+    source.removeAllCachedResourceValues()
+    let values = try? source.resourceValues(forKeys: [.isDirectoryKey, .fileSizeKey, .fileIdentifierKey])
     kind = .of(file, isDirectory: values?.isDirectory ?? file.hasDirectoryPath)
     archiveSource = kind == .archive ? ArchiveTool.Source(file) : nil
     bytes = values?.fileSize
+    receivedInode = values?.fileIdentifier
   }
 }
 

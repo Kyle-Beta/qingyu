@@ -19,7 +19,9 @@ enum CaptureVision {
   }
 
   private static let slots = DispatchSemaphore(value: 4)
-  static let idleLimit: DispatchTimeInterval = .seconds(12)
+  private static let idleSeconds = 12
+  static let idleLimit: DispatchTimeInterval = .seconds(idleSeconds)
+  static let shelfFirstLimit: DispatchTimeInterval = .seconds(2 * idleSeconds)
   private static let queue: OperationQueue = {
     let queue = OperationQueue()
     queue.maxConcurrentOperationCount = 2
@@ -43,8 +45,21 @@ enum CaptureVision {
     try await perform(priority: priority, timeout: timeout, firstLimit: nil, onSlow: nil, read).value
   }
 
-  // Only the visible, cancellable panel may wait for a cold model. Keep the
-  // same request: cancelling and immediately resubmitting can tie up both workers.
+  // A cold detector can still be running after cancel(). Give a cancellable
+  // shelf read one more interval on the same worker, never a second request.
+  // Search, queueing, file decoding and subsequent strips keep the idle limit.
+  static func runForShelf<Value: Sendable>(
+    timeout: DispatchTimeInterval = idleLimit,
+    firstLimit: DispatchTimeInterval = shelfFirstLimit,
+    onSlow: @escaping @Sendable () -> Void,
+    _ read: @escaping Read<Value>
+  ) async throws -> Value {
+    try await perform(priority: .userInitiated, timeout: timeout, firstLimit: firstLimit,
+                      onSlow: onSlow, read).value
+  }
+
+  // Only the editor can wait the full 45 seconds. Propagate the slow flag
+  // with the value so that a delayed result never starts a translation.
   static func runForPanel<Value: Sendable>(
     timeout: DispatchTimeInterval = idleLimit,
     firstLimit: DispatchTimeInterval = .seconds(45),

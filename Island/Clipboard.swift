@@ -32,12 +32,13 @@ struct ClipGroup: Identifiable, Codable, Equatable {
 
 extension ClipItem {
   enum SpaceAction: Equatable {
-    case preview, suggestion(ClipSuggestion), commands
+    case preview, suggestion(ClipSuggestion), commands, unavailable
   }
 
   func spaceAction(smart: Bool) -> SpaceAction {
     // Finder image cards can still be waiting for their first thumbnail.
     if isPreviewPending || (isImagePreview && canPreview) { return .preview }
+    if filePreviewUnavailable { return .unavailable }
     if smart, let suggestion { return .suggestion(suggestion) }
     return .commands
   }
@@ -97,7 +98,7 @@ final class ClipState: ObservableObject {
   }
   @Published var focusToken = 0
   @Published var selectedID: UUID? {
-    didSet { if selectedID != pendingPreview { pendingPreview = nil } }
+    didSet { if selectedID != pendingPreview?.id { pendingPreview = nil } }
   }
   @Published var enabled = true
   @Published var canPaste = false
@@ -113,12 +114,31 @@ final class ClipState: ObservableObject {
   var collect: ([ClipItem]) -> Void = { _ in }
   var showPreview: (ClipItem) -> Void = { _ in }
   var endPreview: () -> Bool = { false }
-  private var pendingPreview: UUID?
+  private var pendingPreview: (id: UUID, revision: UUID)?
+  // SwiftUI can run a retiring card's task after orderOut, even if the host's
+  // root view has already changed. Authorize only the currently mounted strip.
+  private(set) var historySession: UUID?
+
+  func mountStrip() -> ClipStrip {
+    let session = UUID()
+    historySession = session
+    return ClipStrip(state: self, session: session)
+  }
+
+  func unmountStrip() {
+    historySession = nil
+  }
+
+  func releaseIdleThumbnails() -> Int {
+    guard historySession == nil, pendingPreview == nil else { return 0 }
+    return history.releaseThumbnails()
+  }
 
   func spaceHint(smart: Bool) -> String? {
     guard !searchEditing, let target = spaceTarget else { return nil }
     switch target.spaceAction(smart: smart) {
     case .preview: return "空格  预览图片"
+    case .unavailable: return nil
     case .suggestion(let tip): return "空格  " + tip.title
     case .commands: return smart ? "空格  推荐操作" : "空格  可用操作"
     }
@@ -128,6 +148,9 @@ final class ClipState: ObservableObject {
     switch item.spaceAction(smart: smart) {
     case .preview:
       requestPreview(item)
+    case .unavailable:
+      _ = cancelPreview()
+      feedback = item.detail
     case .suggestion:
       _ = cancelPreview()
       useSuggestion(item)
@@ -140,8 +163,11 @@ final class ClipState: ObservableObject {
   // A short press during the first decode should never type into the search field.
   func requestPreview(_ selection: ClipItem, now: Date = Date()) {
     history.expire(after: lifetime(), now: now)
-    // The menu may have opened before the thumbnail finished.
-    guard let item = filtered.first(where: { $0.id == selection.id }) else { return }
+    // A menu may outlive the thumbnail load or a second copy of a file at
+    // the same URL. Only the thumbnail load preserves the copy revision.
+    guard let item = filtered.first(where: {
+      $0.id == selection.id && $0.searchRevision == selection.searchRevision
+    }) else { return }
     if item.canPreview {
       searchEditing = false
       pendingPreview = nil
@@ -149,7 +175,7 @@ final class ClipState: ObservableObject {
     } else if item.isPreviewPending {
       _ = endPreview()
       selectedID = item.id
-      if pendingPreview == item.id { pendingPreview = nil }
+      if pendingPreview?.id == item.id { pendingPreview = nil }
       else { awaitThumbnail(item) }
     }
   }
@@ -188,8 +214,8 @@ final class ClipState: ObservableObject {
 
   func awaitThumbnail(_ item: ClipItem) {
     guard item.isPreviewPending else { return }
-    pendingPreview = item.id
-    if item.isImagePreview { history.rebuildThumbnails() }
+    pendingPreview = (item.id, item.searchRevision)
+    history.rebuildThumbnail(item.id)
   }
 
   func cancelPreview() -> Bool {
@@ -252,12 +278,14 @@ final class ClipState: ObservableObject {
         self.groups[i].members.formIntersection(active)
       }
       self.reconcileSelection()
-      if let id = self.pendingPreview,
-        let item = items.first(where: { $0.id == id }), !item.isPreviewPending
-      {
+      if let pending = self.pendingPreview {
+        guard let item = items.first(where: { $0.id == pending.id }),
+          item.searchRevision == pending.revision
+        else { self.pendingPreview = nil; return }
+        guard !item.isPreviewPending else { return }
         self.pendingPreview = nil
         if item.isImagePreview && item.canPreview && self.allowsPreview(item)
-          && self.selectedID == id && !self.creating && !self.confirmingClear {
+          && self.selectedID == item.id && !self.creating && !self.confirmingClear {
           self.showPreview(item)
         }
       }
@@ -576,15 +604,8 @@ final class ClipState: ObservableObject {
   }
 }
 
-private struct ClipHost: View {
-  let state: ClipState?
-  var body: some View {
-    if let state { ClipStrip(state: state) }
-  }
-}
-
 private final class ClipWindow: NSPanel {
-  weak var host: NSHostingView<ClipHost>?
+  weak var host: NSHostingView<ClipStrip?>?
   override var canBecomeKey: Bool { true }
   override var canBecomeMain: Bool { false }
   var state: ClipState!
@@ -736,6 +757,11 @@ final class ClipboardController: NSObject, NSWindowDelegate {
     self.board = board
     state = ClipState(ClipHistory(board: board))
     super.init()
+    // Hiding the app can make isVisible false without a key-window callback.
+    // Close the panel before AppKit can queue it for restoration on unhide.
+    NotificationCenter.default.publisher(for: NSApplication.willHideNotification, object: NSApp)
+      .sink { [weak self] _ in self?.dismiss() }
+      .store(in: &subscriptions)
     state.lifetime = { [weak model] in model?.clipLifetime ?? 0 }
     state.pageDuration = { [weak model] in model?.profile.pageDuration ?? 0 }
     state.close = { [weak self] in self?.cancel() }
@@ -923,7 +949,7 @@ final class ClipboardController: NSObject, NSWindowDelegate {
     panel.isRestorable = false
     panel.delegate = self
     let container = NSView(frame: frame)
-    let host = NSHostingView(rootView: ClipHost(state: state))
+    let host = NSHostingView<ClipStrip?>(rootView: state.mountStrip())
     panel.host = host
     host.sizingOptions = []
     container.addGlass(radius: 0)
@@ -953,7 +979,6 @@ final class ClipboardController: NSObject, NSWindowDelegate {
     localEditor = NSApp.keyWindow?.firstResponder as? NSTextView
     state.showNumbers = false
     state.enabled = model.recordClips && (model.pausedUntil ?? .distantPast) <= Date()
-    state.history.rebuildThumbnails()
     state.history.prepareForDisplay(recording: state.enabled, lifetime: model.clipLifetime)
     state.feedback = model.clipBackupError
     if #available(macOS 15.4, *), board.accessBehavior == .alwaysDeny {
@@ -967,9 +992,12 @@ final class ClipboardController: NSObject, NSWindowDelegate {
     state.showGroup()
     let destination = Self.stripFrame(in: screen.frame)
     let size = destination.size
-    if window?.frame.size != size { window = makeWindow(size: size) }
+    if let window, window.frame.size == size {
+      window.host?.rootView = state.mountStrip()
+    } else {
+      window = makeWindow(size: size)
+    }
     guard let window else { return }
-    window.host?.rootView = ClipHost(state: state)
     window.setFrame(destination, display: true)
     NSApp.activate(ignoringOtherApps: true)
     window.makeKeyAndOrderFront(nil)
@@ -1006,12 +1034,13 @@ final class ClipboardController: NSObject, NSWindowDelegate {
   func dismiss() {
     state.pendingLinkPrompt = nil
     _ = state.cancelPreview()
-    guard isVisible else { return }
+    guard state.historySession != nil || isVisible else { return }
+    state.unmountStrip()
     state.discardUndo()
     state.hoveredID = nil
     window?.orderOut(nil)
     // Keep recording copies, but detach the card views and their timelines while hidden.
-    window?.host?.rootView = ClipHost(state: nil)
+    window?.host?.rootView = nil
     origin = nil
     localEditor = nil
     state.query = ""
