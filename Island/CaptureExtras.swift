@@ -458,6 +458,48 @@ private final class ScrollThumbnail: NSView {
   }
 }
 
+enum ScrollCaptureError: Error { case unavailable, changed }
+
+// A filter survives across many samples. A window may disappear, move or stop
+// sharing in the meantime. Never add the exposed background to the mosaic.
+struct ScrollSource: Sendable {
+  let id: CGWindowID
+  let owner: pid_t?
+  let frame: CGRect
+
+  // Only a display composite can contain other windows. A window-only sample
+  // needs just its own record, even if another window is covering it.
+  static func validate(_ source: Self?, composite: CGRect?, windows: [[String: Any]]?) throws {
+    guard let windows else { throw ScrollCaptureError.unavailable }
+    if let source {
+      guard let current = windows.first(where: { $0[kCGWindowNumber as String] as? CGWindowID == source.id }),
+        current[kCGWindowIsOnscreen as String] as? Bool == true,
+        source.owner == nil || current[kCGWindowOwnerPID as String] as? pid_t == source.owner,
+        let info = current[kCGWindowBounds as String] as? [String: Any],
+        CGRect(dictionaryRepresentation: info as CFDictionary) == source.frame
+      else { throw ScrollCaptureError.changed }
+      guard let sharing = current[kCGWindowSharingState as String] as? Int, sharing > 0
+      else { throw ScrollCaptureError.unavailable }
+    } else if composite == nil {
+      throw ScrollCaptureError.changed
+    }
+    if let composite, !CapturePrivacy.visibleBlocks(windows, display: composite).isEmpty {
+      throw ScrollCaptureError.unavailable
+    }
+  }
+
+  static func check(_ source: Self?, composite: CGRect?) async throws {
+    try Task.checkCancellation()
+    let list: CFArray?
+    if let source, composite == nil {
+      list = CGWindowListCopyWindowInfo(.optionIncludingWindow, source.id)
+    } else {
+      list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
+    }
+    try validate(source, composite: composite, windows: list as? [[String: Any]])
+  }
+}
+
 @MainActor final class ScrollSession: NSObject {
   let panel = EditorPanel(
     contentRect: CGRect(x: 0, y: 0, width: 400, height: 44),
@@ -485,7 +527,8 @@ private final class ScrollThumbnail: NSView {
   private var autoNotice: String?
   private var target = CGPoint.zero
   var scrollPoint: CGPoint?
-  var sourceWindow: Int?
+  var sourceWindow: ScrollSource?
+  private var sourceFailure: String?
   private var targetWindow = 0
   private var manuallyPaused = false
   private var distance: Int32 = 0
@@ -497,7 +540,7 @@ private final class ScrollThumbnail: NSView {
     for b in [autoUp, autoDown] {
       let up = b === autoUp
       let selected = up == mosaic.upward
-      b.isEnabled = !finishing && mosaic.width > 0 && (selected || !mosaic.extended)
+      b.isEnabled = !finishing && sourceFailure == nil && mosaic.width > 0 && (selected || !mosaic.extended)
       if selected && autoRunning {
         b.title = "暂停"
       } else if selected && manuallyPaused {
@@ -510,7 +553,9 @@ private final class ScrollThumbnail: NSView {
       b.setAccessibilityLabel(b.title)
       b.imagePosition = .imageLeading
       b.bezelColor = autoRunning && selected ? ButtonTheme.current.nsColor : nil
-      if mosaic.extended && !selected {
+      if let sourceFailure {
+        b.toolTip = sourceFailure
+      } else if mosaic.extended && !selected {
         b.toolTip = "已开始拼接，切换方向请取消后重新开始"
       } else if selected && autoRunning {
         b.toolTip = "暂停自动滚动，保留当前长图"
@@ -528,7 +573,7 @@ private final class ScrollThumbnail: NSView {
     updateButtons()
   }
   @objc private func toggleAuto(_ sender: NSButton) {
-    guard !expanded, !finishing, mosaic.width > 0 else { return }
+    guard !expanded, !finishing, sourceFailure == nil, mosaic.width > 0 else { return }
     let up = sender === autoUp
     guard !mosaic.extended || up == mosaic.upward else { return }
     if autoRunning && up == mosaic.upward {
@@ -634,7 +679,6 @@ private final class ScrollThumbnail: NSView {
     return CGRect(x: (local.minX * scale).rounded(), y: (local.minY * scale).rounded(),
                   width: (local.width * scale).rounded(), height: (local.height * scale).rounded())
   }
-  private enum ScrollCaptureError: Error { case unavailable, changed }
   func startLive(screen: NSScreen, display: SCDisplay, rect: CGRect) {
     let area = SCStreamConfiguration()
     area.sourceRect = CGRect(
@@ -646,7 +690,9 @@ private final class ScrollThumbnail: NSView {
     let globalRect = area.sourceRect.offsetBy(dx: display.frame.minX, dy: display.frame.minY)
     // Some layered windows only render in the display composite. Keep this
     // choice fixed after the first moving frame updates the detection status.
-    let preferWindow = detected
+    let source = sourceWindow
+    let preferWindow = detected && refineEdges
+    let composite = preferWindow ? nil : globalRect
     var windowCrop: CGRect?
     var lastCrop: CGRect?
 
@@ -659,20 +705,11 @@ private final class ScrollThumbnail: NSView {
         let live = try await SCShareableContent.excludingDesktopWindows(
           false, onScreenWindowsOnly: true)
         guard let panel else { throw CancellationError() }
-        // Never substitute the background for a non-shareable source.
-        if let id = self?.sourceWindow,
-          let info = CGWindowListCopyWindowInfo(.optionIncludingWindow, CGWindowID(id))
-            as? [[String: Any]],
-          let sharing = info.first?[kCGWindowSharingState as String] as? Int,
-          sharing == 0
-        {
-          throw ScrollCaptureError.unavailable
-        }
         // Keep overlays and unrelated windows out of automatically detected captures.
-        if preferWindow, let self, self.refineEdges, let id = self.sourceWindow,
-          let window = live.windows.first(where: { Int($0.windowID) == id }),
-          window.frame.contains(globalRect)
-        {
+        if preferWindow {
+          guard let source, let window = live.windows.first(where: { $0.windowID == source.id }),
+            window.frame == source.frame, window.frame.contains(globalRect)
+          else { throw ScrollCaptureError.changed }
           // A desktop-independent capture can ignore sourceRect and scale from
           // the window origin. Request unscaled content and crop in pixel space.
           let factor = screen.backingScaleFactor
@@ -694,7 +731,10 @@ private final class ScrollThumbnail: NSView {
           filter = SCContentFilter(display: display, excludingWindows: excluded)
         }
       }
+      try await ScrollSource.check(source, composite: composite)
+      try Task.checkCancellation()
       let frame = try await SCScreenshotManager.captureImage(contentFilter: filter!, configuration: area)
+      try await ScrollSource.check(source, composite: composite)
       guard let windowCrop else { return frame }
       guard windowCrop.maxX <= CGFloat(frame.width), windowCrop.maxY <= CGFloat(frame.height),
         let selected = frame.cropping(to: windowCrop)
@@ -712,7 +752,7 @@ private final class ScrollThumbnail: NSView {
       target = CGPoint(x: screen.frame.minX + scrollPoint.x, y: screen.frame.minY + scrollPoint.y)
     }
     distance = Int32(min(240, max(12, rect.height * 0.32)))
-    targetWindow = sourceWindow ?? NSWindow.windowNumber(at: target, belowWindowWithWindowNumber: 0)
+    targetWindow = sourceWindow.map { Int($0.id) } ?? NSWindow.windowNumber(at: target, belowWindowWithWindowNumber: 0)
     let width: CGFloat = 268
     let height = min(f.height, max(392, min(540, r.height)))
     let top = min(f.maxY, max(f.minY + height, r.maxY))
@@ -904,15 +944,26 @@ private final class ScrollThumbnail: NSView {
           }
         } catch {
           guard !Task.isCancelled else { return }
-          self?.pause()
-          self?.updateStatusIcon(warning: true)
+          guard let self else { return }
           switch error {
-          case ScrollCaptureError.unavailable: self?.label.stringValue = "此窗口不允许截取，请更换窗口"
-          case ScrollCaptureError.changed: self?.label.stringValue = "窗口尺寸已变化，请重新框选"
-          default: self?.label.stringValue = "读取失败，请检查录屏权限"
+          case ScrollCaptureError.unavailable: self.sourceFailure = "此窗口不允许截取，请更换窗口"
+          case ScrollCaptureError.changed: self.sourceFailure = "窗口已变化，请重新框选"
+          default: break
           }
-          if let self, self.finishing {
+          if self.sourceFailure != nil {
+            self.manuallyPaused = false
+            if !self.expanded { self.zoomButton.toolTip = "放大预览" }
+          }
+          self.pause()
+          self.updateStatusIcon(warning: true)
+          self.label.stringValue = self.sourceFailure ?? "读取失败，请检查录屏权限"
+          self.label.toolTip = self.label.stringValue
+          if self.finishing {
             self.complete(self.mosaic)
+            return
+          }
+          if self.sourceFailure != nil {
+            self.task = nil
             return
           }
         }
@@ -923,7 +974,7 @@ private final class ScrollThumbnail: NSView {
   private func updateStatusIcon(warning: Bool) {
     let symbol: String
     let color: NSColor
-    if expanded {
+    if expanded && sourceFailure == nil {
       symbol = "magnifyingglass"
       color = .secondaryLabelColor
     } else if warning {
@@ -969,7 +1020,7 @@ private final class ScrollThumbnail: NSView {
       accessibilityDescription: nil)
     zoomButton.setAccessibilityLabel(zoomButton.title)
     zoomButton.imagePosition = .imageLeading
-    zoomButton.toolTip = expanded ? "返回小窗  Esc" : "放大预览并暂停滚动"
+    zoomButton.toolTip = expanded ? "返回小窗  Esc" : (sourceFailure == nil ? "放大预览并暂停滚动" : "放大预览")
     let statusY: CGFloat = small ? 17 : expanded ? 23 : 94
     statusIcon.frame = CGRect(x: left, y: statusY, width: 16, height: 18)
     let actionsWidth: CGFloat = small ? 141 : expanded ? 192 : 0
@@ -992,7 +1043,7 @@ private final class ScrollThumbnail: NSView {
       let bottom: CGFloat = expanded ? 62 : 124
       preview.frame = CGRect(x: 14, y: bottom, width: w - 28, height: h - bottom - 60)
     }
-    updateStatusIcon(warning: false)
+    updateStatusIcon(warning: sourceFailure != nil)
     layoutImage()
   }
   private func layoutImage() {
@@ -1026,8 +1077,12 @@ private final class ScrollThumbnail: NSView {
     expanded.toggle()
     missedFrames = 0
     label.textColor = .secondaryLabelColor
-    label.stringValue =
-      expanded ? "已暂停 · 滚动查看细节，返回继续截图" : (autoNotice ?? "在选区内向" + direction + "滚动")
+    if let sourceFailure {
+      label.stringValue = sourceFailure + (expanded && mosaic.extended ? " · 可完成已有截图" : "")
+    } else {
+      label.stringValue =
+        expanded ? "已暂停 · 滚动查看细节，返回继续截图" : (autoNotice ?? "在选区内向" + direction + "滚动")
+    }
     label.toolTip = label.stringValue
     layoutControls()
   }

@@ -2,6 +2,16 @@ import AVFoundation
 import ScreenCaptureKit
 import SwiftUI
 
+// Recording delegates and stream completions can arrive in either order.
+// Keep the two asynchronous controls injectable for offline lifecycle tests.
+protocol RecordingStream: AnyObject {
+  func startCapture(completionHandler: (@Sendable (Error?) -> Void)?)
+  func stopCapture(completionHandler: (@Sendable (Error?) -> Void)?)
+  func removeRecordingOutput(_ recordingOutput: SCRecordingOutput) throws
+}
+
+extension SCStream: RecordingStream {}
+
 @MainActor
 final class ScreenRecorder: NSObject, ObservableObject, SCRecordingOutputDelegate, SCStreamDelegate {
   enum Mode: String, CaseIterable {
@@ -13,11 +23,15 @@ final class ScreenRecorder: NSObject, ObservableObject, SCRecordingOutputDelegat
   enum Phase { case idle, configuring, starting, recording, saving }
   @Published private(set) var phase: Phase = .idle
   private weak var model: Model?
-  private var stream: SCStream?
+  private var stream: RecordingStream?
+  private var stopConfirmed = false
   private var output: SCRecordingOutput?
   private var target: URL?
   private var indicator: NSStatusItem?
+  private var stopWarning: String?
   private var options: RecordingOptionsPanel?
+  private var timeout: Duration = .seconds(15)
+  private var deadline: Task<Void, Never>? { didSet { oldValue?.cancel() } }
 
   static func dimensions(_ size: CGSize) -> (width: Int, height: Int) {
     // Fit H.264's frame limits while preserving the display aspect ratio.
@@ -26,11 +40,12 @@ final class ScreenRecorder: NSObject, ObservableObject, SCRecordingOutputDelegat
   }
 
   enum OutputError: LocalizedError {
-    case directory, filename, unreadable, invalidRegion
+    case directory, filename, unreadable, invalidRegion, missingExclusion
 
     var errorDescription: String? {
       switch self {
       case .invalidRegion: return "录屏范围无效，请重新选择。"
+      case .missingExclusion: return "无法排除轻屿窗口，请重新选择录屏范围。"
       case .directory: return "录屏导出目录不可写，请在设置中重新选择。"
       case .filename: return "无法生成录屏文件名，请重试。"
       case .unreadable: return "录屏文件不完整，未加入暂存。请检查保存目录。"
@@ -40,8 +55,8 @@ final class ScreenRecorder: NSObject, ObservableObject, SCRecordingOutputDelegat
 
   // A localized date display may contain "/" (e.g. zh_CN on macOS), which
   // appendingPathComponent interprets as directories instead of one filename.
-  static func outputURL(in folder: URL, date: Date = .now,
-                        id: UUID = UUID()) throws -> URL {
+  nonisolated static func outputURL(in folder: URL, date: Date = .now,
+                                    id: UUID = UUID()) throws -> URL {
     let formatter = DateFormatter()
     formatter.locale = Locale(identifier: "en_US_POSIX")
     formatter.calendar = Calendar(identifier: .gregorian)
@@ -59,7 +74,7 @@ final class ScreenRecorder: NSObject, ObservableObject, SCRecordingOutputDelegat
     return file
   }
 
-  static func validateRecording(_ file: URL) async throws {
+  nonisolated static func validateRecording(_ file: URL) async throws {
     let values = try file.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
     guard values.isRegularFile == true, (values.fileSize ?? 0) > 0 else {
       throw OutputError.unreadable
@@ -76,12 +91,26 @@ final class ScreenRecorder: NSObject, ObservableObject, SCRecordingOutputDelegat
       !model.renaming && model.archiveScreen == nil && model.outcome == nil
   }
 
+  // The setup panel has just been hidden. If the on-screen query omitted
+  // this process, consult its own list before creating an exclusion filter.
+  static func excludedApplication(
+    in applications: [SCRunningApplication],
+    fallback: () async throws -> [SCRunningApplication] = { try await SCShareableContent.currentProcess.applications }
+  ) async throws -> SCRunningApplication {
+    let pid = ProcessInfo.processInfo.processIdentifier
+    if let own = applications.first(where: { $0.processID == pid }) { return own }
+    guard let own = try await fallback().first(where: { $0.processID == pid }) else {
+      throw OutputError.missingExclusion
+    }
+    return own
+  }
+
   // The first click only opens the controls. ScreenCaptureKit/permissions are
   // untouched until the user confirms a recording mode and audio setting.
   func configure(_ model: Model) {
     configure(model) { [weak self, weak model] choice in
       guard let self, let model else { return }
-      self.start(model, mode: choice.mode, audio: choice.audio)
+      self.start(model, mode: choice.mode, audio: choice.audio, displayID: choice.displayID)
     }
   }
 
@@ -122,20 +151,22 @@ final class ScreenRecorder: NSObject, ObservableObject, SCRecordingOutputDelegat
   }
   #endif
 
-  func start(_ model: Model, mode: Mode = .display, audio: Bool) {
+  private func start(_ model: Model, mode: Mode, audio: Bool, displayID: CGDirectDisplayID?) {
     guard phase == .idle else { return }
     guard Self.canImport(model) else {
       model.present()
       model.error = "请先完成当前操作并返回暂存，再开始录屏。"
       return
     }
-    guard let screen = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }),
-      let id = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? UInt32
-    else { model.present(); model.error = "找不到要录制的显示器。"; return }
+    guard mode != .display || RecordingOptionsPanel.isAvailable(displayID) else {
+      model.present()
+      model.error = "显示器已断开，请重新选择录屏范围。"
+      return
+    }
     phase = .starting
     self.model = model
     guard CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess() else {
-      finish(error: "请在系统设置 → 隐私与安全性 → 屏幕与系统录音中允许 Islet 后重试。")
+      finish(error: "请在系统设置 → 隐私与安全性 → 屏幕与系统录音中允许轻屿后重试。")
       return
     }
     let folder = model.outputRoot
@@ -146,6 +177,7 @@ final class ScreenRecorder: NSObject, ObservableObject, SCRecordingOutputDelegat
       do {
         let config = SCStreamConfiguration()
         let filter: SCContentFilter
+        var sourceDisplay = displayID
         if mode == .window {
           model.isChoosing = true
           defer { model.isChoosing = false }
@@ -172,13 +204,16 @@ final class ScreenRecorder: NSObject, ObservableObject, SCRecordingOutputDelegat
               return
             }
           }
-          let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-          guard let display = content.displays.first(where: { $0.displayID == (region?.displayID ?? id) }) else {
+          if let region { sourceDisplay = region.displayID }
+          guard let (content, ownApp) = try await prepare({
+            let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+            return (content, try await Self.excludedApplication(in: content.applications))
+          }) else { return }
+          guard let display = content.displays.first(where: { $0.displayID == sourceDisplay }) else {
             finish(error: "录屏失败，显示器已断开。")
             return
           }
-          let ownApps = content.applications.filter { $0.processID == ProcessInfo.processInfo.processIdentifier }
-          filter = SCContentFilter(display: display, excludingApplications: ownApps, exceptingWindows: [])
+          filter = SCContentFilter(display: display, excludingApplications: [ownApp], exceptingWindows: [])
           if let region {
             guard region.bounds.size == filter.contentRect.size else {
               finish(error: "显示器尺寸已变化，请重新框选。")
@@ -187,15 +222,35 @@ final class ScreenRecorder: NSObject, ObservableObject, SCRecordingOutputDelegat
             config.sourceRect = region.rect
           }
         }
-        try await beginCapture(filter: filter, config: config, folder: folder, mode: mode, audio: audio)
+        try await beginCapture(filter: filter, config: config, folder: folder, mode: mode, audio: audio,
+                               sourceDisplay: sourceDisplay)
       } catch { finish(error: "录屏启动失败，" + error.localizedDescription) }
     }
   }
 
+  // A late display query or a slow export volume must never start a recording
+  // after the user has already been told it failed. Pickers have no deadline.
+  private func prepare<T>(_ operation: () async throws -> T) async throws -> T? {
+    let request = watch("录屏启动超时，请重试。")
+    do {
+      let result = try await operation()
+      guard deadline == request else { return nil }
+      deadline = nil
+      return result
+    } catch {
+      guard deadline == request else { return nil }
+      deadline = nil
+      throw error
+    }
+  }
+
   private func beginCapture(filter: SCContentFilter, config: SCStreamConfiguration, folder: URL,
-                            mode: Mode, audio: Bool) async throws {
+                            mode: Mode, audio: Bool, sourceDisplay: CGDirectDisplayID? = nil) async throws {
     let pixels = CGFloat(filter.pointPixelScale)
     let area = mode == .region ? config.sourceRect : filter.contentRect
+    if mode == .region, !RecordingRegionPicker.valid(area, in: CGRect(origin: .zero, size: filter.contentRect.size)) {
+      throw OutputError.invalidRegion
+    }
     guard pixels.isFinite, pixels > 0, area.width.isFinite, area.height.isFinite,
           area.width > 0, area.height > 0 else {
       throw OutputError.invalidRegion
@@ -211,7 +266,12 @@ final class ScreenRecorder: NSObject, ObservableObject, SCRecordingOutputDelegat
     config.capturesAudio = audio
     config.excludesCurrentProcessAudio = true
     config.captureMicrophone = false
-    let url = try Self.outputURL(in: folder)
+    guard let url = try await prepare({
+      try await Task.detached(priority: .userInitiated) { try Self.outputURL(in: folder) }.value
+    }) else { return }
+    if let sourceDisplay, !RecordingOptionsPanel.isAvailable(
+      sourceDisplay, matching: mode == .region ? filter.contentRect.size : nil
+    ) { throw OutputError.invalidRegion }
     let file = SCRecordingOutputConfiguration()
     file.outputURL = url
     file.outputFileType = .mp4
@@ -219,22 +279,36 @@ final class ScreenRecorder: NSObject, ObservableObject, SCRecordingOutputDelegat
     let recording = SCRecordingOutput(configuration: file, delegate: self)
     let capture = SCStream(filter: filter, configuration: config, delegate: self)
     try capture.addRecordingOutput(recording)
+    startCapture(capture, recording: recording, url: url)
+  }
+
+  private func startCapture(_ capture: RecordingStream, recording: SCRecordingOutput, url: URL) {
     target = url
     stream = capture
+    stopConfirmed = false
     output = recording
-    do {
-      try await capture.startCapture()
-      if stream === capture, phase == .starting {
-        await waitForOutput(capture, during: .starting, failure: "录屏启动超时，请重试。")
+    watch("录屏启动超时，请重试。")
+    capture.startCapture { [weak self, weak capture] error in
+      Task { @MainActor in
+        guard let capture else { return }
+        guard let self, self.stream === capture, !self.stopConfirmed else {
+          // A previously timed-out start may have taken effect after stopCapture.
+          if error == nil { capture.stopCapture(completionHandler: nil) }
+          return
+        }
+        // A delayed startup failure is also terminal while the user retries
+        // a stop after an unconfirmed start timed out.
+        if let error {
+          self.stopConfirmed = true
+          self.finish(error: "录屏启动失败，" + error.localizedDescription)
+        }
       }
-    }
-    catch {
-      guard stream === capture else { return }
-      throw error
     }
   }
 
   #if INTEGRATION
+  var stopIndicatorEnabled: Bool { indicator?.button?.isEnabled == true }
+
   // The smoke harness uses the exact production setup, recording callbacks,
   // stop, MP4 validation and shelf delivery with a fixture-only filter.
   func startFixture(_ model: Model, filter: SCContentFilter, folder: URL,
@@ -251,42 +325,78 @@ final class ScreenRecorder: NSObject, ObservableObject, SCRecordingOutputDelegat
       } catch { finish(error: "录屏启动失败，" + error.localizedDescription) }
     }
   }
+
+  func startFixture(_ model: Model, stream: RecordingStream, timeout: Duration,
+                    resolveURL: () async throws -> URL) async throws -> SCRecordingOutput? {
+    precondition(phase == .idle)
+    phase = .starting
+    self.timeout = timeout
+    self.model = model
+    guard let url = try await prepare(resolveURL) else { return nil }
+    let file = SCRecordingOutputConfiguration()
+    file.outputURL = url
+    let recording = SCRecordingOutput(configuration: file, delegate: self)
+    startCapture(stream, recording: recording, url: url)
+    return recording
+  }
   #endif
 
   nonisolated func recordingOutputDidStartRecording(_ recordingOutput: SCRecordingOutput) {
     Task { @MainActor in
       guard output === recordingOutput, phase == .starting else { return }
-      phase = .recording
-      let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-      item.button?.image = NSImage(systemSymbolName: "stop.circle.fill", accessibilityDescription: "停止录屏")
-      item.button?.contentTintColor = .systemRed
-      item.button?.toolTip = "正在录屏 · 点击停止并保存"
-      item.button?.target = self
-      item.button?.action = #selector(stop)
-      indicator = item
+      showStop()
     }
+  }
+
+  private func showStop(warning: String? = nil) {
+    deadline = nil
+    phase = .recording
+    let item = indicator ?? NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+    item.button?.image = NSImage(systemSymbolName: "stop.circle.fill", accessibilityDescription: "停止录屏")
+    item.button?.contentTintColor = .systemRed
+    item.button?.toolTip = warning == nil ? "正在录屏 · 点击停止并保存" : "录屏可能仍在进行 · 点击重试停止"
+    item.button?.isEnabled = true
+    item.button?.target = self
+    item.button?.action = #selector(stop)
+    indicator = item
+    if let warning {
+      stopWarning = warning
+      model?.present()
+      model?.error = warning
+    }
+  }
+
+  private func clearStopWarning() {
+    if let stopWarning, model?.error == stopWarning { model?.error = "" }
+    stopWarning = nil
   }
 
   @objc func stop() {
     guard phase == .recording, let capture = stream else { return }
+    requestStop(capture, request: waitForSave())
+  }
+
+  @discardableResult
+  private func waitForSave(_ failure: String = "录屏保存超时，请检查保存目录。") -> Task<Void, Never> {
+    if stopConfirmed { clearStopWarning() }
     phase = .saving
     indicator?.button?.isEnabled = false
     indicator?.button?.toolTip = "正在保存录屏"
-    Task {
-      do {
-        try await capture.stopCapture()
-        if stream === capture {
-          await waitForOutput(capture, during: .saving, failure: "录屏保存超时，请检查保存目录。")
+    return watch(failure)
+  }
+
+  private func requestStop(_ capture: RecordingStream, request: Task<Void, Never>?) {
+    capture.stopCapture { [weak self, weak capture] error in
+      Task { @MainActor in
+        guard let self, let capture, self.stream === capture, !self.stopConfirmed else { return }
+        if let error {
+          guard let request, self.deadline == request else { return }
+          self.showStop(warning: "停止录屏失败，请重试。" + error.localizedDescription)
+        } else {
+          // A delayed success from an earlier stop still ends this stream.
+          self.stopConfirmed = true
+          self.waitForSave()
         }
-      }
-      catch {
-        guard stream === capture else { return }
-        guard phase == .saving else { return }
-        phase = .recording
-        indicator?.button?.isEnabled = true
-        indicator?.button?.toolTip = "点击重试停止录屏"
-        model?.present()
-        model?.error = "停止录屏失败，请重试。" + error.localizedDescription
       }
     }
   }
@@ -294,16 +404,17 @@ final class ScreenRecorder: NSObject, ObservableObject, SCRecordingOutputDelegat
   // stopCapture may return before the MP4 has been finalized.
   nonisolated func recordingOutputDidFinishRecording(_ recordingOutput: SCRecordingOutput) {
     Task { @MainActor in
-      guard output === recordingOutput, let file = target else { return }
+      guard output === recordingOutput, let file = target, let finishedStream = stream else { return }
+      clearStopWarning()
       let stopped = phase == .saving
       phase = .saving
       // As soon as the output is finalized, retire the stream identity so an
       // old stop/error callback cannot finish or overwrite a new session.
-      let finishedStream = stream
       stream = nil
-      if !stopped, let finishedStream { Task { try? await finishedStream.stopCapture() } }
+      if !stopped { finishedStream.stopCapture(completionHandler: nil) }
       indicator?.button?.isEnabled = false
       indicator?.button?.toolTip = "正在验证录屏文件"
+      watch("录屏文件验证超时，请检查保存目录。")
       do {
         try await Self.validateRecording(file)
         guard output === recordingOutput else { return }
@@ -317,32 +428,54 @@ final class ScreenRecorder: NSObject, ObservableObject, SCRecordingOutputDelegat
 
   nonisolated func recordingOutput(_ recordingOutput: SCRecordingOutput, didFailWithError error: Error) {
     Task { @MainActor in
-      guard output === recordingOutput else { return }
+      guard output === recordingOutput, stream != nil else { return }
+      if !stopConfirmed { stream?.stopCapture(completionHandler: nil) }
+      stream = nil
       finish(error: "录屏失败，" + error.localizedDescription)
     }
   }
 
   nonisolated func stream(_ stream: SCStream, didStopWithError error: Error) {
-    Task { @MainActor in
-      guard self.stream === stream else { return }
-      // A system stop can still deliver a valid recording through the output delegate.
-      phase = .saving
-      indicator?.button?.isEnabled = false
-      indicator?.button?.toolTip = "正在保存录屏"
-      await waitForOutput(stream, during: .saving, failure: "录屏中断，请检查保存目录。" + error.localizedDescription)
-    }
+    Task { @MainActor in streamStopped(stream, error: error) }
   }
 
-  private func waitForOutput(_ capture: SCStream, during expected: Phase, failure: String) async {
-    try? await Task.sleep(for: .seconds(15))
-    guard stream === capture, phase == expected else { return }
-    finish(error: failure)
+  func streamStopped(_ capture: RecordingStream, error: Error) {
+    guard stream === capture, !stopConfirmed else { return }
+    // A system stop can still deliver a valid recording through the output delegate.
+    stopConfirmed = true
+    waitForSave("录屏中断，请检查保存目录。" + error.localizedDescription)
+  }
+
+  // Arm before calling ScreenCaptureKit. Its completion itself may never arrive.
+  // Replacing a deadline cancels the old task and invalidates its callbacks.
+  @discardableResult
+  private func watch(_ failure: String) -> Task<Void, Never> {
+    let task = Task { [weak self, timeout] in
+      do { try await Task.sleep(for: timeout) } catch { return }
+      guard !Task.isCancelled else { return }
+      self?.finish(error: failure)
+    }
+    deadline = task
+    return task
   }
 
   private func finish(error: String?) {
+    deadline = nil
+    if error != nil, !stopConfirmed, let stream, let output {
+      do {
+        try stream.removeRecordingOutput(output)
+      } catch {
+        // A timed-out start or stop can still be writing. Keep the controls
+        // live even if the recovery stop itself also fails or never returns.
+        showStop(warning: "无法确认录屏已停止，可能仍在录制。请点击红色停止按钮重试。")
+        requestStop(stream, request: nil)
+        return
+      }
+      stream.stopCapture(completionHandler: nil)
+    }
     if let indicator { NSStatusBar.system.removeStatusItem(indicator) }
     indicator = nil
-    if error != nil { stream?.stopCapture(completionHandler: nil) }
+    clearStopWarning()
     stream = nil
     output = nil
     let file = target
@@ -389,8 +522,8 @@ struct RecordingButton: View {
           ProgressView().controlSize(.small)
         }
       }.buttonStyle(.plain).frame(width: 28, height: 28)
-        .disabled(recorder.phase != .recording).help("停止录屏并保存")
-        .accessibilityLabel("停止录屏并保存")
+        .disabled(recorder.phase != .recording).help(StatusAction.recording.title(recorder.phase))
+        .accessibilityLabel(StatusAction.recording.title(recorder.phase))
     }
   }
 }

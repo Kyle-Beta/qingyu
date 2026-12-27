@@ -1,6 +1,15 @@
 import AppKit
 
-private final class TestPanel: NSPanel { override var canBecomeKey: Bool { true } }
+private final class TestPanel: NSPanel {
+  override var canBecomeKey: Bool { true }
+
+  func showForInput() {
+    alphaValue = 0
+    ignoresMouseEvents = true
+    order(.below, relativeTo: 0)
+    precondition(isVisible)
+  }
+}
 
 @main
 struct CaptureEditorTests {
@@ -162,6 +171,8 @@ struct CaptureEditorTests {
   @MainActor private static func checkLongOCRPanel(_ image: CGImage, excluding masks: CaptureRedactions) {
     let panel = TestPanel(contentRect: CGRect(x: 0, y: 0, width: 520, height: 520),
       styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+    panel.showForInput()
+    defer { panel.orderOut(nil) }
     let host = panel.contentView!
     let board = NSPasteboard.withUniqueName()
     let oldProvider = CaptureOCRView.translationProvider
@@ -234,6 +245,7 @@ struct CaptureEditorTests {
     while (dialog.isReading || dialog.isTranslating) && Date() < deadline {
       if dialog.isReading {
         precondition(dialog.recognizedText.isEmpty && calls == 0)
+        precondition(editors(dialog).allSatisfy { $0.inputContext == nil })
         if !snapshotted && dialog.subviews.compactMap({ $0 as? NSProgressIndicator })
           .contains(where: { !$0.isIndeterminate && $0.doubleValue > 0 }) {
           snapshot(dialog, "OCRProgress")
@@ -255,7 +267,25 @@ struct CaptureEditorTests {
     precondition(editor.selectedRange() == NSRange(location: "🌊\n中文\n".utf16.count, length: overflow.utf16.count))
     precondition(dialog.subviews.compactMap { $0 as? NSTextField }.contains { $0.stringValue.hasPrefix("第 3 行译文过长") })
     snapshot(dialog, "TranslationOverflow")
+    precondition(editor.inputContext != nil && editor.writingToolsBehavior == .none)
+    editor.selectAll(nil)
+    editor.insertText("", replacementRange: editor.selectedRange())
+    editor.breakUndoCoalescing()
+    precondition(dialog.translatedText.isEmpty && editor.inputContext != nil)
+    editor.setMarkedText("pin", selectedRange: NSRange(location: 3, length: 0),
+                         replacementRange: NSRange(location: 0, length: 0))
+    precondition(editor.hasMarkedText())
+    editor.insertText("拼音", replacementRange: NSRange(location: NSNotFound, length: 0))
+    precondition(!editor.hasMarkedText() && dialog.translatedText == "拼音")
+    precondition(editor.undoManager?.canUndo == true && calls == 1)
+    editor.breakUndoCoalescing()
+    editor.undoManager?.undo()
+    precondition(dialog.translatedText != "拼音" && editor.undoManager?.canRedo == true)
+    editor.undoManager?.redo()
+    precondition(dialog.translatedText == "拼音" && calls == 1)
     dialog.dismiss()
+    precondition(editor.inputContext == nil && editor.string.isEmpty && editor.undoManager?.canUndo == false)
+    print("PASS · OCR defers input until complete, supports Chinese composition after clearing and drops undo on close")
     print("PASS · segmented OCR progress, cancellation without partial results and Unicode overflow selection")
   }
 
@@ -383,6 +413,8 @@ struct CaptureEditorTests {
       defer: false)
     let canvas = CaptureCanvas(frame: bounds)
     panel.contentView = canvas
+    panel.showForInput()
+    defer { panel.orderOut(nil) }
     var sent: [String]?
     var holdAnswer = false
     var failAnswer = false
@@ -427,14 +459,18 @@ struct CaptureEditorTests {
     }
     canvas.source = page(bounds.size, offset: .zero)
     canvas.recent = [page(CGSize(width: 800, height: 320), offset: CGPoint(x: 100, y: 120))]
-    func mouse(_ x: Int, _ y: Int, to end: CGPoint? = nil) {
+    func mouse(_ x: Int, _ y: Int, to end: CGPoint? = nil, duringDrag: (() -> Void)? = nil) {
       let start = CGPoint(x: x, y: y)
-      for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+      let types: [NSEvent.EventType] = duringDrag == nil
+        ? [.leftMouseDown, .leftMouseUp] : [.leftMouseDown, .leftMouseDragged, .leftMouseUp]
+      for type in types {
         let event = NSEvent.mouseEvent(
           with: type, location: type == .leftMouseDown ? start : end ?? start,
           modifierFlags: [], timestamp: 1, windowNumber: panel.windowNumber, context: nil,
           eventNumber: 0, clickCount: 1, pressure: 1)!
-        if type == .leftMouseDown { canvas.mouseDown(with: event) } else { canvas.mouseUp(with: event) }
+        if type == .leftMouseDown { canvas.mouseDown(with: event) }
+        else if type == .leftMouseDragged { canvas.mouseDragged(with: event); duringDrag?() }
+        else { canvas.mouseUp(with: event) }
       }
     }
     func key(_ code: UInt16, _ text: String = "", _ flags: NSEvent.ModifierFlags = []) {
@@ -548,13 +584,25 @@ struct CaptureEditorTests {
     canvas.startScroll = nil
     print("PASS · L follows the pointer, menu preserves the click, and a missed hit cannot switch panes")
     print("PASS · grouped screenshot tools, dismissal without editing and long capture routing")
+    // Create a real button-2 event without posting it or touching the system pasteboard.
+    let middle = NSEvent(cgEvent: CGEvent(mouseEventSource: nil, mouseType: .otherMouseDown,
+      mouseCursorPosition: CGPoint(x: 500, y: NSScreen.screens[0].frame.maxY - 275),
+      mouseButton: .center)!)!
+    precondition(middle.buttonNumber == 2)
     for replay in [false, true] {
       canvas.clearSelection()
       if replay { key(43, ",") } else { mouse(100, 440, to: CGPoint(x: 900, y: 120)) }
       mouse(490, 95)
       click(.tools)
       key(53)
-      mouse(160, 230, to: CGPoint(x: 840, y: 320))
+      result = nil
+      mouse(160, 230, to: CGPoint(x: 840, y: 320)) {
+        canvas.otherMouseDown(with: middle)
+        precondition(result == nil, "An unfinished cover cannot be pinned")
+      }
+      canvas.otherMouseDown(with: middle)
+      guard case .finish(let pin, .pin) = result else { fatalError("Missing completed pin") }
+      precondition(CaptureRedactions.of(pin).savedBoxes.count == 1)
       let filled = pixels()
       mouse(618, 95)
       // A narrow mosaic leaves legible letters. Exclude the entire intersecting OCR line.
@@ -562,6 +610,8 @@ struct CaptureEditorTests {
       mouse(618, 95)
       let both = pixels()
       precondition(both != filled)
+      if replay { key(43, ",") } else { key(47, ".") }
+      precondition(pixels() == both, "Navigating past the history boundary must preserve marks")
       guard case .finish(let output, .copy) = result,
         let image = output.cgImage(forProposedRect: nil, context: nil, hints: nil)
       else { fatalError("Missing export") }
@@ -638,12 +688,14 @@ struct CaptureEditorTests {
         button("重新翻译", in: ocr).performClick(nil)
         waitFor { pending != nil }
         precondition(sent == ["Edited notice now"])
+        precondition(source.inputContext != nil && translated.inputContext == nil)
         source.insertText("!", replacementRange: NSRange(location: 17, length: 0))
         pending!.resume(returning: ["过期结果"])
         pending = nil
         holdAnswer = false
         RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
         precondition(!ocr.isTranslating && ocr.translatedText == "新通知" && !apply.isEnabled)
+        precondition(translated.inputContext != nil && panel.firstResponder === source)
         failAnswer = true
         button("重新翻译", in: ocr).performClick(nil)
         waitFor { !ocr.isTranslating }
@@ -733,6 +785,7 @@ struct CaptureEditorTests {
         print("PASS · flattened recent screenshots preserve intersecting OCR exclusions")
       }
     }
+    print("PASS · middle click waits for committed covers and history boundaries preserve OCR exclusions")
     let available = CaptureOCRView.translationProvider
     CaptureOCRView.translationProvider = { nil }
     let offline = CaptureCanvas(frame: bounds)
@@ -759,6 +812,31 @@ struct CaptureEditorTests {
     offlineClick(.tools)
     offlineClick(.translate)
     precondition(offline.toolsOpen)
+    var connected = false
+    CaptureOCRView.translationProvider = { connected ? available() : nil }
+    connected = true
+    CaptureOCRView.translationAvailabilityChanged()
+    waitFor { offline.translationAvailable }
+    func offlineKey(_ code: UInt16) {
+      offline.keyDown(with: NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+        timestamp: 1, windowNumber: panel.windowNumber, context: nil, characters: "",
+        charactersIgnoringModifiers: "", isARepeat: false, keyCode: code)!)
+    }
+    offlineKey(125)
+    offlineKey(125)
+    connected = false
+    CaptureOCRView.translationAvailabilityChanged()
+    waitFor { !offline.translationAvailable }
+    connected = true
+    CaptureOCRView.translationAvailabilityChanged()
+    waitFor { offline.translationAvailable }
+    offlineKey(36)
+    precondition(!offline.toolsOpen && CaptureOCRView.current(in: offline) == nil,
+                 "A stale keyboard selection must never start translation after reconnecting")
+    connected = false
+    offlineClick(.tools)
+    precondition(!offline.translationAvailable)
+    print("PASS · open capture tools track translation availability and clear stale keyboard focus")
     let shortcut = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [.command, .shift],
       timestamp: 1, windowNumber: panel.windowNumber, context: nil, characters: "O",
       charactersIgnoringModifiers: "O", isARepeat: false, keyCode: 31)!
@@ -767,8 +845,6 @@ struct CaptureEditorTests {
     precondition(!offline.toolsOpen && reading.isReading)
     offline.clearSelection()
     precondition(!reading.isReading && reading.recognizedText.isEmpty && reading.superview == nil)
-    var connected = false
-    CaptureOCRView.translationProvider = { connected ? available() : nil }
     offline.editPin(canvas.recent[0], in: CGRect(x: 40, y: 25, width: 800, height: 320))
     precondition(offline.performKeyEquivalent(with: shortcut))
     let reconnect = CaptureOCRView.current(in: offline)!
@@ -911,22 +987,55 @@ struct CaptureEditorTests {
       let ready = Date(timeIntervalSinceNow: 3)
       while canvas.longPreview == nil && Date() < ready { try! await Task.sleep(for: .milliseconds(5)) }
       canvas.cacheDisplay(in: bounds, to: display)
+      let layer = canvas.translationPreview!
+      precondition(layer.height < h)
       while canvas.blurPreviews.count < 2 && Date() < ready { try! await Task.sleep(for: .milliseconds(5)) }
       let previews = canvas.blurPreviews
       precondition(previews.count == 2 && previews.values.allSatisfy { $0.representations[0].pixelsHigh < h })
       canvas.cacheDisplay(in: bounds, to: display)
       precondition(original.draws == sourceDraws, "Screen erasers and mosaics must use the same reduced preview")
       precondition(previews.allSatisfy { canvas.blurPreviews[$0.key] === $0.value })
+      precondition(canvas.translationPreview === layer)
+      compare(try! await prepare(), expected)
+      click(.copy)
+      compare(exported!.cgImage(forProposedRect: nil, context: nil, hints: nil)!, expected)
       CaptureRedactions.excludeAll.attach(to: original)
       let changed = try? await prepare()
       precondition(changed == nil, "A previous job must not ignore newly inherited exclusions")
       let updated = canvas.ocrSelection()!.prepare!
       click(.undo)
+      precondition(canvas.translationPreview == nil)
+      canvas.cacheDisplay(in: bounds, to: display)
+      precondition(canvas.translationPreview == nil)
       let obsolete = try? await updated()
       precondition(obsolete == nil, "A changed mark must invalidate pending composition")
+      click(.redo)
+      canvas.cacheDisplay(in: bounds, to: display)
+      precondition(canvas.translationPreview != nil && canvas.translationPreview !== layer)
+      let redone = canvas.translationPreview!
+      let scale = display.pixelsWide / Int(bounds.width)
+      @MainActor func labelPixel() -> CGFloat {
+        display.colorAt(x: 368 * scale, y: (650 - 436) * scale)!.usingColorSpace(.sRGB)!.redComponent
+      }
+      precondition(labelPixel() > 0.9)
+      options.ink = .black
+      options.area.insert(.shape)
+      canvas.apply(options)
+      click(.shape)
+      drag(CGPoint(x: 344, y: 405), CGPoint(x: 375, y: 467))
+      canvas.cacheDisplay(in: bounds, to: display)
+      precondition(canvas.translationPreview === redone && labelPixel() < 0.1,
+                   "A new cover must paint above the preview labels")
+      click(.undo)
+      canvas.cacheDisplay(in: bounds, to: display)
+      precondition(canvas.translationPreview === redone && labelPixel() > 0.9)
+      click(.redo)
+      canvas.cacheDisplay(in: bounds, to: display)
+      precondition(canvas.translationPreview === redone && labelPixel() < 0.1)
+      print("PASS · long translation previews reuse a display layer, keep paint order and preserve full OCR and export pixels")
       let current = canvas.ocrSelection()!.prepare!
       canvas.clearSelection()
-      precondition(canvas.blurPreviews.isEmpty)
+      precondition(canvas.blurPreviews.isEmpty && canvas.translationPreview == nil)
       let stale = try? await current()
       precondition(stale == nil, "A stale long capture must not reach recognition")
 
@@ -1012,6 +1121,14 @@ struct CaptureEditorTests {
   @MainActor static func main() {
     checkScrollViewports()
     _ = NSApplication.shared
+    do {
+      let canvas = CaptureCanvas(frame: CGRect(x: 0, y: 0, width: 720, height: 650))
+      let pages = (1...8).map { NSImage(size: CGSize(width: 64, height: 64 * $0)) }
+      for image in pages { canvas.installLong(image) }
+      precondition(canvas.recent.count == 5 && zip(canvas.recent, pages.reversed()).allSatisfy { $0 === $1 })
+      canvas.clearSelection()
+      print("PASS · repeated long captures retain only the five newest pages in the editor")
+    }
     checkRedactions()
     checkLongOCR()
     checkMarkedLongBitmap()
@@ -1055,6 +1172,30 @@ struct CaptureEditorTests {
     let protected = surface(CGRect(x: -990, y: 60, width: 300, height: 200), sharing: 0)
     let front = surface(CGRect(x: -950, y: 100, width: 60, height: 60), sharing: 1)
     let hidden = CapturePrivacy.visibleBlocks([front, protected], display: screen)
+    precondition((try? CapturePrivacy.visibleWindows(nil)) == nil)
+    var unknown = protected
+    unknown.removeValue(forKey: kCGWindowSharingState as String)
+    precondition(!CapturePrivacy.visibleBlocks([unknown], display: screen).isEmpty)
+    let appeared = CapturePrivacy.captureBlocks(before: [front], after: [front, protected], display: screen)
+    let closed = CapturePrivacy.captureBlocks(before: [front, protected], after: [front], display: screen)
+    precondition(appeared == hidden && closed == hidden)
+    let moved = surface(CGRect(x: -630, y: 60, width: 300, height: 200), sharing: 0)
+    let positions = CapturePrivacy.captureBlocks(before: [protected], after: [moved], display: screen)
+    precondition(positions.count == 2 && positions[0].minX == 10 && positions[1].minX == 370)
+    print("PASS · per-display privacy checks cover protected windows before and after capture")
+    let protectedArea = CapturePrivacy.visibleBlocks([protected], display: screen)
+    for level in [NSWindow.Level.floating, .modalPanel, .popUpMenu, .screenSaver] {
+      var panel = protected
+      panel[kCGWindowLayer as String] = level.rawValue
+      precondition(CapturePrivacy.captureBlocks(before: [], after: [panel, front], display: screen) == protectedArea)
+      panel[kCGWindowAlpha as String] = 0.0
+      precondition(CapturePrivacy.visibleBlocks([panel], display: screen).isEmpty)
+      panel[kCGWindowAlpha as String] = 1.0
+      panel[kCGWindowSharingState as String] = 1
+      precondition(CapturePrivacy.visibleBlocks([panel], display: screen).isEmpty)
+      precondition(CapturePrivacy.visibleBlocks([panel, protected], display: screen) == protectedArea)
+    }
+    print("PASS · non-shareable floating panels are masked and shareable overlays cannot erase masks")
     precondition(hidden.reduce(0) { $0 + $1.width * $1.height } == 56400)
     precondition(CapturePrivacy.visibleBlocks([surface(screen, sharing: 1), protected], display: screen).isEmpty)
     let safe = try! CapturePrivacy.masked(probe, size: bounds.size, blocks: hidden)
@@ -1909,6 +2050,33 @@ struct CaptureEditorTests {
     }
     let windowRect = CGRect(x: -1500, y: 77, width: 1080, height: 772)
     let scrollRect = CGRect(x: -1240, y: 199, width: 762, height: 610)
+    do {
+      let source = ScrollSource(id: 42, owner: 77, frame: windowRect)
+      func record(id: CGWindowID = 42, owner: pid_t = 77, share: Int = 1,
+                  visible: Bool = true, frame: CGRect = windowRect) -> [String: Any] {
+        [kCGWindowNumber as String: id, kCGWindowOwnerPID as String: owner,
+          kCGWindowLayer as String: 0, kCGWindowSharingState as String: share,
+          kCGWindowIsOnscreen as String: visible, kCGWindowBounds as String: frame.dictionaryRepresentation]
+      }
+      func accepts(_ windows: [[String: Any]]?, composite: CGRect? = scrollRect) -> Bool {
+        (try? ScrollSource.validate(source, composite: composite, windows: windows)) != nil
+      }
+      precondition(accepts([record()]) && accepts([record()], composite: nil))
+      precondition(!accepts(nil) && !accepts([]) && !accepts([record(id: 43)]))
+      precondition(!accepts([record(owner: 78)]) && !accepts([record(visible: false)]))
+      precondition(!accepts([record(frame: windowRect.offsetBy(dx: 1, dy: 0))]))
+      precondition(!accepts([record(share: 0)]) && !accepts([record(share: 0)], composite: nil))
+      let overlay = record(id: 43, share: 0, frame: scrollRect.insetBy(dx: 6, dy: 12))
+      precondition(!accepts([overlay, record()]))
+      var floating = overlay
+      floating[kCGWindowLayer as String] = NSWindow.Level.floating.rawValue
+      precondition(!accepts([floating, record()]))
+      precondition(accepts([floating, record()], composite: nil))
+      precondition(accepts([record(), overlay]) && accepts([overlay, record()], composite: nil))
+      precondition((try? ScrollSource.validate(nil, composite: scrollRect, windows: [overlay])) == nil)
+      precondition((try? ScrollSource.validate(nil, composite: nil, windows: [])) == nil)
+      print("PASS · scroll capture rechecks source, bounds and privacy of each display sample")
+    }
     for scale: CGFloat in [1, 2] {
       let pixels = ScrollSession.windowPixels(scrollRect, in: windowRect, scale: scale)
       precondition(pixels == CGRect(x: 260 * scale, y: 122 * scale, width: 762 * scale, height: 610 * scale))
@@ -1922,6 +2090,34 @@ struct CaptureEditorTests {
     restored.draw(stitched.render()!,in:CGRect(x:0,y:0,width:160,height:680))
     precondition(memcmp(restored.data!,page.data!,680*640)==0)
     print("PASS · scroll stitched, duplicate suppression and exact pixel comparison")
+    do {
+      let session = ScrollSession()
+      var samples = 0
+      var final: NSImage?
+      session.done = { final = $0 }
+      session.start(screen: NSScreen.main!, rect: CGRect(x: 48, y: 60, width: 160, height: 200)) {
+        samples += 1
+        guard samples <= 2 else { throw ScrollCaptureError.changed }
+        return sourcePage.cropping(to: CGRect(x: 0, y: (samples - 1) * 45, width: 160, height: 200))!
+      }
+      let deadline = Date(timeIntervalSinceNow: 3)
+      while samples < 3 && Date() < deadline { RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01)) }
+      RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.24))
+      precondition(samples == 3 && session.label.stringValue.contains("重新框选"))
+      let error = session.label.stringValue
+      let controls = session.label.superview!.subviews.compactMap { $0 as? NSButton }
+      let scrollButtons = controls.filter { $0.title.hasPrefix("自动向") }
+      precondition(scrollButtons.count == 2 && scrollButtons.allSatisfy { !$0.isEnabled && $0.toolTip == error })
+      controls.first { $0.title == "放大" }!.performClick(nil)
+      precondition(session.label.stringValue.contains(error) && session.label.stringValue.contains("可完成已有截图"))
+      session.handleEscape()
+      precondition(session.label.stringValue == error && session.label.toolTip == error)
+      session.finish()
+      while final == nil && Date() < deadline { RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01)) }
+      let output = final?.cgImage(forProposedRect: nil, context: nil, hints: nil)
+      precondition(output?.height == 245 && output?.width == 160 && samples == 3)
+      print("PASS · invalidated scroll stops polling, retaining only previously accepted frames")
+    }
     var polls = 0
     let partial = stitched.render {
       polls += 1

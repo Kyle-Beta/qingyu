@@ -5,6 +5,7 @@ work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 export CLANG_MODULE_CACHE_PATH="${TMPDIR:-/tmp}/DropIsland-modules"
 compile=(swiftc -swift-version 5 -target "$(uname -m)-apple-macos15")
+bash Tests/NotarizationTests.sh
 "${compile[@]}" Island/ButtonTheme.swift Island/IslandGlass.swift Island/CapturePrivacy.swift Island/CaptureOCR.swift Island/CaptureEditor.swift Island/CaptureExtras.swift Island/PinnedPictures.swift Tests/CaptureEditorTests.swift -o "$work/capture-editor"
 "$work/capture-editor"
 "${compile[@]}" Island/ReleaseUpdates.swift Tests/ReleaseUpdateTests.swift -o "$work/release-update"

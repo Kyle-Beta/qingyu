@@ -278,6 +278,13 @@ final class CaptureOCRView: NSView {
   static func translationAvailabilityChanged() {
     NotificationCenter.default.post(name: availability, object: nil)
   }
+  static func observeTranslationAvailability(_ update: @escaping @MainActor () -> Void) -> AnyCancellable {
+    let center = NotificationCenter.default
+    return center.publisher(for: availability)
+      .merge(with: center.publisher(for: UserDefaults.didChangeNotification))
+      .receive(on: RunLoop.main)
+      .sink { _ in update() }
+  }
 
   static func copyTransient(_ value: String, to board: NSPasteboard) -> Bool {
     let item = NSPasteboardItem()
@@ -380,17 +387,13 @@ final class CaptureOCRView: NSView {
     for view in [original, close, status, spinner, progress, readButton, note] {
       addSubview(view)
     }
-    let center = NotificationCenter.default
-    availabilityObserver = center.publisher(for: Self.availability)
-      .merge(with: center.publisher(for: UserDefaults.didChangeNotification))
-      .receive(on: RunLoop.main)
-      .sink { [weak self] _ in
-        guard let self, self.superview != nil else { return }
-        let provider = Self.translationProvider()
-        let changed = self.service?.name != provider?.name
-        self.service = provider
-        if changed { self.refresh() }
-      }
+    availabilityObserver = Self.observeTranslationAvailability { [weak self] in
+      guard let self, self.superview != nil else { return }
+      let provider = Self.translationProvider()
+      let changed = self.service?.name != provider?.name
+      self.service = provider
+      if changed { self.refresh() }
+    }
   }
 
   required init?(coder: NSCoder) { fatalError() }
@@ -867,6 +870,13 @@ final class CaptureOCRView: NSView {
       guard let editor else { return }
       window?.makeFirstResponder(editor)
       moveToStart(editor)
+      // The first caret was positioned while the scroll view was hidden.
+      // Report its coordinates after layout, only for the still-focused editor.
+      DispatchQueue.main.async { [weak editor] in
+        guard let editor, let window = editor.window, window.isVisible,
+          window.firstResponder === editor, !editor.hasMarkedText() else { return }
+        editor.inputContext?.invalidateCharacterCoordinates()
+      }
     }
 
     private func moveToStart(_ editor: ResultTextView) {
@@ -912,6 +922,15 @@ final class CaptureOCRView: NSView {
     private let localUndo = UndoManager()
     override var undoManager: UndoManager? { localUndo }
     override var needsPanelToBecomeKey: Bool { true }
+    // AppKit asks even during scrollableTextView() construction. A context for
+    // a hidden, empty editor can start deferred input services mid-recognition.
+    // Use the completed OCR lines, not the editable string (it can be cleared).
+    override var inputContext: NSTextInputContext? {
+      // Ordering out a pin keeps its views and edited text alive.
+      guard window?.isVisible == true, !isHiddenOrHasHiddenAncestor,
+        pane?.owner?.lines.isEmpty == false else { return nil }
+      return super.inputContext
+    }
     override func didChangeText() {
       super.didChangeText()
       if let pane { pane.owner?.edited(pane) }

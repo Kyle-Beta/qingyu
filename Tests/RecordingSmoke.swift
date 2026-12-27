@@ -42,6 +42,10 @@ struct RecordingSmoke {
         let display = contents.displays.first(where: { $0.displayID == displayNumber }) else {
       throw NSError(domain: "fixture window not available in ScreenCaptureKit", code: 2)
     }
+    let own = try await ScreenRecorder.excludedApplication(in: contents.applications)
+    let fromProcess = try await ScreenRecorder.excludedApplication(in: [])
+    precondition(own.processID == ProcessInfo.processInfo.processIdentifier && fromProcess.processID == own.processID)
+    print("PASS · recording exclusion resolves the same process with and without the window list")
 
     let root = FileManager.default.temporaryDirectory.appendingPathComponent("Islet-Recording-QA-" + UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: root) }
@@ -89,6 +93,10 @@ struct RecordingSmoke {
       precondition(audio.isEmpty)
       let duration = try await asset.load(.duration).seconds
       let size = try await track.load(.naturalSize)
+      let source = mode == .region ? region : filter.contentRect
+      let scale = CGFloat(filter.pointPixelScale)
+      let expected = ScreenRecorder.dimensions(CGSize(width: source.width * scale, height: source.height * scale))
+      precondition(size == CGSize(width: expected.width, height: expected.height))
       print("PASS · \(mode.rawValue): \(duration)s, \(size.width)x\(size.height), H.264 MP4, no audio, same output folder, shelf delivered")
     }
   }

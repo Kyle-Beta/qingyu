@@ -179,7 +179,7 @@ final class CommandPalette: NSObject, ObservableObject, NSWindowDelegate {
       self.refresh(preservingSelection: true)
     }
     resize()
-    let host = NSHostingView(rootView: CommandView(state: self).isletButtonTheme())
+    let host = NSHostingView(rootView: CommandView(state: self, recorder: model.screenRecorder).isletButtonTheme())
     host.sizingOptions = []
     let panel = NSView(frame: NSRect(origin: .zero, size: w.frame.size))
     panel.addGlass(radius: 18)
@@ -543,6 +543,8 @@ final class CommandPalette: NSObject, ObservableObject, NSWindowDelegate {
 
   func execute(_ item: PaletteItem, keep: Bool = false) {
     let content = input
+    // Keyboard shortcuts can invoke an action even while its button is disabled.
+    if item.route == .record, !StatusAction.recording.enabled(model.screenRecorder.phase) { return }
     if [.draft, .group, .pick, .folder, .capture, .pin].contains(item.route)
       && !model.canSwitchGroup
     {
@@ -603,12 +605,7 @@ final class CommandPalette: NSObject, ObservableObject, NSWindowDelegate {
       case .pinClipboard: desktop.pinClipboard()
       case .restore: desktop.restorePicture()
       case .manage: model.capture.pictures.showGroupManager()
-      case .record:
-        if model.screenRecorder.phase == .recording {
-          desktop.stopRecording()
-        } else {
-          desktop.openRecordingOptions()
-        }
+      case .record: desktop.runStatusAction(.recording)
       case .live:
         desktop.show()
         model.showingLive = true

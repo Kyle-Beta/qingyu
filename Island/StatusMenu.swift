@@ -75,6 +75,9 @@ extension Desktop {
   @objc private func selectStatusAction(_ sender: NSMenuItem) {
     guard let key = sender.representedObject as? String, let action = StatusAction(rawValue: key)
     else { return }
+    // The recording may have finished while the menu was tracking a click.
+    // A stale Stop item must never be reinterpreted as a new setup request.
+    if action == .recording, sender.title != action.title(model.screenRecorder.phase) { return }
     runStatusAction(action)
   }
 

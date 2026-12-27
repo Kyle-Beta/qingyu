@@ -2,6 +2,7 @@ import SwiftUI
 
 struct CommandView: View {
   @ObservedObject var state: CommandPalette
+  @ObservedObject var recorder: ScreenRecorder
   @FocusState private var focus: Bool
   @State private var hovered: String?
 
@@ -154,7 +155,9 @@ struct CommandView: View {
             Text("⌘↩  处理")
           }
           Text("↑↓  选择")
-          Text(app ? "↩  打开" : state.scope == .assistant ? "↩  发送" : "↩  执行")
+          if canExecute(row) {
+            Text(app ? "↩  打开" : state.scope == .assistant ? "↩  发送" : "↩  执行")
+          }
         }
       }
     }
@@ -194,6 +197,10 @@ struct CommandView: View {
     }
   }
 
+  private func canExecute(_ item: PaletteItem) -> Bool {
+    item.route != .record || StatusAction.recording.enabled(recorder.phase)
+  }
+
   private func row(_ item: PaletteItem, _ index: Int) -> some View {
     let active = index == state.index
     let hover = hovered == item.id
@@ -216,6 +223,7 @@ struct CommandView: View {
             .layoutPriority(1)
         }.frame(height: Layout.row - 2).contentShape(Rectangle())
       }
+      .disabled(!canExecute(item))
       .accessibilityAddTraits(active ? .isSelected : [])
       .contextMenu {
         if state.hasTextActions(item) {
@@ -236,7 +244,7 @@ struct CommandView: View {
         .help(saved ? "取消收藏" : "收藏")
         .accessibilityLabel((saved ? "取消收藏" : "收藏") + item.title)
       }
-      Text(index < 9 ? "⌘\(index+1)" : "").font(.system(size: 12)).monospacedDigit()
+      Text(index < 9 && canExecute(item) ? "⌘\(index+1)" : "").font(.system(size: 12)).monospacedDigit()
         .foregroundStyle(.secondary).frame(width: 28)
     }
     .buttonStyle(.plain).padding(.horizontal, 10)
@@ -257,7 +265,7 @@ struct CommandView: View {
       let action = scope == .files ? "定位" : scope == .pins ? "显示" : "复制"
       return scope.rawValue + " · " + action
     case .timer: return state.model.pomodoro.state == .running ? "暂停" : "开始 / 继续"
-    case .record: return state.model.screenRecorder.phase == .recording ? "停止并保存" : "录屏设置"
+    case .record: return recorder.phase == .idle ? "录屏设置" : StatusAction.recording.title(recorder.phase)
     case .split(nil): return state.model.profile.splitWithOption ? "按住 Option（⌥）" : "打开轮盘"
     case .ai: return state.scope == .assistant ? "" : "直接发送"
     case .process(.jpg):

@@ -37,8 +37,11 @@ struct IslandTests {
     defer { try? FileManager.default.removeItem(at: scratch) }
     let panel = desktop.panel!
     let view = panel.contentView!
-    let output =
-      CommandLine.arguments.count > 1 ? URL(fileURLWithPath: CommandLine.arguments[1]) : scratch
+    // Exercise creation of a fresh preview directory even on a default run.
+    let output = CommandLine.arguments.count > 1
+      ? URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
+      : scratch.appendingPathComponent("previews", isDirectory: true)
+    try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
     func snap(_ name: String, from source: NSView? = nil) async throws {
       try await Task.sleep(nanoseconds: 180_000_000)
       let capture = source ?? view
@@ -47,7 +50,7 @@ struct IslandTests {
       let bitmap = capture.bitmapImageRepForCachingDisplay(in: capture.bounds)!
       capture.cacheDisplay(in: capture.bounds, to: bitmap)
       try bitmap.representation(using: .png, properties: [:])!.write(
-        to: output.appendingPathComponent(name + ".png"))
+        to: output.appendingPathComponent(name + ".png"), options: .atomic)
     }
     do {
       precondition(ClipSuggestion.classify("2+3*4") == .calculation("14"))
@@ -323,6 +326,7 @@ struct IslandTests {
         preconditionFailure("Corrupt MP4 must never be imported")
       } catch { }
       print("PASS · recording output paths, collisions, invalid folders and corrupt MP4 rejection")
+      try await checkRecordingRegression()
       // Exercise real menu entry and native recording controls, using a fixture
       // confirmation callback instead of capturing the user's displays/audio.
       desktop.openRecordingOptions()
@@ -333,6 +337,7 @@ struct IslandTests {
       }
       func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
       let native = recordingPanel()
+      let staleSetup = desktop.statusMenu().item(withTitle: "录屏设置…")!
       desktop.openRecordingOptions()
       precondition(recordingPanel() === native)
       let nativeControls = descendants(native.contentView!)
@@ -340,6 +345,9 @@ struct IslandTests {
       precondition(nativeControls.compactMap { $0 as? NSHostingView<RecordingAudioSwitch> }.first?.rootView.audio.enabled == false)
       nativeControls.compactMap { $0 as? NSButton }.first { $0.title == "取消" }!.performClick(nil)
       precondition(model.screenRecorder.phase == .idle && !model.isChoosing && !native.isVisible)
+      precondition(NSApp.sendAction(staleSetup.action!, to: staleSetup.target, from: staleSetup))
+      precondition(model.screenRecorder.phase == .idle && !model.isChoosing)
+      precondition(!RecordingOptionsPanel.isAvailable(nil) && !RecordingOptionsPanel.isAvailable(kCGNullDirectDisplay))
       for (index, mode) in ScreenRecorder.Mode.allCases.enumerated() {
         let optionsModel = Model()
         var choices = [RecordingOptionsPanel.Choice]()
@@ -358,8 +366,18 @@ struct IslandTests {
         precondition(choices.isEmpty && optionsModel.screenRecorder.phase == .configuring && optionsModel.isChoosing)
         let start = controls.compactMap { $0 as? NSButton }.first { $0.keyEquivalent == "\r" }!
         precondition(start.title == ["开始录屏", "选择区域", "选择窗口"][index])
+        let screen = options.screen!
+        let id = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as! CGDirectDisplayID
+        precondition(RecordingOptionsPanel.isAvailable(id))
+        precondition(RecordingOptionsPanel.isAvailable(id, matching: screen.frame.size))
+        precondition(!RecordingOptionsPanel.isAvailable(id, matching: .zero))
+        if mode == .display {
+          precondition(controls.compactMap { $0 as? NSTextField }.contains {
+            $0.stringValue.contains(screen.localizedName) && $0.toolTip == $0.stringValue
+          })
+        }
         start.performClick(nil)
-        precondition(choices == [.init(mode: mode, audio: true)])
+        precondition(choices == [.init(mode: mode, audio: true, displayID: mode == .display ? id : nil)])
         precondition(!options.isVisible && optionsModel.screenRecorder.phase == .idle && !optionsModel.isChoosing)
       }
       let canceledModel = Model()

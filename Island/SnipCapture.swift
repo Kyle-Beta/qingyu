@@ -59,15 +59,6 @@ final class SnipCapture: NSObject {
     let shareable = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
     try Task.checkCancellation()
     if cancelled { return nil }
-    let visible = (CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
-      as? [[String: Any]] ?? [])
-    let windows = visible.compactMap { info -> CGRect? in
-      guard (info[kCGWindowLayer as String] as? NSNumber)?.intValue == 0,
-        (info[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1 > 0,
-        let dict = info[kCGWindowBounds as String] as? [String: Any],
-        let rect = CGRect(dictionaryRepresentation: dict as CFDictionary), rect.width >= 16, rect.height >= 16 else { return nil }
-      return rect
-    }
     var snapshots: [Snapshot] = []
     for screen in NSScreen.screens {
       guard let id = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? UInt32,
@@ -78,13 +69,20 @@ final class SnipCapture: NSObject {
       config.width = max(2, Int((screen.frame.width * scale).rounded()))
       config.height = max(2, Int((screen.frame.height * scale).rounded()))
       config.showsCursor = false
+      let topBounds = CGDisplayBounds(id)
+      let visible = try CapturePrivacy.visibleWindows()
       let raw = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
       try Task.checkCancellation()
       if cancelled { return nil }
-      let topBounds = CGDisplayBounds(id)
-      let blocks = CapturePrivacy.visibleBlocks(visible, display: topBounds)
+      guard CGDisplayBounds(id) == topBounds else { throw CapturePrivacy.Unavailable() }
+      let blocks = try CapturePrivacy.captureBlocks(before: visible, after: CapturePrivacy.visibleWindows(),
+                                                    display: topBounds)
       let image = try CapturePrivacy.masked(raw, size: screen.frame.size, blocks: blocks)
-      let local = windows.compactMap { window -> CGRect? in
+      let local = visible.compactMap { info -> CGRect? in
+        guard info[kCGWindowLayer as String] as? Int == 0,
+          (info[kCGWindowAlpha as String] as? Double ?? 1) > 0,
+          let dict = info[kCGWindowBounds as String] as? [String: Any],
+          let window = CGRect(dictionaryRepresentation: dict as CFDictionary) else { return nil }
         let hit = window.intersection(topBounds)
         guard !hit.isNull, hit.width >= 16, hit.height >= 16 else { return nil }
         return CGRect(x: hit.minX - topBounds.minX, y: topBounds.maxY - hit.maxY,
@@ -260,6 +258,9 @@ final class SnipView: NSView, NSTextFieldDelegate {
   private var border: NSColor { ButtonTheme.current.nsColor }
   private var mainWidth: CGFloat = 0
   private var ocr: CaptureOCRView? { CaptureOCRView.current(in: self) }
+  // The document only contains the last committed crop. During a drag the
+  // visible mosaic or its new position exists solely in the preview.
+  private var readyForAction: Bool { anchor == nil && ocr == nil }
 
   init(snapshot: SnipCapture.Snapshot, preferPin: Bool, board: NSPasteboard = .general) {
     self.snapshot = snapshot; self.preferPin = preferPin; self.board = board
@@ -554,9 +555,14 @@ final class SnipView: NSView, NSTextFieldDelegate {
   @objc private func selectTool(_ sender:NSButton) { commitText(); activeTool=ScreenshotMarkup.Tool(rawValue:sender.tag); selectedMarkID=nil; refresh(); needsDisplay=true; window?.makeFirstResponder(self) }
   @objc private func changeColor(_ sender:NSButton) { selectedColor=colorChoices[sender.tag]; refresh() }
   @objc private func changeWidth(_ sender:NSButton) { lineWidth=[CGFloat(2),4,7][sender.tag]; refresh() }
-  @objc private func undo() { commitText(); document?.undo(); if document?.mark(id:selectedMarkID)==nil { selectedMarkID=nil }; refresh(); needsDisplay=true }
+  @objc private func undo() {
+    guard readyForAction else { return }
+    commitText(); document?.undo()
+    if document?.mark(id:selectedMarkID)==nil { selectedMarkID=nil }
+    refresh(); needsDisplay=true
+  }
   @objc private func recognizeText() {
-    guard ocr == nil, anchor == nil, let selection, let document else { return }
+    guard readyForAction, let selection, let document else { return }
     commitText()
     guard let pixels = document.renderedImage() else { NSSound.beep(); return }
     CaptureOCRView.present(in: self, selection: selection, pixels: pixels,
@@ -566,10 +572,10 @@ final class SnipView: NSView, NSTextFieldDelegate {
   @objc private func shelf() { complete(.shelf) }
   @objc private func copyResult() { complete(.copy) }
   @objc private func done() { complete(preferPin ? .pin : .shelf) }
-  @objc private func save() { guard ocr == nil else { return }; commitText(); onSave() }
+  @objc private func save() { guard readyForAction else { return }; commitText(); onSave() }
   @objc private func cancel() { onCancel() }
   private func complete(_ destination: ScreenshotMarkupEditor.Destination) {
-    guard ocr == nil else { return }
+    guard readyForAction else { return }
     commitText()
     if document != nil { onFinish(destination) } else { NSSound.beep() }
   }
@@ -626,10 +632,12 @@ final class SnipView: NSView, NSTextFieldDelegate {
       return true
     }
     if (event.keyCode == 51 || event.keyCode == 117),let id=selectedMarkID {
+      guard anchor == nil else { return true }
       document?.delete(id:id); selectedMarkID=nil; refresh(); needsDisplay=true; return true
     }
     if let document, let mark=document.mark(id:selectedMarkID), (123...126).contains(event.keyCode),
        !event.modifierFlags.contains(.command), !event.modifierFlags.contains(.control) {
+      guard anchor == nil else { return true }
       let step:CGFloat=event.modifierFlags.contains(.shift) ? 10 : 1
       let delta:CGPoint
       switch event.keyCode { case 123:delta=CGPoint(x:-step,y:0);case 124:delta=CGPoint(x:step,y:0)

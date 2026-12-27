@@ -286,18 +286,41 @@ final class CaptureRedactions: Sendable {
 /// A display capture may show the window behind a non-shareable surface.
 /// Remove those pixels before magnification, OCR, annotation or export.
 enum CapturePrivacy {
+  struct Unavailable: LocalizedError {
+    var errorDescription: String? { "无法确认窗口的截取范围，请重新截图。" }
+  }
+
+  static func visibleWindows(_ list: CFArray? = CGWindowListCopyWindowInfo(
+    [.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID
+  )) throws -> [[String: Any]] {
+    guard let windows = list as? [[String: Any]] else { throw Unavailable() }
+    return windows
+  }
+
+  // Check both sides of each display read. A protected window can move or
+  // appear while ScreenCaptureKit is waiting for its next frame.
+  static func captureBlocks(before: [[String: Any]], after: [[String: Any]], display: CGRect) -> [CGRect] {
+    let first = visibleBlocks(before, display: display)
+    let last = visibleBlocks(after, display: display)
+    return first == last ? first : first + last
+  }
+
   static func visibleBlocks(_ list: [[String: Any]], display: CGRect) -> [CGRect] {
     var front: [CGRect] = []
     var blocks: [CGRect] = []
     for item in list {
-      guard item[kCGWindowLayer as String] as? Int == 0,
-        (item[kCGWindowAlpha as String] as? Double ?? 1) > 0,
+      // Protected panels can float above normal windows. A shareable overlay
+      // may be transparent even at alpha 1, so don't use it to erase a mask.
+      let normal = item[kCGWindowLayer as String] as? Int == 0
+      let protected = (item[kCGWindowSharingState as String] as? Int ?? 0) <= 0
+      let alpha = item[kCGWindowAlpha as String] as? Double ?? 1
+      guard normal || protected, alpha > 0,
         let dict = item[kCGWindowBounds as String] as? [String: Any],
         let frame = CGRect(dictionaryRepresentation: dict as CFDictionary)
       else { continue }
       let r = frame.intersection(display)
       guard !r.isEmpty else { continue }
-      if item[kCGWindowSharingState as String] as? Int == 0 {
+      if protected {
         var pieces = [r]
         for cover in front {
           pieces = pieces.flatMap { rect -> [CGRect] in
@@ -317,7 +340,7 @@ enum CapturePrivacy {
                  width: $0.width, height: $0.height)
         }
       }
-      if (item[kCGWindowAlpha as String] as? Double ?? 1) == 1 { front.append(r) }
+      if normal && alpha == 1 { front.append(r) }
     }
     return blocks
   }

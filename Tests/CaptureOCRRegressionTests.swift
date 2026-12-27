@@ -176,20 +176,25 @@ func checkHiddenPinOCR() async throws {
   try await wait { !dialog.isReading }
   precondition(requests.isEmpty && reading.recognizedText.isEmpty)
   let editor = panel.firstResponder as! NSTextView
+  precondition(panel.isVisible && editor.inputContext != nil)
   editor.insertText("Edited", replacementRange: NSRange(location: 0, length: 5))
   let translate = dialog.subviews.compactMap { $0 as? NSButton }.first { $0.title == "AI 翻译" }!
   translate.performClick(nil)
   try await wait { pending != nil }
   precondition(pins.createGroup("Other", activate: true))
   precondition(!pins.annotating && !dialog.isTranslating && dialog.recognizedText == "Edited")
+  precondition(!panel.isVisible && editor.inputContext == nil)
   pending?.resume(returning: ["Stale"])
   try await wait { returned }
   pins.switchGroup(group)
   precondition(pins.annotating && dialog.translatedText.isEmpty && requests == [["Edited"]])
+  precondition(panel.isVisible && editor.inputContext != nil)
   translate.performClick(nil)
   try await wait { !dialog.isTranslating }
   pins.toggleVisibility()
   precondition(dialog.translatedText == "Accepted" && dialog.recognizedText == "Edited")
+  precondition(!panel.isVisible && editor.inputContext == nil)
+  print("PASS · hidden pin suspends OCR input, switching back preserves edits and re-enables input")
   pins.closeAll()
   precondition(dialog.superview == nil && editor.string.isEmpty && dialog.translatedText.isEmpty)
   precondition(board.changeCount == generation)
