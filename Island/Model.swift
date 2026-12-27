@@ -551,37 +551,7 @@ final class Model: NSObject, ObservableObject, NSSharingServiceDelegate {
     (.init("public.avif"), "avif"), (.init("com.microsoft.bmp"), "bmp"),
   ]
 
-  // The marker belongs to a single raster, even when another item on the
-  // pasteboard is a Finder URL. Never silently downgrade it to a bare file.
-  @MainActor struct PasteSnapshot {
-    let items: [NSPasteboardItem]
-    let masks: [CaptureRedactions?]
-    private let revision: Int
-
-    init?(_ board: NSPasteboard) {
-      revision = board.changeCount
-      guard let items = board.pasteboardItems, !items.isEmpty else { return nil }
-      self.items = items
-      masks = items.map { item in
-        item.types.contains(CaptureRedactions.pasteboardType) ? CaptureRedactions.read(from: item) : nil
-      }
-      if board.types?.contains(CaptureRedactions.pasteboardType) == true,
-        masks.allSatisfy({ $0 == nil }) { return nil }
-    }
-
-    var fileURLsOnly: Bool {
-      masks.allSatisfy { $0 == nil } && items.allSatisfy { $0.types.contains(.fileURL) }
-    }
-
-    // Providers may append or replace a marker without changing ownership.
-    // Check again after materializing all data and before publishing any file.
-    func unchanged(on board: NSPasteboard) -> Bool {
-      guard revision == board.changeCount, let current = Self(board),
-        current.items.count == items.count else { return false }
-      return zip(masks, current.masks).allSatisfy { $0?.savedBoxes == $1?.savedBoxes }
-        && revision == board.changeCount
-    }
-  }
+  typealias PasteSnapshot = ImagePasteSnapshot
 
   private enum PastePart {
     case file(URL), image(URL), text(String)
@@ -609,25 +579,23 @@ final class Model: NSObject, ObservableObject, NSSharingServiceDelegate {
     }
   }
 
-  private func pastePart(_ item: NSPasteboardItem, masks: CaptureRedactions?) throws -> PastePart {
-    let types = item.types
-    if masks == nil, types.contains(.fileURL) {
-      guard let raw = item.string(forType: .fileURL), let url = URL(string: raw), url.isFileURL
-      else { throw IslandError("无法读取文件地址。") }
-      return .file(url)
+  private func pastePart(_ entry: PasteSnapshot.Entry) throws -> PastePart {
+    if let file = entry.file { return .file(file) }
+    if let marked = entry.marked {
+      return .image(try savePastedImage(marked.data, extension: marked.type == .png ? "png" : "tiff",
+                                        masks: marked.masks))
     }
+    let item = entry.item
+    let types = item.types
     let link = types.contains(.URL) ? item.string(forType: .URL) : nil
-    if masks == nil, let link, let url = URL(string: link), url.isFileURL { return .file(url) }
-
-    var offersImage = masks != nil
+    var offersImage = false
     for (type, ext) in Self.pasteImageFormats where types.contains(type) {
-      if masks != nil && type != .png && type != .tiff { continue }
       offersImage = true
       guard let data = item.data(forType: type), !data.isEmpty,
         let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
         CGImageSourceGetCount(source) > 0, CGImageSourceGetStatus(source) == .statusComplete
       else { continue }
-      return .image(try savePastedImage(data, extension: ext, masks: masks))
+      return .image(try savePastedImage(data, extension: ext, masks: nil))
     }
     if offersImage { throw IslandError("图片数据不完整或格式无效。") }
     if let text = item.string(forType: .string), !text.isEmpty { return .text(text) }
@@ -641,7 +609,7 @@ final class Model: NSObject, ObservableObject, NSSharingServiceDelegate {
       error = "请放入本地文件、图片、文字或网址"
       return false
     }
-    let items = snapshot.items
+    let items = snapshot.entries
     var files: [URL] = []
     var created: [URL] = []
     var text = ""
@@ -653,8 +621,8 @@ final class Model: NSObject, ObservableObject, NSSharingServiceDelegate {
         urls.count == items.count {
         files = urls
       } else {
-        for (item, masks) in zip(items, snapshot.masks) {
-          switch try autoreleasepool(invoking: { try pastePart(item, masks: masks) }) {
+        for item in items {
+          switch try autoreleasepool(invoking: { try pastePart(item) }) {
           case .file(let url): files.append(url)
           case .image(let url):
             created.append(url)

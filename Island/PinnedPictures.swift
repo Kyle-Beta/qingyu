@@ -6,6 +6,7 @@ import UniformTypeIdentifiers
 @MainActor
 final class PinnedPictures: NSObject {
   private(set) var windows: [Picture] = []
+  let invalidatedSearch = PassthroughSubject<UUID, Never>()
   @Published private(set) var annotating = false
 
   private var previous: [String: Picture] = [:]
@@ -422,34 +423,50 @@ final class PinnedPictures: NSObject {
   }
 
   private static func fileImage(at url: URL) -> NSImage? {
-    // Read pixels and exclusions from the same symlink target. Keep the picture
-    // usable when its metadata is damaged, but do not search or translate it.
-    let source = url.resolvingSymlinksInPath()
-    guard let image = NSImage(contentsOf: source), image.isValid else { return nil }
-    let masks = (try? CaptureRedactions.load(from: source)) ?? .excludeAll
-    masks.attach(to: image)
+    // Recheck the opened target after loading. A replacement or ambiguous
+    // orientation must not let a pin OCR in the previous image's coordinates.
+    guard let file = try? CaptureRedactions.OCRSource(url, managed: false) else { return nil }
+    guard let image = file.displayImage() else {
+      guard let fallback = NSImage(contentsOf: url), fallback.isValid else { return nil }
+      CaptureRedactions.excludeAll.attach(to: fallback)
+      return fallback
+    }
+    let masks = (try? file.masks()) ?? .excludeAll
+    if !masks.isEmpty { masks.forDisplay(try? file.source()).attach(to: image) }
     return image
   }
 
   private static func clipboardContent(_ board: NSPasteboard) -> (image: NSImage, source: URL?)? {
-    let generation = board.changeCount
-    // Islet copies carry only raster data and normalized exclusion rectangles.
-    // Read both from one item, never an accompanying URL or a different item.
-    if board.types?.contains(CaptureRedactions.pasteboardType) == true {
-      guard let item = board.pasteboardItems?.first,
-        let data = item.data(forType: .png) ?? item.data(forType: .tiff),
-        let image = NSImage(data: data), image.isValid
-      else { return nil }
-      CaptureRedactions.read(from: item).attach(to: image)
-      return (image, nil)
+    guard let snapshot = ImagePasteSnapshot(board),
+      let content = clipboardContent(board, entries: snapshot.entries),
+      snapshot.unchanged(on: board) else { return nil }
+    return content
+  }
+
+  private static func clipboardContent(_ board: NSPasteboard, entries: [ImagePasteSnapshot.Entry])
+    -> (image: NSImage, source: URL?)?
+  {
+    if entries.contains(where: { $0.marked != nil }) {
+      // Select the first image, never the first item's masks for a different raster.
+      for entry in entries {
+        if let marked = entry.marked {
+          guard let image = NSImage(data: marked.data), image.isValid else { return nil }
+          let source = CGImageSourceCreateWithData(marked.data as CFData, nil)
+          marked.masks.forDisplay(source).attach(to: image)
+          return (image, nil)
+        }
+        if let file = entry.file {
+          if let image = fileImage(at: file) { return (image, file) }
+        } else if let data = entry.item.data(forType: .png) ?? entry.item.data(forType: .tiff),
+          let image = NSImage(data: data), image.isValid {
+          return (image, nil)
+        }
+      }
+      return nil
     }
-    let url =
-      (board.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true])
-      as? [URL])?.first
-    // A file URL can coexist with a raster representation that has no exclusions.
+    let url = entries.compactMap(\.file).first
     if let url, let image = fileImage(at: url) { return (image, url) }
     if let image = NSImage(pasteboard: board) {
-      guard board.changeCount == generation else { return nil }
       if url != nil { CaptureRedactions.excludeAll.attach(to: image) }
       return (image, nil)
     }
@@ -569,6 +586,9 @@ final class PinnedPictures: NSObject {
     var displayed: NSImage? { filtered ?? image }
     override var image: NSImage? { didSet { applyEffects(gray: monochrome, invert: inverted) } }
     func applyEffects(gray: Bool, invert: Bool) {
+      // The window can outlive the raster that produced a search hit.
+      // This also covers edits, replacements, transforms and crop undo.
+      defer { (window as? Picture)?.invalidateSearch() }
       filtered = nil
       monochrome = false
       inverted = false
@@ -844,6 +864,7 @@ final class PinnedPictures: NSObject {
       endEditing()
       if owner?.windows.contains(self) == true { owner?.previous[group] = self }
       owner?.windows.removeAll { $0 === self }
+      invalidateSearch()
       owner?.manager?.reload()
       super.close()
     }
@@ -1086,7 +1107,12 @@ final class PinnedPictures: NSObject {
         scalePicture(min(0.5, 128 / max(frame.width, frame.height)))
       }
     }
-    let searchID=UUID()
+    private(set) var searchID = UUID()
+    fileprivate func invalidateSearch() {
+      let previous = searchID
+      searchID = UUID()
+      owner?.invalidatedSearch.send(previous)
+    }
     var searchName:String {sourceURL?.lastPathComponent ?? ""}
     var searchGroup:String {group}
     fileprivate var sourceURL: URL?

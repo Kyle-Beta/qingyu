@@ -3,6 +3,21 @@ import ImageIO
 
 @main @MainActor
 struct ClipTests {
+  private final class LazyImage: NSObject, NSPasteboardItemDataProvider {
+    let png: Data
+    let addedType: NSPasteboard.PasteboardType?
+    init(_ png: Data, adding type: NSPasteboard.PasteboardType?) { self.png = png; addedType = type }
+    func pasteboard(_ board: NSPasteboard?, item: NSPasteboardItem,
+                    provideDataForType type: NSPasteboard.PasteboardType) {
+      let count = board?.changeCount
+      if let addedType {
+        precondition(board?.setString("file:///tmp/protected.png", forType: addedType) == true)
+      }
+      precondition(board?.changeCount == count)
+      precondition(item.setData(png, forType: type))
+    }
+  }
+
   static func main() async throws {
     let board = NSPasteboard.withUniqueName()
     defer { board.releaseGlobally() }
@@ -160,12 +175,40 @@ struct ClipTests {
       }
       check(html, "<p>\(hidden)&shy\(suffix)</p>", true)
       for encoding in [String.Encoding.utf16, .utf16LittleEndian, .utf16BigEndian] {
-        for gap in ["\u{200b}", "\u{e0100}", "文"] {
-          let markup = "<p>\(hidden)\(gap)\(suffix)</p>"
+        func wide(_ markup: String, _ expected: Bool) {
           let found = ClipPayload.containsAPIKey("OK", url: nil, formats: [html: markup.data(using: encoding)!])
-          precondition(found == (gap != "文"))
+          precondition(found == expected)
+        }
+        for gap in ["中", "也", "汉", "文"] {
+          wide("<p>\(hidden)\(gap)\(suffix)</p>", false)
+          wide("<p>中文  \(hidden)\(gap)\(suffix)</p>\r\n", false)
+          wide("<p>\(hidden)\(gap)\(suffix) \(hidden)\(suffix)</p>", true)
+          wide("<p>\(hidden)\(gap)\(suffix) %73k-\(suffix)\(suffix)</p>", true)
+        }
+        for gap in ["\u{200b}", "\u{e0100}", "\u{feff}", "\0", "&zwj;"] {
+          wide("<p>\(hidden)\(gap)\(suffix)</p>", true)
+        }
+        for (before, narrow, after) in [("s", "k-", ""), ("", "sk", "-"), ("sk", "-N", ""), ("sk-", "AN", "")] {
+          let mixed = ("<p>" + before).data(using: encoding)! + Data(narrow.utf8)
+            + (after + suffix + suffix + "</p>").data(using: encoding == .utf16 ? .utf16LittleEndian : encoding)!
+          precondition(ClipPayload.containsAPIKey("OK", url: nil, formats: [html: mixed]))
+        }
+        // A valid-looking wrapper and a harmless visible separator must
+        // never suppress a separate narrow or NUL-padded credential.
+        for start in ["sk-", "s\0k-", "%73k-", "&#115;k-"] {
+          var mixed = "<p>\(hidden)中\(suffix) ".data(using: encoding)!
+          mixed.append(Data("\(start)\(suffix)\0\(suffix)".utf8))
+          if !mixed.count.isMultiple(of: 2) { mixed.append(32) }
+          mixed.append("</p>".data(using: encoding == .utf16 ? .utf16LittleEndian : encoding)!)
+          precondition(ClipPayload.containsAPIKey("OK", url: nil, formats: [html: mixed]))
         }
       }
+      precondition(ClipPayload.containsAPIKey("s\0k-\(suffix)\0\(suffix)", url: nil))
+      for format in [html, rtf] {
+        check(format, "x\0\(hidden)\(suffix)", true)
+        check(format, "x\0%73k-\(suffix)\(suffix)", true)
+      }
+      print("PASS · visible UTF-16 separators and mixed-width NUL, entity and percent credentials")
       check(rtf, #"{\rtf1 \#(hidden)\'e2\'80\'ad\#(suffix)}"#, true)
       for split in [#"\'ad"#, #"\u-9408?\u-8960?"#] {
         let raw = "{\\rtf1\\ansi \(hidden)\(split)\(suffix)}"
@@ -495,6 +538,24 @@ struct ClipTests {
     let beforeMasked = history.items.map(\.id)
     put([masked])
     precondition(history.items.map(\.id) == beforeMasked)
+    let marker = NSPasteboard.PasteboardType("local.kyle.DropIsland.ocrExclusions.v1")
+    let bytes = bitmap.representation(using: .png, properties: [:])!
+    for change: NSPasteboard.PasteboardType? in [marker, .fileURL, .URL, nil] {
+      let check = ClipHistory(board: staging)
+      let late = NSPasteboardItem()
+      precondition(late.setString("https://example.invalid/image", forType: .URL))
+      let provider = LazyImage(bytes, adding: change)
+      precondition(late.setDataProvider(provider, forTypes: [.png]))
+      staging.clearContents()
+      precondition(staging.writeObjects([late]))
+      withExtendedLifetime(provider) { check.poll() }
+      if let change {
+        precondition(staging.types?.contains(change) == true && check.items.isEmpty)
+      } else {
+        precondition(check.items.first?.kind == .image)
+      }
+    }
+    print("PASS · lazy PNG providers adding OCR masks or replacing file URLs cannot bypass screening")
     var images: [ClipItem] = []
     var pixels: [Data] = []
     for (format, type) in [
@@ -547,6 +608,30 @@ struct ClipTests {
       return image
     }
 
+    do {
+      let mixed = ClipHistory(board: staging)
+      let file = scratch.appendingPathComponent("mixed.png")
+      try pixels[0].write(to: file)
+      let item = NSPasteboardItem()
+      precondition(item.setString(file.absoluteString, forType: .URL))
+      precondition(item.setData(pixels[0], forType: .png))
+      staging.clearContents()
+      precondition(staging.writeObjects([item]))
+      mixed.poll()
+      precondition(mixed.items.first?.payload == .files([file]))
+      precondition(mixed.write(mixed.items[0]))
+      precondition(staging.types?.contains(.fileURL) == true && staging.data(forType: .png) == nil)
+      for scheme in [" file:", "\u{200b}file:", "\u{feff}file:", "\tfile:", "fi\u{200c}le:", "fi\tle:"] {
+        let padded = NSPasteboardItem()
+        precondition(padded.setString(scheme + file.absoluteString.dropFirst(5), forType: .URL))
+        precondition(padded.setData(pixels[0], forType: .png))
+        staging.clearContents()
+        precondition(staging.writeObjects([padded]))
+        mixed.poll()
+        precondition(mixed.items.count == 1 && mixed.items.first?.payload == .files([file]))
+      }
+      print("PASS · a generic file URL with PNG replays the file, preserving its OCR exclusions")
+    }
     do {
       let repeated = ClipHistory(board: staging)
       func copyPNG() {

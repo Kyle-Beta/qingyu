@@ -15,7 +15,7 @@ enum CommandInput {
 
   @MainActor static func read(_ board: NSPasteboard) -> Self? {
     guard let snapshot = Model.PasteSnapshot(board) else { return nil }
-    let items = snapshot.items
+    let items = snapshot.entries
     let result: Self
     if snapshot.fileURLsOnly,
       let urls = board.readObjects(
@@ -23,14 +23,17 @@ enum CommandInput {
       urls.count == items.count
     {
       result = .files(urls)
-    } else if items.count == 1, let item = items.first,
-      snapshot.masks[0] != nil || !item.types.contains(.fileURL) {
-      if let type = item.availableType(from: Model.pasteImageFormats.map(\.0)),
+    } else if items.count == 1, let entry = items.first {
+      let item = entry.item
+      if let file = entry.file {
+        result = .files([file])
+      } else if let marked = entry.marked {
+        result = .image(marked.data, marked.type, masks: marked.masks)
+      } else if let type = item.availableType(from: Model.pasteImageFormats.map(\.0)),
         let data = item.data(forType: type)
       {
-        guard snapshot.masks[0] == nil || type == .png || type == .tiff else { return nil }
-        result = .image(data, type, masks: snapshot.masks[0] ?? .empty)
-      } else if snapshot.masks[0] == nil, let text = item.string(forType: .URL) ?? item.string(forType: .string),
+        result = .image(data, type)
+      } else if let text = item.string(forType: .URL) ?? item.string(forType: .string),
         !text.isEmpty
       {
         result = .text(text)

@@ -92,8 +92,10 @@ import AppKit
       let input = history.items.map { item in
         let url: String?
         if case .text(_, let address, _) = item.payload { url = address } else { url = nil }
+        // A repeat copy may reuse the card ID with a different source or
+        // rich payload. Only the copy that actually matched may be used.
         return ClipRow(
-          id: item.id.uuidString, title: item.title, body: item.searchable,
+          id: item.searchRevision.uuidString, title: item.title, body: item.searchable,
           source: item.sourceName ?? "", url: url)
       }
       let job = Task.detached(priority: .userInitiated) {
@@ -118,11 +120,7 @@ import AppKit
       let matches = await withTaskCancellationHandler(
         operation: { await job.value }, onCancel: { job.cancel() })
       guard !Task.isCancelled else { return }
-      let live = Set(history.items.map { $0.id.uuidString })
-      rows += matches.filter {
-        if case .local(_, let key) = $0.route { return live.contains(key) }
-        return false
-      }
+      rows += matches
     }
     guard !Task.isCancelled else { return }
     let capture = model.capture
@@ -140,7 +138,48 @@ import AppKit
         }
       }
     }
-    emit(rows)
+    // Every batch contains prior hits. A slow read can outlive a clipboard
+    // entry, a pin, or the masks on which an earlier OCR result depended.
+    var pinResults = [String: String]()
+    func publish(added: Bool) {
+      guard !Task.isCancelled else { return }
+      let before = rows.count
+      if includes(.clips), !rows.isEmpty {
+        let history = desktop.clips.state.history
+        history.expire(after: model.clipLifetime)
+        let live = Set(history.items.map(\.searchRevision))
+        rows.removeAll { row in
+          if case .local(.clips, let id) = row.route {
+            guard let revision = UUID(uuidString: id) else { return true }
+            return !live.contains(revision)
+          }
+          return false
+        }
+      }
+      if includes(.captures) {
+        let current = capture.textID.uuidString
+        let live = Set(capture.recentImages.compactMap { cachedRecognition($0)?.id })
+        rows.removeAll { row in
+          if case .local(.captures, let id) = row.route { return id != current && !live.contains(id) }
+          return false
+        }
+      }
+      if includes(.pins), !rows.isEmpty {
+        let live = Dictionary(uniqueKeysWithValues: capture.pictures.windows.map { ($0.searchID.uuidString, $0) })
+        rows.removeAll { row in
+          guard case .local(.pins, let id) = row.route else { return false }
+          guard let pin = live[id] else { return true }
+          guard let result = pinResults[id] else { return false }
+          guard let image = pin.displayedImage else { return true }
+          return cachedRecognition(image)?.id != result
+        }
+      }
+      if added || before != rows.count { emit(rows) }
+    }
+    publish(added: true)
+    // The last await may have failed or returned no matches. In that case
+    // there is no new hit to trigger publication of any removals.
+    defer { publish(added: false) }
     var seen = Set([capture.text])
     if includes(.captures) {
       for image in capture.recentImages {
@@ -149,21 +188,23 @@ import AppKit
           let hit = Self.excerpt(result.text, term), !hit.isEmpty
         else { continue }
         rows.append(.init(.local(.captures, result.id), hit, "text.viewfinder"))
-        emit(rows)
+        publish(added: true)
       }
     }
     if includes(.pins), !term.isEmpty {
       for pin in pins {
         guard !Task.isCancelled else { return }
         let route = CommandRoute.local(.pins, pin.searchID.uuidString)
-        guard !rows.contains(where: { $0.route == route }), let image = pin.displayedImage else {
+        guard capture.pictures.windows.contains(where: { $0 === pin }),
+          !rows.contains(where: { $0.route == route }), let image = pin.displayedImage else {
           continue
         }
         guard let result = await recognize(image), let hit = Self.excerpt(result.text, term),
           pin.displayedImage === image
         else { continue }
+        pinResults[pin.searchID.uuidString] = result.id
         rows.append(.init(route, hit, "pin", pin.searchGroup))
-        emit(rows)
+        publish(added: true)
       }
     }
   }
@@ -177,7 +218,9 @@ import AppKit
     switch scope {
     case .clips:
       history.expire(after: model.clipLifetime)
-      if let card = history.items.first(where: { $0.id.uuidString == key }) {
+      if let revision = UUID(uuidString: key),
+        let card = history.items.first(where: { $0.searchRevision == revision })
+      {
         let input = CommandInput(card.payload)
         if let ai {
           guard let text = input.text else {
@@ -238,7 +281,7 @@ import AppKit
     case .pins:
       if let pin = capture.pictures.windows.first(where: { $0.searchID.uuidString == key }) {
         if process, let image = pin.displayedImage, let data = image.tiffRepresentation {
-          palette.load(.image(data, .tiff))
+          palette.load(.image(data, .tiff, masks: .of(image)))
         } else {
           palette.close()
           capture.pictures.reveal(pin)

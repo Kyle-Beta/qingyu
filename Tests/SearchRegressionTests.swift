@@ -111,15 +111,19 @@ func checkSearchRegression(in screenshots: URL) async throws {
     // Two blocked detector calls and two pending operations exhaust the bound.
     // A fifth attempt must fail without retaining any more private images.
     let blocked = DispatchSemaphore(value: 0)
+    weak var pendingMasks: CaptureRedactions?
     for _ in 0..<4 {
       do {
+        let masks = try CaptureRedactions.restore([CGRect(x: 0, y: 0, width: 1, height: 1)])
+        pendingMasks = masks
         _ = try await CaptureVision.run(timeout: .milliseconds(60)) { _, _ in
           _ = blocked.wait(timeout: .now() + 4)
-          return "late"
+          return masks.isEmpty
         }
         preconditionFailure("Timeout must discard late results")
       } catch is CaptureVision.Timeout {}
     }
+    precondition(pendingMasks == nil, "Queued timeout retained the captured input")
     do {
       _ = try await CaptureVision.run(timeout: .seconds(1)) { _, _ in "unexpected" }
       preconditionFailure("Detector backlog must be bounded")
@@ -184,6 +188,37 @@ func checkSearchRegression(in screenshots: URL) async throws {
     let cancelled = await pending.value
     release.signal()
     precondition(cancelled == nil)
+    // A newly applied mask invalidates a result even when the original
+    // operation completes normally and the image retains its identity.
+    let changing = NSImage(size: image.size, flipped: false) { rect in
+      NSColor.white.setFill()
+      rect.fill()
+      return true
+    }
+    let (reads, reading) = AsyncStream<Void>.makeStream()
+    let resume = DispatchSemaphore(value: 0)
+    let inFlight = Task {
+      defer { reading.finish() }
+      return await search.recognize(changing) { _, masks in
+        precondition(masks.isEmpty)
+        reading.yield()
+        precondition(resume.wait(timeout: .now() + 4) == .success)
+        return [CaptureLine(text: "Stale", box: .zero)]
+      }
+    }
+    for await _ in reads {
+      CaptureRedactions.excludeAll.attach(to: changing)
+      resume.signal()
+      break
+    }
+    let dropped = await inFlight.value
+    precondition(dropped == nil)
+    let protected = await search.recognize(changing) { _, masks in
+      precondition(!masks.isEmpty)
+      return []
+    }
+    precondition(protected?.text == "")
+    print("PASS · masks changed during search prevent stale OCR publication and caching")
     let retried = await search.recognize(image) { _, exclusions in
       precondition(exclusions.isEmpty)
       return [CaptureLine(text: "Retry succeeded", box: .zero)]
@@ -253,6 +288,22 @@ func checkSearchRegression(in screenshots: URL) async throws {
     precondition(!linked.isEmpty)
     print("PASS · OCR rejects replaced files and managed symlinks, honors external target masks")
   }
+  do {
+    let image = NSImage(contentsOf: screenshots.appendingPathComponent("welcome.png"))!
+    let masks = try CaptureRedactions.restore([CGRect(x: 0.2, y: 0.3, width: 0.4, height: 0.1)])
+    masks.attach(to: image)
+    let pins = desktop.model.capture.pictures
+    let palette = desktop.commands
+    defer { pins.closeAll(); palette.close() }
+    precondition(pins.pin(image))
+    let pin = pins.windows[0]
+    search.execute(.pins, key: pin.searchID.uuidString, in: palette, process: true)
+    precondition(palette.input?.stageImage(on: board) == true)
+    precondition(board.types?.contains(.init("org.nspasteboard.TransientType")) == true)
+    let restored = CaptureRedactions.read(from: board.pasteboardItems!.first!)
+    precondition(restored.savedBoxes == masks.savedBoxes)
+    print("PASS · search forwards pin exclusions to command OCR and keeps the image transient")
+  }
   let commands = desktop.commands
   let capture = desktop.model.capture
   func read(_ name: String) async throws -> PaletteItem {
@@ -316,6 +367,94 @@ func checkSearchRegression(in screenshots: URL) async throws {
   precondition(commands.index == -1 && commands.feedback.contains("重新选择"))
   commands.close()
   print("PASS · incoming OCR refreshes all results without displacing unrelated selections")
+
+  do {
+    let history = desktop.clips.state.history
+    let pins = capture.pictures
+    defer { commands.close(); pins.closeAll(); history.clear() }
+    board.clearContents()
+    precondition(board.setString("needle42 clipboard", forType: .string))
+    history.poll()
+    precondition(history.items.count == 1)
+    for number in 1...3 {
+      let sample = NSImage(size: NSSize(width: 20, height: 20), flipped: false) { rect in
+        NSColor.white.setFill()
+        rect.fill()
+        return true
+      }
+      precondition(pins.pin(sample))
+      let pin = pins.windows.last!
+      pin.orderOut(nil)
+      let result = await search.recognize(pin.displayedImage!) { _, _ in
+        [CaptureLine(text: "needle42 image \(number)", box: .zero)]
+      }
+      precondition(result != nil)
+    }
+    var invalidated = false
+    var last = [String]()
+    await search.find("needle42", scope: .all, desktop: desktop) { rows in
+      last = rows.map(\.title)
+      if invalidated {
+        precondition(last == ["needle42 image 1"])
+      } else if last.contains("needle42 image 3") {
+        precondition(last.contains("needle42 clipboard"))
+        invalidated = true
+        CaptureRedactions.excludeAll.attach(to: pins.windows[2].displayedImage!)
+        pins.windows[1].close()
+        history.clear()
+      }
+    }
+    precondition(invalidated && last == ["needle42 image 1"])
+
+    // Expiry after the final batch must not leave text in the open palette.
+    board.clearContents()
+    precondition(board.setString("needle42 expired", forType: .string))
+    history.poll()
+    precondition(commands.preparePanel(nil) != nil)
+    commands.scope = .clips
+    commands.query = "needle42"
+    try await settled()
+    precondition(commands.rows.count == 1)
+    commands.index = 0
+    let original = history.items[0]
+    let stale = commands.rows[0]
+    board.clearContents()
+    precondition(board.setString("needle42 expired", forType: .string))
+    history.poll()
+    precondition(history.items.count == 1 && history.items[0].id == original.id)
+    precondition(history.items[0].searchRevision != original.searchRevision)
+    precondition(commands.rows.isEmpty && commands.index == -1)
+    commands.execute(stale, keep: true)
+    precondition(commands.input == nil && commands.feedback.contains("已移除"))
+    commands.query = "expired"
+    try await settled()
+    precondition(commands.rows.count == 1 && commands.rows[0].id != stale.id)
+    commands.index = 0
+    history.clear()
+    precondition(commands.rows.isEmpty && commands.index == -1)
+    print("PASS · repeat copies invalidate search actions even when the clipboard card ID is reused")
+    commands.query = ""
+    commands.scope = .pins
+    try await settled()
+    let selection = CommandRoute.local(.pins, pins.windows.first!.searchID.uuidString)
+    let closing = CommandRoute.local(.pins, pins.windows.last!.searchID.uuidString)
+    precondition(commands.rows.contains { $0.route == closing })
+    commands.index = commands.rows.firstIndex { $0.route == selection }!
+    pins.windows.last!.close()
+    precondition(!commands.rows.contains { $0.route == closing })
+    precondition(commands.rows.indices.contains(commands.index) && commands.rows[commands.index].route == selection)
+    print("PASS · search removes expired clipboard, closed pins and re-masked OCR hits across batches")
+
+    let replacement = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".tiff")
+    defer { try? FileManager.default.removeItem(at: replacement) }
+    try pins.windows.last!.displayedImage!.tiffRepresentation!.write(to: replacement)
+    let oldPin = commands.rows[commands.index]
+    precondition(pins.windows.first!.replaceImage(at: replacement))
+    precondition(!commands.rows.contains { $0.route == selection } && commands.index == -1)
+    commands.execute(oldPin, keep: true)
+    precondition(commands.input == nil && commands.feedback.contains("已移除"))
+    print("PASS · replacing a pin invalidates old actions without closing the window")
+  }
 
   // Both representations are unsuitable for sending, for different reasons.
   // The AI action must screen the displayed URL rather than the hidden title.

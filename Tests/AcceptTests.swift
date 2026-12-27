@@ -125,6 +125,65 @@ extension IslandTests {
     let count = model.files.count
     precondition(!paste([image(png), orphan]) && model.files.count == count)
     precondition(CommandInput.read(board) == nil)
+
+    // A local image can be advertised as public.url and a bare PNG.
+    // Commands and pins must honor the same file masks as direct paste.
+    let protected = root.appendingPathComponent("masked\u{200b} name.png")
+    try png.write(to: protected)
+    try masks.store(on: protected)
+    for type in [NSPasteboard.PasteboardType.URL, .fileURL] {
+      let both = image(png)
+      precondition(both.setString(protected.absoluteString, forType: type))
+      precondition(paste([both]) && model.files.contains(protected))
+      guard case .files(let files) = CommandInput.read(board) else {
+        preconditionFailure("A raster preview must not discard file exclusions")
+      }
+      precondition(files == [protected])
+      let pin = PinnedPictures.clipboardImage(board)!
+      precondition(CaptureRedactions.of(pin).savedBoxes == boxes)
+    }
+
+    let local = image(png)
+    precondition(local.setString("file://LOCALHOST" + protected.absoluteString.dropFirst(7), forType: .URL))
+    precondition(paste([local]))
+    precondition(CaptureRedactions.of(PinnedPictures.clipboardImage(board)!).savedBoxes == boxes)
+    let port = image(png)
+    precondition(port.setString("file://localhost:123" + protected.absoluteString.dropFirst(7), forType: .URL))
+    precondition(!paste([port]) && CommandInput.read(board) == nil && PinnedPictures.clipboardImage(board) == nil)
+    for prefix in [" file:", "\u{200B}file:", "f\u{200C}ile:", "fi\tle:"] {
+      let suspect = image(png)
+      precondition(suspect.setString(prefix + protected.absoluteString.dropFirst(5), forType: .URL))
+      precondition(!paste([suspect]) && CommandInput.read(board) == nil)
+      precondition(PinnedPictures.clipboardImage(board) == nil)
+    }
+
+    func protectedItem() -> NSPasteboardItem {
+      let item = image(png)
+      precondition(masks.write(to: item))
+      return item
+    }
+    precondition(paste([image(png), protectedItem()]))
+    precondition(CaptureRedactions.of(PinnedPictures.clipboardImage(board)!).isEmpty)
+    precondition(paste([string("标题"), protectedItem()]))
+    precondition(CaptureRedactions.of(PinnedPictures.clipboardImage(board)!).savedBoxes == boxes)
+    precondition(paste([protectedItem()]))
+    let old = Model.PasteSnapshot(board)!
+    let generation = board.changeCount
+    ctx.setFillColor(red: 1, green: 0, blue: 0, alpha: 1)
+    ctx.fill(CGRect(x: 0, y: 0, width: 16, height: 12))
+    let alternate = NSBitmapImageRep(cgImage: ctx.makeImage()!).representation(using: .png, properties: [:])!
+    precondition(board.setData(alternate, forType: .png) && board.changeCount == generation)
+    precondition(!old.unchanged(on: board))
+
+    let rotated = root.appendingPathComponent("rotated.jpg")
+    let jpeg = CGImageDestinationCreateWithURL(rotated as CFURL, "public.jpeg" as CFString, 1, nil)!
+    CGImageDestinationAddImage(jpeg, ctx.makeImage()!, [kCGImagePropertyOrientation: 6] as CFDictionary)
+    precondition(CGImageDestinationFinalize(jpeg))
+    try masks.store(on: rotated)
+    precondition(paste([rotated as NSURL]))
+    let rotatedPin = PinnedPictures.clipboardImage(board)!
+    precondition(CaptureRedactions.of(rotatedPin).savedBoxes == CaptureRedactions.excludeAll.savedBoxes)
+    print("PASS · file URL previews, per-item pin masks, rotated pins and in-place raster replacement")
     print("PASS · direct paste and command OCR keep per-image masks, reject marker changes and block corrupt exclusions")
     print("PASS · Finder, multiple images and text, mixed items, alternate representations and rollback")
   }
