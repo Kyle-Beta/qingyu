@@ -166,9 +166,35 @@ struct RenameEditor: View {
       revision += 1
     }
   }
+  private func previewRow(_ step: RenameStep) -> some View {
+    HStack(spacing: 10) {
+      Text(step.from.lastPathComponent)
+        .frame(width: 236, alignment: .leading).help(step.from.path)
+      Image(systemName: "arrow.right").font(.caption).foregroundStyle(.secondary)
+        .accessibilityHidden(true)
+      if let warning = step.warning {
+        Label(warning, systemImage: "exclamationmark.triangle.fill")
+          .foregroundStyle(.red).help(warning)
+      } else {
+        Text(step.to.lastPathComponent)
+          .foregroundStyle(step.changed ? Color.primary : Color.secondary)
+          .help(step.to.path)
+      }
+      Spacer(minLength: 0)
+    }
+    .lineLimit(1).truncationMode(.middle)
+    .padding(.horizontal, 10).frame(height: 32)
+    .accessibilityElement(children: .combine)
+  }
+
   var body: some View {
-    VStack(spacing: 14) {
-      VStack(alignment: .leading, spacing: 12) {
+    VStack(alignment: .leading, spacing: 14) {
+      HStack {
+        Text("批量重命名").font(.title3.weight(.semibold))
+        Spacer()
+        Text("保留扩展名，在原位置改名").font(.callout).foregroundStyle(.secondary)
+      }
+      VStack(spacing: 10) {
         HStack {
           TextField("统一名称（留空保留原名）", text: $rule.base)
           TextField("前缀", text: $rule.prefix)
@@ -178,53 +204,42 @@ struct RenameEditor: View {
           TextField("查找", text: $rule.find)
           TextField("替换为", text: $rule.replacement)
         }.disabled(!rule.base.isEmpty)
-        HStack {
+        HStack(spacing: 14) {
           Toggle("按暂存顺序编号", isOn: $rule.numbered)
-          Stepper("起始 \(rule.start)", value: $rule.start, in: 0...9999).disabled(!rule.numbered)
+          Stepper("起始 \(rule.start)", value: $rule.start, in: 0...9999)
+            .monospacedDigit().disabled(!rule.numbered)
           Spacer()
-          Text("保留扩展名 · 原位置改名").foregroundStyle(.secondary)
         }
-      }.disabled(done || saving).padding(.horizontal, 20).padding(.top, 18)
-        .frame(width: 600)
-
-      VStack(spacing: 10) {
-        ScrollView {
-          LazyVStack(spacing: 0) {
-            ForEach(rows) { step in
-              HStack {
-                Text(step.from.lastPathComponent).frame(width: 236, alignment: .leading).help(
-                  step.from.path)
-                Image(systemName: "arrow.right").foregroundStyle(.secondary)
-                Text(step.warning.map { "⚠ " + $0 } ?? step.to.lastPathComponent)
-                  .foregroundStyle(
-                    step.warning != nil ? Color.red : step.changed ? Mono.ink : .secondary
-                  )
-                  .frame(maxWidth: .infinity, alignment: .leading).help(step.to.path)
-              }.lineLimit(1).truncationMode(.middle).padding(7)
-              Divider()
-            }
+      }
+      .textFieldStyle(.roundedBorder)
+      .disabled(done || saving)
+      ScrollView {
+        LazyVStack(spacing: 0) {
+          ForEach(rows) { step in
+            previewRow(step)
+            if step.id != rows.last?.id { Divider().padding(.horizontal, 10) }
           }
-        }.scrollHint().frame(height: 208).background(
-          Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 10))
-        HStack {
-          Text(saving ? "正在处理…" : message.isEmpty ? "共 \(urls.count) 项 · 改名后可在此撤销" : message)
-            .font(.callout).lineLimit(2).help(message)
-          Spacer()
-          Button(done ? "完成" : "取消") { close() }.keyboardShortcut(.cancelAction)
-          if done {
-            Button("撤销改名") { commit(undo: true) }
-          } else {
-            Button("重命名 \(preview.filter(\.changed).count) 项") { commit(undo: false) }
-              .buttonStyle(.borderedProminent)
-              .disabled(
-                ready != rule || !preview.contains(where: \.changed)
-                  || preview.contains { $0.warning != nil })
-          }
-        }.disabled(saving)
-      }.padding(.horizontal, 20).padding(.bottom, 16)
+        }.padding(.vertical, 4)
+      }.scrollHint().shelfSurface().accessibilityLabel("重命名预览")
+      HStack(spacing: 8) {
+        Text(saving ? "正在处理…" : message.isEmpty ? "共 \(urls.count) 项 · 改名后可在此撤销" : message)
+          .font(.callout).foregroundStyle(.secondary).lineLimit(2).help(message)
+        Spacer(minLength: 0)
+        Button(done ? "完成" : "取消") { close() }.keyboardShortcut(.cancelAction)
+        if done {
+          Button("撤销改名") { commit(undo: true) }
+        } else {
+          Button("重命名 \(preview.filter(\.changed).count) 项") { commit(undo: false) }
+            .buttonStyle(.borderedProminent)
+            .disabled(ready != rule || !preview.contains(where: \.changed)
+              || preview.contains { $0.warning != nil })
+        }
+      }.disabled(saving)
     }
+    .padding(20)
     .frame(width: 600, height: 448)
-    .background(Mono.paper).tint(Mono.ink)
+    .background(GlassBackdrop(radius: 0))
+    .isletButtonTheme()
     .task(id: rule) { await refresh() }
     .task(id: revision) { if revision > 0 { await refresh() } }
     .onChange(of: rule) { message = "" }

@@ -110,6 +110,9 @@ final class ClipStore {
       let record = try read(ClipRecord.self, from: url(position))
       guard (0...remaining).contains(record.byteCount) else { throw CocoaError(.fileReadCorruptFile) }
       remaining -= record.byteCount
+      // Older backups may contain a sensitive address only in HTML or RTF.
+      if case .text(let value, let url, let formats) = record.payload,
+        ClipPayload.containsAPIKey(value, url: url, formats: formats) { continue }
       records.append((position, record))
     }
     let active = Set(records.map { $0.0.id })
@@ -158,6 +161,13 @@ final class ClipBackup {
   private var enabled = false
   private var unread = false
   private var generation = 0
+  private final class Restore {
+    // Written on queue and read on the main actor only after the job completes.
+    var result: Result<([ClipItem], [ClipGroup]), Error>!
+    var removed: [ClipItem] = []
+  }
+  private var restoring: Restore?
+  var isRestoring: Bool { restoring != nil }
   var report: (String) -> Void = { _ in }
 
   init(store: ClipStore = ClipStore()) { self.store = store }
@@ -166,15 +176,19 @@ final class ClipBackup {
     self.state = state
     self.enabled = enabled
     if enabled {
-      do {
-        let lifetime = state.lifetime()
-        let (records, groups) = try queue.sync { try store.load(lifetime: lifetime) }
-        state.history.restoreBackup(records)
-        state.groups = groups
-      } catch {
-        unread = true
-        report("无法读取剪贴板备份，已保留原文件。请检查钥匙串和文件权限后重启。")
+      let session = Restore()
+      restoring = session
+      let lifetime = state.lifetime()
+      state.history.willRemove = { [weak session] item in session?.removed.append(item) }
+      let read = DispatchWorkItem { [weak self, store] in
+        session.result = Result {
+          let (records, groups) = try store.load(lifetime: lifetime)
+          // Classification can also be expensive for a large batch.
+          return (records.map { $0.1.item(at: $0.0) }, groups)
+        }
+        Task { @MainActor in self?.finishRestore(session) }
       }
+      queue.async(execute: read)
     }
     state.didClearHistory = { [weak self] in self?.erase() }
     state.history.$items.map { $0.map(ClipPosition.init) }.removeDuplicates()
@@ -184,6 +198,32 @@ final class ClipBackup {
     if !enabled { erase() }
   }
 
+  private func finishRestore(_ session: Restore) {
+    guard restoring === session, let state else { return }
+    state.history.willRemove = nil
+    restoring = nil
+    do {
+      let (items, groups) = try session.result.get()
+      let ids = state.history.restoreBackup(items, removed: session.removed, lifetime: state.lifetime())
+      func remap(_ mapping: [UUID: UUID]) -> [ClipGroup] {
+        groups.map { original in
+          var group = original
+          group.members = Set(group.members.compactMap { mapping[$0] })
+          return group
+        }
+      }
+      if !session.removed.isEmpty {
+        let pins = Set(items.lazy.filter(\.pinned).compactMap { ids.deleted[$0.id] })
+        state.mergeUndoMetadata(pins: pins, groups: remap(ids.deleted), saved: items)
+      }
+      state.groups.append(contentsOf: remap(ids.active))
+      schedule()
+    } catch {
+      unread = true
+      report("无法读取剪贴板备份，已保留原文件。请检查钥匙串和文件权限后重启。")
+    }
+  }
+
   func setEnabled(_ value: Bool) {
     guard enabled != value else { return }
     enabled = value
@@ -191,6 +231,8 @@ final class ClipBackup {
   }
 
   private func erase() {
+    restoring = nil
+    state?.history.willRemove = nil
     pending?.cancel()
     generation += 1
     do {
@@ -203,7 +245,7 @@ final class ClipBackup {
   }
 
   private func schedule() {
-    guard enabled, !unread else { return }
+    guard enabled, !unread, restoring == nil else { return }
     pending?.cancel()
     pending = Task { [weak self] in
       do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
@@ -239,6 +281,12 @@ final class ClipBackup {
   }
 
   func flush() -> Bool {
+    // A manual flush, sleep or quit can precede the main-actor completion.
+    // Join the serial reader here so an empty snapshot never replaces its index.
+    if let restoring {
+      queue.sync {}
+      finishRestore(restoring)
+    }
     pending?.cancel()
     return save(wait: true)
   }

@@ -38,7 +38,10 @@ final class ClipPicturePanel {
   }
 
   func show(_ item: ClipItem, above strip: NSWindow) {
-    guard let display = strip.screen, item.canPreview else {
+    // An ordered strip can briefly have no screen during a display or Space transition.
+    guard item.canPreview, let display = strip.screen ?? NSScreen.screens.first(where: {
+      $0.frame.contains(CGPoint(x: strip.frame.midX, y: strip.frame.midY))
+    }) else {
       return
     }
     let y = strip.frame.maxY + 12
@@ -58,6 +61,9 @@ final class ClipPicturePanel {
       width = min(display.visibleFrame.width - 32, 760)
       viewHeight = min(height, 480)
       let scroll = NSTextView.scrollableTextView()
+      scroll.borderType = .noBorder
+      scroll.drawsBackground = true
+      scroll.backgroundColor = .textBackgroundColor
       scroll.hasVerticalScroller = false
       scroll.hasHorizontalScroller = false
       scroll.frame = NSRect(x: 0, y: 0, width: width, height: viewHeight)
@@ -67,7 +73,8 @@ final class ClipPicturePanel {
       text.textContainerInset = NSSize(width: 18, height: 18)
       text.font = item.suggestion == .code || item.suggestion == .json
         ? .monospacedSystemFont(ofSize: 14, weight: .regular) : .systemFont(ofSize: 16)
-      text.textColor = .labelColor
+      text.drawsBackground = false
+      text.textColor = .textColor
       text.string = item.searchable
       text.setAccessibilityLabel("剪贴板全文")
       scroll.wantsLayer = true
@@ -96,7 +103,10 @@ final class ClipPicturePanel {
     window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
     window.contentView = content
     window.setFrame(frame, display: true)
-    if window.parent == nil { strip.addChildWindow(window, ordered: .above) }
+    if window.parent !== strip {
+      window.parent?.removeChildWindow(window)
+      strip.addChildWindow(window, ordered: .above)
+    }
     currentID = item.id
     panel = window
     window.orderFrontRegardless()

@@ -18,11 +18,11 @@ struct OrganizerSettings: View {
   var body: some View {
     Section {
       HStack {
-        Image(systemName: "folder.fill").foregroundStyle(.blue)
+        Image(systemName: "folder.fill").foregroundStyle(ButtonTheme.current.color)
         if let url = organizer.folder {
           Button((url.path as NSString).abbreviatingWithTildeInPath) {
             NSWorkspace.shared.open(url)
-          }.buttonStyle(.link).lineLimit(1).truncationMode(.middle).help(url.path)
+          }.isletLink().lineLimit(1).truncationMode(.middle).help(url.path)
         } else {
           Text("未选择文件夹").foregroundStyle(.secondary)
         }

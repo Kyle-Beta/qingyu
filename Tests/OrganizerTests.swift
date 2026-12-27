@@ -47,6 +47,60 @@ enum OrganizerTests {
     await organizer.undo()
     precondition(organizer.last == nil && exists("原有.pdf") && !exists("文件/原有.pdf"))
 
+    // Simulate a shelf drop between moves and during undo. Use a directory
+    // alias so the live update must also refresh the protected inode set.
+    let alias = root.appendingPathComponent("引用")
+    try fm.createSymbolicLink(at: alias, withDestinationURL: folder)
+    for name in ["1.pdf", "2.pdf", "3.pdf"] { try create(name) }
+    organizer.protectedPaths = {
+      exists("文件/1.pdf") ? [alias.appendingPathComponent("3.pdf").path] : []
+    }
+    await organizer.scan()
+    await organizer.confirm(["1.pdf", "2.pdf", "3.pdf"])
+    precondition(exists("文件/1.pdf") && exists("文件/2.pdf") && exists("3.pdf"))
+    organizer.protectedPaths = {
+      exists("1.pdf") ? [alias.appendingPathComponent("文件/2.pdf").path] : []
+    }
+    await organizer.undo()
+    precondition(exists("1.pdf") && exists("文件/2.pdf") && organizer.last?.moves.count == 1)
+    organizer.protectedPaths = { [] }
+    await organizer.undo()
+    precondition(exists("2.pdf") && organizer.last == nil)
+    print("PASS · organizer refreshes live references before moving or undoing each file")
+
+    // An external process can retarget the same shelf link between moves.
+    // No model change (or change to the protected path string) is required.
+    let reference = root.appendingPathComponent("当前文档")
+    func pointTo(_ name: String) {
+      try? fm.removeItem(at: reference)
+      try! fm.createSymbolicLink(at: reference, withDestinationURL: file(name))
+    }
+    pointTo("1.pdf")
+    organizer.protectedPaths = {
+      if exists("文件/2.pdf") { pointTo("3.pdf") }
+      return [reference.path]
+    }
+    await organizer.scan()
+    await organizer.confirm(["1.pdf", "2.pdf", "3.pdf"])
+    precondition(exists("1.pdf") && exists("文件/2.pdf") && exists("3.pdf"))
+    precondition(fm.fileExists(atPath: reference.path))
+    organizer.protectedPaths = { [] }
+    await organizer.undo()
+    await organizer.scan()
+    await organizer.confirm(["1.pdf", "2.pdf", "3.pdf"])
+    pointTo("文件/1.pdf")
+    organizer.protectedPaths = {
+      if exists("2.pdf") { pointTo("文件/3.pdf") }
+      return [reference.path]
+    }
+    await organizer.undo()
+    precondition(exists("文件/1.pdf") && exists("2.pdf") && exists("文件/3.pdf"))
+    precondition(fm.fileExists(atPath: reference.path) && organizer.last?.moves.count == 2)
+    organizer.protectedPaths = { [] }
+    await organizer.undo()
+    precondition(organizer.last == nil)
+    print("PASS · retargeting a protected link during a batch protects the new target on move and undo")
+
     var notices = [Bool]()
     organizer.notify = { _, error in notices.append(error) }
     organizer.protectedPaths = { [file("暂存.pdf").standardizedFileURL.path] }
@@ -103,6 +157,23 @@ enum OrganizerTests {
     restored.processing = { false }
     try await waitFor("岛内任务结束") { exists("文件/下载.pdf") && !restored.working }
     precondition(exists("暂停期间.pdf") && exists("新增.pdf"))
+
+    // Become busy after the first move. No additional directory event should
+    // be needed to finish, and a newly protected file must stay in place.
+    var interrupted = false
+    restored.processing = {
+      if exists("文件/101.pdf") { interrupted = true }
+      return interrupted
+    }
+    for name in ["101.pdf", "102.pdf", "103.pdf"] { try create(name) }
+    try await waitFor("整理中途变忙") { interrupted && !restored.working }
+    precondition(exists("102.pdf") && exists("103.pdf"))
+    restored.protectedPaths = { [file("103.pdf").standardizedFileURL.path] }
+    restored.processing = { false }
+    try await waitFor("空闲后重新检查未处理文件") { exists("文件/102.pdf") && !restored.working }
+    precondition(exists("103.pdf") && !exists("文件/103.pdf"))
+    print("PASS · interrupted watch batches retry after idle and recheck live protection")
+
     try fm.moveItem(at: folder, to: root.appendingPathComponent("移动后"))
     try await waitFor("监听文件夹已移动") { !restored.enabled }
     print("Organizer tests passed")

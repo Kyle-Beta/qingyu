@@ -183,7 +183,11 @@ final class Model: NSObject, ObservableObject, NSSharingServiceDelegate {
   var openClipSettings = {}
   @Published var selectedID: UUID?
   var hoveredID: UUID?
+  var quickAI: (String,String) -> String? = { _,_ in nil }
+  var openCommands: (CommandInput?) -> Void = { _ in }
+  var runStatusAction: (StatusAction) -> Void = { _ in }
   var openSettings = {}
+  var openAppearance = {}
   var installUpdate: (String, URL) async -> String = { _, _ in "当前不能自动更新。" }
   var togglePreview: (Int) -> Void = { _ in }
   var closePreview = {}
@@ -282,6 +286,9 @@ final class Model: NSObject, ObservableObject, NSSharingServiceDelegate {
   private(set) var fileRecommendation = ActionRecommendation(kinds: [], draft: nil)
   @Published var entries: [Entry] = [] {
     didSet {
+      if !settings.password.isEmpty, Set(oldValue.map(\.id)) != Set(entries.map(\.id)) {
+        settings.password = ""
+      }
       shelfURLs = entries.map(\.url)
       var names = Set<String>()
       var repeated = Set<String>()
@@ -387,8 +394,12 @@ final class Model: NSObject, ObservableObject, NSSharingServiceDelegate {
   @Published private(set) var clearNotice = ""
   private(set) var clearDeadline = Date.distantPast
   var canClearPage: Bool {
-    !busy && cleared == nil && (editing ? !draft.isEmpty : !entries.isEmpty)
+    canEditShelf && !capture.selecting && !capture.pictures.annotating
+      && recording == nil && cleared == nil
+      && (editing ? !draft.isEmpty : !entries.isEmpty)
   }
+  // Only an explicit click on the result page should discard its source.
+  var canClearFromShortcut: Bool { outcome == nil && canClearPage }
 
   func finishClear() {
     expiry?.cancel()
@@ -491,13 +502,29 @@ final class Model: NSObject, ObservableObject, NSSharingServiceDelegate {
   func add(_ urls: [URL]) {
     guard !busy else { return }
     closePreview()
-    resetArchive()
     editing = false
     error = ""
     outcome = nil
+    // A newly dropped file can replace an archive at exactly the same URL.
+    resetArchive()
     var seen = Set(entries.map { $0.url.standardizedFileURL })
-    let additions = urls.filter { seen.insert($0.standardizedFileURL).inserted }.map(Entry.init)
-    entries.append(contentsOf: additions)
+    var repeated = Set<URL>()
+    let additions = urls.filter {
+      let key = $0.standardizedFileURL
+      if seen.insert(key).inserted { return true }
+      repeated.insert(key)
+      return false
+    }.map(Entry.init)
+    if repeated.isEmpty {
+      entries.append(contentsOf: additions)
+    } else {
+      // Re-dropping an archive authorizes the new file at this path. Keep the
+      // selected row and its position while refreshing its file identity.
+      entries = entries.map { entry in
+        entry.kind == .archive && repeated.contains(entry.url.standardizedFileURL)
+          ? Entry(entry.url, id: entry.id) : entry
+      } + additions
+    }
     if let last = additions.last { selectedID = last.id }
   }
 
@@ -517,7 +544,7 @@ final class Model: NSObject, ObservableObject, NSSharingServiceDelegate {
     }
   }
 
-  static let pasteImageFormats: [(NSPasteboard.PasteboardType, String)] = [
+  nonisolated static let pasteImageFormats: [(NSPasteboard.PasteboardType, String)] = [
     (.png, "png"), (.tiff, "tiff"), (.init("public.jpeg"), "jpg"),
     (.init("public.heic"), "heic"), (.init("public.heif"), "heif"),
     (.init("org.webmproject.webp"), "webp"), (.init("com.compuserve.gif"), "gif"),
@@ -639,15 +666,23 @@ final class Model: NSObject, ObservableObject, NSSharingServiceDelegate {
       return
     }
     let urls = inputs ?? shelfURLs
+    var options = settings
+    if options.secret != nil && (action == .browse || action == .unpack) {
+      for entry in entries { options.passwordSources[entry.url] = entry.archiveSource }
+      guard urls.allSatisfy({ options.passwordSources[$0] != nil }) else {
+        resetArchive()
+        error = ArchiveTool.SourceChanged().localizedDescription
+        return
+      }
+    }
     operation = action
     progress = 0
     cancelling = false
-    let options = settings
     if action != .browse { settings.password = "" }
-    active = Task.detached(priority: .userInitiated) { [self, outputRoot, draft, limit] in
+    active = Task.detached(priority: .userInitiated) { [self, outputRoot, draft, limit, options] in
       do {
         if action == .browse, let url = urls.first {
-          let list = try await ArchiveTool.list(url, password: options.secret)
+          let list = try await ArchiveTool.list(url, password: options.secret, source: options.passwordSources[url])
           try Task.checkCancellation()
           await loaded(list)
           return
@@ -665,6 +700,7 @@ final class Model: NSObject, ObservableObject, NSSharingServiceDelegate {
         }
         await finish(output, message: "")
       } catch {
+        if error is ArchiveTool.SourceChanged { await resetArchive() }
         await finish(nil, message: Task.isCancelled ? "操作已取消" : error.localizedDescription)
       }
     }

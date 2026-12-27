@@ -115,11 +115,13 @@ final class Organizer: ObservableObject {
         let ready = candidates.filter { $0 == previous[$0.name] && $0.stamp.size > 0 }
         previous = Dictionary(uniqueKeysWithValues: candidates.map { ($0.name, $0) })
         if !ready.isEmpty, !processing() {
-          let moved = await apply(Batch(folder: folder, moves: ready))
+          let result = await apply(Batch(folder: folder, moves: ready))
           try Task.checkCancellation()
-          for move in ready {
+          // A new task can interrupt a batch. Keep the unvisited suffix in
+          // previous so it is sampled again even without a directory event.
+          for move in ready.prefix(result.attempted) {
             previous[move.name] = nil
-            if !moved.contains(move.name) { ignored.insert(move.name) }
+            if !result.moved.contains(move.name) { ignored.insert(move.name) }
           }
         }
         // Writing into a new, initially empty file may not emit another directory event.
@@ -161,20 +163,40 @@ final class Organizer: ObservableObject {
     await apply(last, undo: true)
   }
 
+  private func currentProtection() -> Set<String>? {
+    processing() ? nil : protectedPaths()
+  }
+
   @discardableResult
-  private func apply(_ batch: Batch, undo: Bool = false) async -> Set<String> {
+  private func apply(_ batch: Batch, undo: Bool = false) async -> (moved: Set<String>, attempted: Int) {
     guard !processing() else {
       status = "请在岛内任务完成后重试"
-      return []
+      return ([], 0)
     }
     working = true
     defer { working = false }
-    let protected = protectedPaths()
-    let done = await Task.detached {
-      batch.folder.apply(batch.moves, undo: undo, protected: protected)
+    let (done, attempted) = await Task.detached {
+      var protection = SortFolder.Protection([])
+      var done: [SortFolder.Move] = []
+      for (index, move) in batch.moves.enumerated() {
+        // Drops, pending screenshots and undo references can change during a
+        // long batch. Recheck after resolving potentially slow aliases too.
+        // If references keep changing, skip this item rather than moving
+        // against stale information or indefinitely stalling the batch.
+        for _ in 0..<3 {
+          guard let paths = await self.currentProtection() else { return (done, index) }
+          if protection.paths != paths {
+            protection = SortFolder.Protection(paths)
+            continue
+          }
+          if batch.folder.apply(move, undo: undo, protection: protection) { done.append(move) }
+          break
+        }
+      }
+      return (done, batch.moves.count)
     }.value
     let moved = Set(done.map(\.name))
-    let count = batch.moves.count - done.count
+    let count = (enabled ? attempted : batch.moves.count) - done.count
     if undo {
       last =
         count == 0
@@ -183,8 +205,9 @@ final class Organizer: ObservableObject {
       last = Batch(folder: batch.folder, moves: done)
     }
     let summary = (undo ? "已移回 " : "已整理 ") + "\(done.count) 个文件"
-    status = summary + (count > 0 ? "，跳过 \(count) 个（重名、变更、占用或权限）" : "")
-    notify(summary + (count > 0 ? " · 跳过 \(count) 个" : ""), false)
-    return moved
+    let waiting = enabled && attempted < batch.moves.count ? " · 其余文件将在空闲后重试" : ""
+    status = summary + (count > 0 ? "，跳过 \(count) 个（重名、变更、占用或权限）" : "") + waiting
+    if attempted > 0 { notify(summary + (count > 0 ? " · 跳过 \(count) 个" : "") + waiting, false) }
+    return (moved, attempted)
   }
 }

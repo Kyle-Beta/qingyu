@@ -60,7 +60,7 @@ struct IslandJobsView: View {
           "checkmark.circle.fill",
         ][row.phase.rawValue]
       )
-      .foregroundStyle([Color.orange, .red, .blue, .green][row.phase.rawValue]).frame(width: 16)
+      .foregroundStyle([Color.orange, .red, ButtonTheme.current.color, .green][row.phase.rawValue]).frame(width: 16)
       if let page = row.page {
         Button {
           model.openWebReminder(row)
@@ -95,7 +95,7 @@ struct IslandJobsView: View {
       }
       Spacer(minLength: 0)
       if row.phase != .completed, let origin = row.origin, origin.app != nil {
-        Button(origin.title) { feedback = origin.open() ?? "" }.buttonStyle(.link).lineLimit(1)
+        Button(origin.title) { feedback = origin.open() ?? "" }.isletLink().lineLimit(1)
       }
       if row.phase == .completed {
         Text(row.age(at: now)).foregroundStyle(.secondary).monospacedDigit().fixedSize()
@@ -120,7 +120,14 @@ struct IslandJobsView: View {
     let running = live.rows.filter { $0.phase == .running }
     TimelineView(.periodic(from: .now, by: 30)) { context in
       if pending.isEmpty && running.isEmpty && !model.busy && live.recent.isEmpty {
-        Label("暂无任务", systemImage: "checkmark.circle").foregroundStyle(.secondary)
+        VStack(spacing: 7) {
+          Image(systemName: "checklist")
+            .font(.system(size: 27, weight: .regular)).foregroundStyle(.secondary)
+            .accessibilityHidden(true)
+          Text("暂无任务").font(.system(size: 14, weight: .medium))
+          Button("搜索功能  ⌘K") { model.openCommands(nil) }
+            .isletLink().font(.system(size: 12))
+        }
       } else {
         ScrollView {
           LazyVStack(alignment: .leading, spacing: 1) {
@@ -136,9 +143,9 @@ struct IslandJobsView: View {
                   model.showingLive = false
                 } label: {
                   HStack(spacing: 10) {
-                    Image(systemName: action.info.1).foregroundStyle(.blue).frame(width: 16)
+                    Image(systemName: action.info.1).foregroundStyle(ButtonTheme.current.color).frame(width: 16)
                     Text(action.info.0).lineLimit(1)
-                    ProgressView(value: model.progress).progressViewStyle(.linear).tint(.blue)
+                    ProgressView(value: model.progress).progressViewStyle(.linear).tint(ButtonTheme.current.color)
                     Text("\(Int(model.progress * 100))%").monospacedDigit().frame(
                       width: 42, alignment: .trailing)
                     Image(systemName: "chevron.right").foregroundStyle(.secondary)

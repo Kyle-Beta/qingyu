@@ -20,7 +20,7 @@ final class ScreenshotMarkup {
   }
 
   let source: CGImage
-  let original: Data
+  private let original: Data?
   let logicalSize: CGSize
   private(set) var marks: [Mark] = []
   // One history operation per gesture; do not save every drag event.
@@ -38,6 +38,14 @@ final class ScreenshotMarkup {
     self.original = data
     source = image
     logicalSize = NSImage(data: data)?.size ?? CGSize(width: image.width, height: image.height)
+  }
+
+  // A freshly cropped display already has native pixels. Avoid an encode/decode
+  // round trip on every move and resize, including selections the user cancels.
+  init(source: CGImage, logicalSize: CGSize) {
+    self.source = source
+    self.logicalSize = logicalSize
+    original = nil
   }
 
   static func fitted(_ size: CGSize, in bounds: CGRect) -> CGRect {
@@ -173,7 +181,15 @@ final class ScreenshotMarkup {
   }
 
   func png() -> Data? {
-    if marks.isEmpty { return original }
+    if marks.isEmpty, let original { return original }
+    guard let pixels = renderedImage() else { return nil }
+    let bitmap = NSBitmapImageRep(cgImage: pixels)
+    bitmap.size = logicalSize
+    return bitmap.representation(using: .png, properties: [:])
+  }
+
+  func renderedImage() -> CGImage? {
+    if marks.isEmpty { return source }
     guard let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: source.width,
       pixelsHigh: source.height, bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
       colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0),
@@ -182,9 +198,20 @@ final class ScreenshotMarkup {
     NSGraphicsContext.current = context
     draw()
     NSGraphicsContext.restoreGraphicsState()
-    // Keep Retina physical size as well as native pixel dimensions.
-    bitmap.size = logicalSize
-    return bitmap.representation(using: .png, properties: [:])
+    return bitmap.cgImage
+  }
+
+  // Both screenshot editors send immutable pixels to the worker. Keep its
+  // bitmap private and retain logical dimensions for Retina screenshots.
+  nonisolated static func encode(_ pixels: CGImage, size: CGSize, forCopy: Bool) async
+    -> (png: Data, tiff: Data?)?
+  {
+    guard !Task.isCancelled else { return nil }
+    let bitmap = NSBitmapImageRep(cgImage: pixels)
+    bitmap.size = size
+    guard let png = bitmap.representation(using: .png, properties: [:]), !Task.isCancelled
+    else { return nil }
+    return (png, forCopy ? bitmap.representation(using: .tiff, properties: [:]) : nil)
   }
 
   func draw(preview: Mark? = nil, replacing replacement: Mark? = nil) {
@@ -270,9 +297,17 @@ final class ScreenshotMarkup {
 
   static func copy(_ data: Data, to board: NSPasteboard = .general) -> Bool {
     guard let image = NSImage(data: data), image.isValid else { return false }
+    return write(png: data, tiff: image.tiffRepresentation, to: board)
+  }
+
+  static func write(png: Data, tiff: Data?, to board: NSPasteboard,
+                    ifUnchangedSince generation: Int? = nil, redactions: CaptureRedactions = .empty) -> Bool {
     let item = NSPasteboardItem()
-    item.setData(data, forType: .png)
-    if let tiff = image.tiffRepresentation { item.setData(tiff, forType: .tiff) }
+    guard item.setData(png, forType: .png) else { return false }
+    if let tiff { item.setData(tiff, forType: .tiff) }
+    guard redactions.write(to: item) else { return false }
+    // PNG/TIFF encoding can outlive a subsequent copy in another app.
+    if let generation, board.changeCount != generation { return false }
     board.clearContents()
     return board.writeObjects([item])
   }
@@ -351,8 +386,13 @@ final class ScreenshotMarkupCanvas: NSView {
 
 @MainActor
 final class ScreenshotMarkupEditor: NSObject, NSWindowDelegate {
-  enum Destination { case shelf, pin, copy, save(URL) }
-  struct Result { let data: Data; let destination: Destination }
+  enum Destination: Equatable { case shelf, pin, copy, save(URL) }
+  struct Result {
+    let data: Data
+    let destination: Destination
+    var tiff: Data?
+    var copyGeneration: Int?
+  }
   let document: ScreenshotMarkup
   let canvas: ScreenshotMarkupCanvas
   private let preferPin: Bool

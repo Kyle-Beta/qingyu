@@ -2,6 +2,12 @@ import Darwin
 import Foundation
 
 enum PackTool {
+  struct Output {
+    let count: Int
+    let size: Int64
+    let exceedsPreviewLimit: Bool
+  }
+
   private struct Failure: LocalizedError {
     let errorDescription: String?
     init(_ message: String) { errorDescription = message }
@@ -106,11 +112,6 @@ enum PackTool {
       while let (path, prefix, component) = stack.popLast() {
         try Task.checkCancellation()
         if excludingJunk && ignored(component) { continue }
-        guard !component.contains("\\"), !component.contains(":"), !component.isEmpty,
-          component != ".", component != ".."
-        else {
-          throw Failure("请先重命名不兼容的项目「\(component)」。")
-        }
         var info = stat()
         guard lstat(path, &info) == 0 else { throw Failure("无法读取「\(component)」。") }
         let kind = info.st_mode & S_IFMT
@@ -120,6 +121,11 @@ enum PackTool {
         let name =
           prefix.isEmpty
           ? rootName(component, directory: kind == S_IFDIR, used: &used) : prefix + component
+        // Check the final path including any generated suffix and directory slash.
+        let storedPath = kind == S_IFDIR ? name + "/" : name
+        guard !component.isEmpty, !component.utf8.contains(92),
+          (try? ArchiveTool.checkedPath(storedPath)) == name
+        else { throw Failure("请先重命名不兼容的项目「\(component)」。") }
         let item = Item(path: path, name: name, info: info)
         result.append(item)
         if item.directory {
@@ -136,7 +142,7 @@ enum PackTool {
   static func pack(
     _ inputs: [URL], output: URL, format: String, level: Int,
     password: String?, excludeJunk: Bool, progress: @escaping (Double) -> Void
-  ) async throws -> Int {
+  ) async throws -> Output {
     try Task.checkCancellation()
     guard ["zip", "7z", "tar.gz"].contains(format), [1, 5, 9].contains(level)
     else { throw Failure("不支持此格式或压缩等级。") }
@@ -250,13 +256,21 @@ enum PackTool {
     try Task.checkCancellation()
     try check(api.close(archive))
     completed = true
-    guard fsync(fd) == 0 else { throw Failure("压缩包未完整写入，请检查磁盘空间。") }
+    var written = stat()
+    guard fsync(fd) == 0, fstat(fd, &written) == 0 else {
+      throw Failure("压缩包未完整写入，请检查磁盘空间。")
+    }
+    var remaining = ArchiveTool.expansionBudget(compressed: written.st_size)
+    let limited = items.count > ArchiveTool.maxEntries || items.contains { item in
+      remaining -= item.bytes
+      return remaining < 0
+    }
     try Task.checkCancellation()
     guard renameatx_np(parent, staged, parent, output.lastPathComponent, UInt32(RENAME_EXCL)) == 0
     else { throw Failure("无法保存压缩包，请检查文件名是否已存在。") }
     published = true
     progress(1)
-    return count
+    return Output(count: count, size: written.st_size, exceedsPreviewLimit: limited)
   }
 
   // The macOS SDK exports this system library but does not ship the C headers.

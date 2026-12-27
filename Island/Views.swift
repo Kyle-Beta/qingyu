@@ -1,72 +1,56 @@
 import SwiftUI
 import Translation
 
-// Neutral surfaces follow the window appearance without filtering user content.
-enum Mono {
-  static func tone(_ light: CGFloat, _ dark: CGFloat) -> Color {
-    Color(nsColor: NSColor(name: nil) { appearance in
-      NSColor(white: appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? dark : light, alpha: 1)
-    })
-  }
-  static let ink = tone(0.08, 0.95)
-  static let paper = tone(0.99, 0.09)
-  static let inverse = tone(1, 0.06)
-  static let muted = tone(0.36, 0.72)
-}
-
 private let ink = Color(nsColor: .labelColor)
 private let soft = Color(nsColor: .secondaryLabelColor)
 
-private let glass = Color.primary.opacity(0.06)
-
-struct ChipStyle: ButtonStyle {
-  var primary = false
-  var height: CGFloat = 39
-  func makeBody(configuration: Configuration) -> some View {
-    configuration.label.font(.system(size: 13, weight: .medium))
-      .frame(maxWidth: .infinity).frame(height: height)
-      .foregroundStyle(primary ? Mono.inverse : ink)
-      .background(
-        primary ? Mono.ink : Color.primary.opacity(0.075),
-        in: Capsule()
-      )
-      .contentShape(Capsule())
-      .opacity(configuration.isPressed ? 0.68 : 1)
-      .scaleEffect(configuration.isPressed ? 0.96 : 1)
-  }
-}
-
-private struct DropIllustration: View {
-  var body: some View {
-    ZStack {
-      ForEach([-1, 1], id: \.self) { side in
-        RoundedRectangle(cornerRadius: 12, style: .continuous)
-          .fill(Mono.paper)
-          .overlay(RoundedRectangle(cornerRadius: 12).stroke(Mono.ink.opacity(0.28)))
-          .frame(width: 46, height: 55)
-          .rotationEffect(.degrees(Double(side) * 17))
-          .offset(x: CGFloat(side) * 23, y: 4)
+extension View {
+  func shelfSurface(focused: Bool = false) -> some View {
+    let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+    return background(Color(nsColor: .controlBackgroundColor).opacity(0.42), in: shape)
+      .clipShape(shape)
+      .overlay {
+        shape.strokeBorder(focused ? ButtonTheme.current.color : Color(nsColor: .separatorColor),
+                           lineWidth: focused ? 1.5 : 0.5)
+          .allowsHitTesting(false)
       }
-      RoundedRectangle(cornerRadius: 13, style: .continuous)
-        .fill(Mono.ink).frame(width: 51, height: 62)
-        .overlay(Image(systemName: "arrow.down.to.line").font(.system(size: 23, weight: .medium))
-          .foregroundStyle(Mono.inverse))
-        .offset(y: -4)
-    }.frame(height: 84).accessibilityHidden(true)
   }
 }
 
-private struct LiveButtonTitle: View {
-  @ObservedObject var live: IslandLive
-  let showingLive: Bool
+// A fixed target keeps the header stationary as controls change state.
+struct IslandToolGlyph: View {
+  let symbol: String
+  var selected = false
+  @Environment(\.isEnabled) private var enabled
+  @State private var hovering = false
   var body: some View {
-    if showingLive {
-      Label("暂存", systemImage: "tray")
-    } else if let attention = live.attention {
-      Label("待处理", systemImage: "bell.badge.fill").foregroundStyle(.orange).help(attention)
-    } else {
-      Label("实时", systemImage: "waveform.path.ecg")
+    Image(systemName: symbol)
+      .font(.system(size: 14, weight: .medium))
+      .foregroundStyle(selected ? ButtonTheme.current.color : ink)
+      .frame(width: 28, height: 28)
+      .background {
+        RoundedRectangle(cornerRadius: 8, style: .continuous)
+          .fill(selected ? ButtonTheme.current.color.opacity(0.14) :
+                  Color.primary.opacity(hovering && enabled ? 0.08 : 0))
+      }
+      .contentShape(Rectangle())
+      .onHover { hovering = $0 }
+      .animation(.easeOut(duration: 0.12), value: hovering)
+  }
+}
+
+private struct PanelPages: View {
+  @ObservedObject var model: Model
+  @ObservedObject var live: IslandLive
+
+  var body: some View {
+    SlidingPicker(title: "面板视图", first: model.busy ? "进度" : "暂存",
+                  second: live.attention == nil ? "实时" : "待处理",
+                  isSecond: model.showingLive, duration: model.profile.pageDuration) { next in
+      model.closePreview()
+      model.showingLive = next
     }
+    .help(live.attention ?? "点按或左右拖动，切换暂存和实时视图")
   }
 }
 
@@ -74,6 +58,9 @@ struct IslandView: View {
   @ObservedObject var model: Model
   @FocusState private var draftFocused: Bool
   @FocusState private var searchFocused: Bool
+  // The model's Quick Look target is intentionally not published. Keep hover
+  // rendering local so crossing a row doesn't notify every model subscriber.
+  @State private var hoveredFile: UUID?
   enum Layout {
     static let inset: CGFloat = 18
     static let spacing: CGFloat = 14
@@ -85,7 +72,8 @@ struct IslandView: View {
   var body: some View {
     VStack(spacing: Layout.spacing) {
       header
-      page
+      ZStack(alignment: .top) { page }
+        .tabTransition(model.showingLive ? 1 : 0, duration: model.profile.pageDuration)
         // Reserve the same slot for intrinsic-height Live and flexible shelf pages.
         .frame(maxWidth: .infinity)
         .frame(height: model.cardSize.height - Layout.margins, alignment: .top)
@@ -93,21 +81,18 @@ struct IslandView: View {
     }
     .padding(.horizontal, 21).padding(.vertical, Layout.inset)
     .frame(width: model.cardSize.width, height: model.cardSize.height)
-    .background(Mono.paper)
     .foregroundStyle(ink)
     .overlay {
       if model.hover {
         VStack(spacing: 12) {
           Image(systemName: "arrow.down.to.line").font(.system(size: 38, weight: .medium))
-            .foregroundStyle(Mono.ink)
-          Text("松手放入Islet").font(.title3.bold())
+            .foregroundStyle(ButtonTheme.current.color)
+          Text("松手放入轻屿").font(.title3.bold())
         }.frame(maxWidth: .infinity, maxHeight: .infinity).background(.regularMaterial)
       }
     }
-    .clipShape(RoundedRectangle(cornerRadius: 28, style: .continuous))
-    .overlay(RoundedRectangle(cornerRadius: 28, style: .continuous)
-      .strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.6).allowsHitTesting(false))
-    .tint(Mono.ink)
+    .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+    .isletButtonTheme()
   }
 
   @ViewBuilder private var page: some View {
@@ -121,127 +106,163 @@ struct IslandView: View {
       ArchiveView(model: model, mode: mode)
     } else if model.fileSearch != nil {
       fileFinder
-    } else if model.empty {
-      welcome
     } else {
+      // Keep the picker mounted when leaving a blank draft for an empty shelf.
       workspace
     }
   }
 
   func tool(_ symbol: String, _ title: String, _ action: @escaping () -> Void) -> some View {
     Button(action: action) {
-      Image(systemName: symbol).foregroundStyle(symbol == "pin.fill" ? Mono.inverse : ink)
-        .font(.system(size: 12, weight: .medium))
-        .frame(width: 28, height: 28).background(symbol == "pin.fill" ? Mono.ink : glass, in: Circle())
+      IslandToolGlyph(symbol: symbol, selected: symbol == "pin.fill")
     }.buttonStyle(.plain).help(title).accessibilityLabel(title)
   }
   var header: some View {
-    HStack(spacing: 6) {
-      Image(nsImage: IslandMark.template).resizable().frame(width: 25, height: 20).foregroundStyle(ink)
+    let compact = model.profile.size == .compact
+    return HStack(spacing: compact ? 1 : 3) {
       if model.parked.isEmpty {
-        Text("Islet").font(.system(size: 16, weight: .semibold))
+        HStack(spacing: 5) {
+          Image(nsImage: IslandMark.template).resizable().frame(width: 23, height: 18)
+            .accessibilityHidden(true)
+          Text("轻屿").font(.system(size: 15, weight: .semibold))
+        }.fixedSize().help(model.hotkeyEnabled && !model.hotkeyFailed
+                          ? "轻屿  " + model.profile.shortcuts.panel.title : "轻屿")
       } else {
-        ShelfGroupMenu(model: model).frame(maxWidth: 102).clipped()
+        ShelfGroupMenu(model: model).frame(maxWidth: compact ? 64 : 85).clipped()
       }
-      if model.parked.isEmpty && model.empty && model.hotkeyEnabled && !model.hotkeyFailed {
-        Text(model.profile.shortcuts.panel.title).font(.caption).foregroundStyle(soft).padding(.horizontal, 6).padding(
-          .vertical, 3
-        ).background(glass, in: RoundedRectangle(cornerRadius: 6))
-      }
-      Spacer()
       if model.busy || model.archiveScreen == nil || model.showingLive {
-        Button {
-          model.closePreview()
-          model.showingLive.toggle()
-        } label: {
-          Group {
-            if model.busy && model.showingLive {
-              Label("进度", systemImage: "clock")
-            } else {
-              LiveButtonTitle(live: model.live, showingLive: model.showingLive)
-            }
-          }
-            .font(.system(size:12,weight:.semibold)).foregroundStyle(Mono.ink)
-            .frame(width: 67, height: 28).background(Mono.ink.opacity(0.1), in: Capsule())
-        }.buttonStyle(.plain)
+        PanelPages(model: model, live: model.live).padding(.leading, compact ? 5 : 9)
       }
-      RecordingButton(model: model, recorder: model.screenRecorder)
-      ForEach(model.profile.order, id: \.self) { toolItem in
-        switch toolItem {
-        case .share:
-          if model.profile.showAirDrop {
-            tool("airplayaudio", model.outcome == nil ? "投送当前原件或文字" : "投送处理结果") { model.airDrop() }
-              .disabled(model.busy || model.showingLive || model.sharing || !model.hasShareItems || model.archiveScreen != nil)
-          }
-        case .camera:
-          if model.profile.showCamera { CaptureButton(model: model, capture: model.capture) }
-        case .clipboard:
-          if model.profile.showClipboard {
-            tool("clock.arrow.circlepath", "剪贴板历史  " + (model.clipHotkey ? model.profile.shortcuts.clipboard.title : "")) { model.openHistory() }
-          }
-        }
+      Spacer(minLength: 0)
+      ForEach(model.profile.order, id: \.self) { item in
+        // Keep observing the recorder even if its idle shortcut is hidden.
+        if item == .recording || model.profile.toolVisible(item) { headerTool(item) }
       }
+    }
+    .frame(height: Layout.header)
+    .contentShape(Rectangle())
+    .contextMenu {
+      Button(model.profile.showToolbar ? "隐藏顶部工具栏" : "显示顶部工具栏") {
+        model.profile.showToolbar.toggle()
+      }
+      Button("自定义顶部工具栏…") { model.openAppearance() }
+      Divider()
+      moreActions
+    }
+  }
+
+  private var cannotShare: Bool {
+    model.busy || model.showingLive || model.sharing || !model.hasShareItems || model.archiveScreen != nil
+  }
+
+  @ViewBuilder private func headerTool(_ item: ToolItem) -> some View {
+    switch item {
+    case .search:
+      tool("magnifyingglass", "统一搜索  ⌘K") { model.openCommands(nil) }
+    case .recording: RecordingButton(model: model, recorder: model.screenRecorder)
+    case .share:
+      tool("airplayaudio", model.outcome == nil ? "投送当前原件或文字" : "投送处理结果") { model.airDrop() }
+        .disabled(cannotShare)
+    case .camera:
+      CaptureButton(model: model, capture: model.capture)
+    case .clipboard:
+      tool("clock.arrow.circlepath", "剪贴板历史  " + (model.clipHotkey ? model.profile.shortcuts.clipboard.title : "")) {
+        model.openHistory()
+      }
+    case .pin:
       tool(model.pinned ? "pin.fill" : "pin", model.pinned ? "取消固定" : "固定面板") {
         model.pinned.toggle()
       }
-      .foregroundStyle(model.pinned ? Mono.ink : soft)
+    case .more:
       Menu {
-        Button("新建暂存分组…") { model.newGroup() }.disabled(!model.canSwitchGroup)
-        Toggle("文件网格", isOn: $model.profile.grid)
-        Picker("场景模式", selection: $model.profile.scene) {
-          ForEach(SceneMode.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-        }
-        Divider()
-        Button("截屏贴图  " + (model.profile.shortcuts.extra[.pinCapture]?.title ?? "")) {
-          model.capture.start(model, pin: true)
-        }.disabled(model.busy || model.archiveScreen != nil)
-        Button("贴出剪贴板图片") { model.capture.pinClipboard(model) }
-        Button("关闭全部贴图") { model.capture.pictures.closeAll() }
-        if !model.profile.showCamera { Button("截图上岛") { model.capture.start(model) }.disabled(model.busy || model.archiveScreen != nil || model.outcome != nil) }
-        if !model.profile.showClipboard { Button("剪贴板历史") { model.openHistory() } }
-        if !model.profile.showAirDrop && model.hasShareItems { Button("隔空投送") { model.airDrop() }.disabled(model.busy || model.sharing) }
-        if model.canRenameFiles {
-          Button("批量重命名…") { model.renameFiles() }
-        }
-        if model.empty {
-          Button("新建文字     ⌘N") {
-            model.editing = true
-            model.error = ""
-          }
-          Divider()
-        }
-        Button("设置…     ⌘,") { model.openSettings() }
-        Button("选择保存位置…") { model.choose(true) }.disabled(model.busy)
-        Toggle("拖到屏幕顶部时唤出", isOn: $model.automatic)
-        Toggle("左右摇晃文件时唤出", isOn: $model.shakeEnabled)
-        Divider()
-        Button("退出Islet") { NSApp.terminate(nil) }.disabled(model.busy)
+        moreActions
       } label: {
-        Image(systemName: "ellipsis").font(.system(size: 13, weight: .bold))
-          .frame(width: 28, height: 28).background(glass, in: Circle())
-      }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().help("设置")
+        IslandToolGlyph(symbol: "ellipsis")
+      }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().accessibilityLabel("更多").help("更多")
+    case .collapse:
       tool(model.capsuleEnabled && !model.empty ? "chevron.up" : "xmark", "收起面板  Esc") {
         model.hide()
-      }
-      .foregroundStyle(soft)
-    }.frame(height: Layout.header)
+      }.foregroundStyle(soft)
+    }
+  }
+
+  @ViewBuilder private var moreActions: some View {
+    Button("新建暂存分组…") { model.newGroup() }.disabled(!model.canSwitchGroup)
+    if model.empty {
+      Button("新建文字     ⌘N") {
+        model.showingLive = false
+        model.editing = true
+        model.error = ""
+      }.disabled(model.busy || model.archiveScreen != nil)
+    }
+    if model.canRenameFiles {
+      Button("批量重命名…") { model.renameFiles() }
+    }
+    if !model.profile.toolVisible(.search) { Button("统一搜索     ⌘K") { model.openCommands(nil) } }
+    if !model.profile.toolVisible(.recording) && model.screenRecorder.phase == .idle {
+      Button("录屏…") { model.screenRecorder.configure(model) }.disabled(!ScreenRecorder.canImport(model))
+    }
+    if !model.profile.toolVisible(.camera) {
+      Button("截图上岛") { model.capture.start(model) }
+        .disabled(model.busy || model.archiveScreen != nil || model.outcome != nil)
+    }
+    if !model.profile.toolVisible(.clipboard) { Button("剪贴板历史") { model.openHistory() } }
+    if !model.profile.toolVisible(.share) { Button("隔空投送") { model.airDrop() }.disabled(cannotShare) }
+    if !model.profile.toolVisible(.pin) {
+      Button(model.pinned ? "取消固定" : "固定面板") { model.pinned.toggle() }
+    }
+    if !model.profile.toolVisible(.collapse) { Button("收起面板     Esc") { model.hide() } }
+    Divider()
+    Button("设置…     ⌘,") { model.openSettings() }
+    Button("退出轻屿") { NSApp.terminate(nil) }.disabled(model.busy)
   }
 
   var welcome: some View {
-    VStack(spacing: 14) {
+    VStack(spacing: 18) {
       Button { model.choose() } label: {
-        VStack(spacing: 8) {
-          DropIllustration()
-          Text("拖入文件或文字").font(.title3.bold())
-          Text("图片、视频、PDF、压缩包、文件夹和网址").foregroundStyle(soft)
+        VStack(spacing: 6) {
+          Image(systemName: "tray.and.arrow.down")
+            .font(.system(size: 37, weight: .regular))
+            .symbolRenderingMode(.hierarchical).foregroundStyle(ButtonTheme.current.color)
+            .padding(.bottom, 6)
+          Text("拖入文件或文字").font(.system(size: 17, weight: .semibold))
+          Text("也可以按 ⌘V 粘贴").foregroundStyle(soft).font(.system(size: 12))
         }.frame(maxWidth: .infinity).contentShape(Rectangle())
       }.buttonStyle(.plain).help("点击选取文件，或按 ⌘V 粘贴")
-      HStack(spacing: 9) {
+      HStack(spacing: 10) {
         Button { model.choose() } label: { Label("选取文件", systemImage: "folder") }
-        Button { model.editing = true } label: { Label(model.draft.isEmpty ? "新建文字" : "打开草稿", systemImage: "square.and.pencil") }
-        Button { model.capture.start(model) } label: { Label("截图", systemImage: "camera.viewfinder") }
-      }.buttonStyle(.bordered).buttonBorderShape(.capsule).controlSize(.regular)
-    }.frame(maxWidth: .infinity, maxHeight: .infinity)
+          .buttonStyle(.borderedProminent)
+        Button { model.editing = true } label: {
+          Label(model.draft.isEmpty ? "新建文字" : "打开草稿", systemImage: "square.and.pencil")
+        }
+        Button { model.capture.start(model) } label: {
+          Label("截图", systemImage: "camera.viewfinder")
+        }
+      }.buttonStyle(.bordered).controlSize(.regular)
+    }
+    .frame(maxWidth: .infinity, maxHeight: .infinity)
+    .background(Color(nsColor: .controlBackgroundColor).opacity(0.34),
+                in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+    .overlay {
+      RoundedRectangle(cornerRadius: 15, style: .continuous)
+        .strokeBorder(Color.primary.opacity(0.16), style: StrokeStyle(lineWidth: 1, dash: [5, 4]))
+        .allowsHitTesting(false)
+    }
+  }
+
+  private func selectionColor(_ item: Entry) -> Color {
+    if model.selectedID == item.id { return ButtonTheme.current.color.opacity(0.15) }
+    return Color.primary.opacity(hoveredFile == item.id ? 0.055 : 0)
+  }
+
+  private func trackHover(_ inside: Bool, _ item: Entry) {
+    if inside {
+      hoveredFile = item.id
+      model.hoveredID = item.id
+    } else {
+      if hoveredFile == item.id { hoveredFile = nil }
+      if model.hoveredID == item.id { model.hoveredID = nil }
+    }
   }
 
   private func tile(_ item: Entry) -> some View {
@@ -250,7 +271,10 @@ struct IslandView: View {
         .resizable().scaledToFit().frame(height: 48).task { await model.preview(item) }
       Text(item.url.lastPathComponent).font(.caption).lineLimit(1).truncationMode(.middle)
     }.padding(8).frame(maxWidth: .infinity)
-      .background(ink.opacity(model.selectedID == item.id ? 0.13 : 0.035), in: RoundedRectangle(cornerRadius: 10))
+      .background(selectionColor(item), in: RoundedRectangle(cornerRadius: 8))
+      .onHover { trackHover($0, item) }
+      .onDisappear { trackHover(false, item) }
+      .accessibilityAddTraits(model.selectedID == item.id ? .isSelected : [])
       .overlay(DragSource(urls: [item.url], onClick: { model.selectedID = item.id }, onSuccess: model.finishDrag))
       .help(item.url.path)
       .contextMenu {
@@ -279,10 +303,10 @@ struct IslandView: View {
               Image(systemName: "xmark.circle.fill").foregroundStyle(soft)
             }.buttonStyle(.plain).accessibilityLabel("清除查找内容")
           }
-        }.padding(.horizontal, 10).frame(height: 30).background(glass, in: Capsule())
+        }.padding(.horizontal, 10).frame(height: 30).shelfSurface(focused: searchFocused)
         Text("\(model.matches.count) / \(model.entries.count)").monospacedDigit()
           .foregroundStyle(soft).fixedSize()
-        Button("完成") { model.fileSearch = nil }.buttonStyle(.plain).foregroundStyle(Mono.ink)
+        Button("完成") { model.fileSearch = nil }.buttonStyle(.bordered)
       }
       if model.matches.isEmpty {
         VStack(spacing: 8) {
@@ -304,11 +328,11 @@ struct IslandView: View {
             ForEach(items) { item in tile(item) }
           }.padding(6)
         } else {
-          LazyVStack(spacing: 6) {
+          LazyVStack(spacing: 2) {
             ForEach(items) { item in row(item, searching: searching) }
           }.padding(6)
         }
-      }.scrollHint().background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 12))
+      }.scrollHint().shelfSurface()
         .onChange(of: model.selectedID, initial: true) {
           if let id = model.selectedID { proxy.scrollTo(id) }
         }
@@ -321,96 +345,110 @@ struct IslandView: View {
     }
   }
 
+  private var shelfToolbar: some View {
+    let files = !model.editing && !model.entries.isEmpty
+    let clear = model.editing ? "清空草稿" : "移出文件"
+    return HStack(spacing: 3) {
+      SlidingPicker(title: "暂存内容", first: "文件 \(model.entries.count)",
+                    second: model.draft.isEmpty ? "文字" : "文字 •",
+                    isSecond: model.editing, duration: model.profile.pageDuration,
+                    segmentWidth: 62) { editing in
+        model.closePreview()
+        model.editing = editing
+        model.error = ""
+      }
+      .help("点按或左右拖动，切换文件和文字草稿")
+      Spacer(minLength: 2)
+      if CommandPalette.smart && (files || (model.editing && !model.draft.isEmpty)) {
+        tool("sparkles", "推荐操作") {
+          model.openCommands(model.editing ? .text(model.draft) : .files(model.shelfURLs))
+        }
+      }
+      if files {
+        tool("pencil.line", "批量重命名") { model.renameFiles() }
+          .disabled(!model.canRenameFiles)
+        if model.entries.count > 1 {
+          tool("magnifyingglass", "查找暂存文件  ⌘F") { model.findFile() }
+        }
+      }
+      tool("plus", "添加文件或文件夹  ⌘O") { model.choose() }
+      tool("doc.on.clipboard", "粘贴  ⌘V") { model.accept(.general) }
+      tool("trash", clear) { model.clearPage() }
+        .disabled(!model.canClearPage)
+        .help(model.editing ? "仅清空文字草稿，10 秒内可撤销" : "仅移出暂存文件，保留草稿和原件，10 秒内可撤销")
+      if files {
+        Divider().frame(height: 16).padding(.horizontal, 2)
+        Label("拖出全部", systemImage: "arrow.up.right")
+          .font(.system(size: 12, weight: .medium)).fixedSize()
+          .foregroundStyle(ButtonTheme.current.color)
+          .padding(.horizontal, 8).frame(height: 26)
+          .background(ButtonTheme.current.color.opacity(0.10), in: RoundedRectangle(cornerRadius: 7))
+          .overlay(DragSource(urls: model.files, onClick: model.copyShelf, onSuccess: model.finishDrag))
+          .help("直接拖出全部文件，点按可复制全部 ⌘C")
+      }
+    }.frame(height: 28)
+  }
+
   var workspace: some View {
     let recommendation = model.editing
       ? ActionRecommendation(kinds: [], draft: model.draft) : model.fileRecommendation
-    let suggested = recommendation.suggestion
+    let suggested = CommandPalette.smart ? recommendation.suggestion : nil
     return VStack(spacing: 10) {
-      HStack(spacing: 7) {
-        Button("文件  \(model.entries.count)") {
-          model.editing = false
-          model.error = ""
+      shelfToolbar
+      VStack(spacing: 10) {
+        if model.editing {
+          TextEditor(text: $model.draft)
+            .font(.system(size: 14)).scrollContentBackground(.hidden)
+            .focused($draftFocused)
+            .task {
+              // Let the picker finish handling mouse-up before focusing AppKit's text view.
+              await Task.yield()
+              if !Task.isCancelled { draftFocused = true }
+            }
+            .accessibilityLabel("文字草稿")
+            .padding(9)
+            .overlay(alignment: .topLeading) {
+              if model.draft.isEmpty {
+                Text("输入或粘贴文字…").font(.system(size: 14)).foregroundStyle(.tertiary)
+                  .padding(.leading, 14).padding(.top, 9)
+                  .allowsHitTesting(false).accessibilityHidden(true)
+              }
+            }
+            .shelfSurface(focused: draftFocused)
+        } else if model.entries.isEmpty {
+          welcome
+        } else {
+          fileList(model.entries, searching: false)
         }
-        .foregroundStyle(model.editing ? soft : Mono.ink)
-        Button(model.draft.isEmpty ? "文字" : "文字 •") {
-          model.editing = true
-          model.error = ""
+        if !model.editing {
+          CaptureActions(model: model, capture: model.capture)
         }
-        .foregroundStyle(model.editing ? Mono.ink : soft)
-        Spacer()
-        if !model.editing && !model.entries.isEmpty {
-          Button { model.renameFiles() } label: {
-            Image(systemName: "pencil.line").frame(width: 24, height: 24).contentShape(Rectangle())
-          }.disabled(!model.canRenameFiles)
-            .accessibilityLabel("批量重命名").help("批量重命名 · 先预览再修改原件")
+        if model.actions.contains(.unpack) {
+          SecureField(
+            model.entries.count == 1 ? "解压密码（可选）" : "多个包使用同一密码（可选）", text: $model.settings.password
+          )
+          .textFieldStyle(.roundedBorder)
         }
-        if !model.editing && model.entries.count > 1 {
-          Button { model.findFile() } label: {
-            Image(systemName: "magnifyingglass").frame(width: 24, height: 24)
-              .contentShape(Rectangle()).foregroundStyle(ink)
-          }.accessibilityLabel("查找暂存文件").help("按文件名查找  ⌘F")
-        }
-        Button {
-          model.choose()
-        } label: {
-          if !model.editing && model.entries.count > 1 {
-            Image(systemName: "plus").frame(width: 24, height: 24).contentShape(Rectangle())
-          } else {
-            Label("添加", systemImage: "plus").foregroundStyle(ink)
+        if model.actions.contains(.jpg) {
+          HStack {
+            Text("每张 JPG 上限").font(.caption).foregroundStyle(soft)
+            Picker("", selection: $model.limit) {
+              Text("200 KB").tag(200_000)
+              Text("500 KB").tag(500_000)
+              Text("1 MB").tag(1_000_000)
+              Text("2 MB").tag(2_000_000)
+              Text("不限").tag(0)
+            }.labelsHidden().pickerStyle(.segmented).controlSize(.small)
           }
-        }.help("添加文件或文件夹  ⌘O").accessibilityLabel("添加文件或文件夹")
-        Button("粘贴") { model.accept(.general) }
-        if !model.editing && !model.entries.isEmpty {
-          Label("拖出全部", systemImage: "arrow.up.right").font(.system(size: 12, weight: .medium))
-            .fixedSize()
-            .foregroundStyle(Mono.ink).padding(.horizontal, 8).padding(.vertical, 4).background(
-              Mono.ink.opacity(0.09), in: Capsule()
-            )
-            .overlay(
-              DragSource(urls: model.files, onClick: model.copyShelf, onSuccess: model.finishDrag)
-            )
-            .help("直接拖出全部文件，点按可复制全部 ⌘C")
         }
-        Button(model.editing ? "清空草稿" : "移出文件") { model.clearPage() }
-          .foregroundStyle(soft).disabled(!model.canClearPage)
-          .help(model.editing ? "仅清空文字草稿，10 秒内可撤销" : "仅移出暂存文件，保留草稿和原件，10 秒内可撤销")
-      }.font(.system(size: 13, weight: .medium)).buttonStyle(.plain).lineLimit(1)
-      if model.editing {
-        TextEditor(text: $model.draft).scrollHint().font(.system(size: 14)).scrollContentBackground(.hidden)
-          .focused($draftFocused).onAppear { draftFocused = true }
-          .padding(9).background(glass, in: RoundedRectangle(cornerRadius: 12))
-      } else if model.entries.isEmpty {
-        welcome
-      } else {
-        fileList(model.entries, searching: false)
-      }
-      if !model.editing {
-        CaptureActions(model: model, capture: model.capture)
-      }
-      if model.actions.contains(.unpack) {
-        SecureField(
-          model.entries.count == 1 ? "解压密码（可选）" : "多个包使用同一密码（可选）", text: $model.settings.password
-        )
-        .textFieldStyle(.roundedBorder)
-      }
-      if model.actions.contains(.jpg) {
-        HStack {
-          Text("每张 JPG 上限").font(.caption).foregroundStyle(soft)
-          Picker("", selection: $model.limit) {
-            Text("200 KB").tag(200_000)
-            Text("500 KB").tag(500_000)
-            Text("1 MB").tag(1_000_000)
-            Text("2 MB").tag(2_000_000)
-            Text("不限").tag(0)
-          }.labelsHidden().pickerStyle(.segmented).controlSize(.small)
+        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 3), spacing: 8)
+        {
+          ForEach(model.actions, id: \.self) { action in
+            actionButton(action, recommended: action == suggested, recommendation: recommendation)
+          }
         }
       }
-      LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 3), spacing: 8)
-      {
-        ForEach(model.actions, id: \.self) { action in
-          actionButton(action, recommended: action == suggested, recommendation: recommendation)
-        }
-      }
+      .tabTransition(model.editing ? 1 : 0, duration: model.profile.pageDuration)
     }
   }
 
@@ -420,32 +458,32 @@ struct IslandView: View {
     let disabled = !recommendation.allows(action)
     let tooLong = disabled && action == .qr && model.draft.utf8.count > Action.qrByteLimit
     let button = Button {
-      recommendation.record(action)
+      if CommandPalette.smart { recommendation.record(action) }
       if action == .translate { model.translating = true } else { model.selectAction(action) }
     } label: {
-      if recommended {
-        HStack(spacing: 5) {
-          Text(action.info.0)
-          Text("推荐").font(.system(size: 10, weight: .semibold))
-            .padding(.horizontal, 5).padding(.vertical, 2).background(.white.opacity(0.2), in: Capsule())
-        }.lineLimit(1).minimumScaleFactor(0.85)
-      } else {
-        Label(action.info.0, systemImage: action.info.1).foregroundStyle(ink)
-      }
-    }.buttonStyle(ChipStyle(primary: recommended, height: 37))
-      .help(tooLong ? "二维码最多支持 \(Action.qrByteLimit) 字节，请缩短文字。"
-        : recommended ? "根据内容类型和本机常用操作推荐。 " + action.info.2 : action.info.2)
-      .disabled(disabled).opacity(disabled ? 0.5 : 1)
+      Label(action.info.0, systemImage: action.info.1)
+        .frame(maxWidth: .infinity, minHeight: 22)
+        .lineLimit(1).minimumScaleFactor(0.86)
+    }
+    .help(tooLong ? "二维码最多支持 \(Action.qrByteLimit) 字节，请缩短文字。"
+          : recommended ? "根据内容类型和本机常用操作推荐。 " + action.info.2 : action.info.2)
+    .accessibilityHint(recommended ? "推荐操作" : action.info.2)
+    .disabled(disabled)
+    let styled = Group {
+      if recommended { button.buttonStyle(.borderedProminent) }
+      else { button.buttonStyle(.bordered) }
+    }.controlSize(.regular)
     if action == .translate {
-      button.translationPresentation(isPresented: $model.translating, text: model.draft)
+      styled.translationPresentation(isPresented: $model.translating, text: model.draft)
     } else {
-      button
+      styled
     }
   }
+
   func row(_ item: Entry, searching: Bool) -> some View {
     let showFolder = searching || model.repeatedNames.contains(item.url.lastPathComponent)
-    return HStack(spacing: 8) {
-      HStack(spacing: 8) {
+    return HStack(spacing: 2) {
+      HStack(spacing: 9) {
         Image(nsImage: model.previews[item.id] ?? item.icon).resizable().scaledToFit().frame(
           width: 32, height: 32
         )
@@ -462,42 +500,43 @@ struct IslandView: View {
         DragSource(
           urls: [item.url], onClick: { model.selectedID = item.id }, onSuccess: model.finishDrag))
         .help(item.url.path)
+      // Keep preview and remove stationary when the move buttons appear.
+      if !searching && model.entries.count > 1 && (model.selectedID == item.id || hoveredFile == item.id) {
+        tool("chevron.up", "上移  ⌥↑") { model.moveEntry(item.id, by: -1) }
+          .disabled(model.entries.first?.id == item.id)
+        tool("chevron.down", "下移  ⌥↓") { model.moveEntry(item.id, by: 1) }
+          .disabled(model.entries.last?.id == item.id)
+      }
       tool("eye", searching ? "快速预览" : "快速预览  空格") {
         guard let index = model.entries.firstIndex(where: { $0.id == item.id }) else { return }
         model.selectedID = item.id
         model.togglePreview(index)
       }
       if searching {
-        Button("定位") { model.locateFile(item.id) }.buttonStyle(.plain).foregroundStyle(Mono.ink)
+        Button("定位") { model.locateFile(item.id) }.isletLink()
           .help("返回文件列表并选中此项  ↩")
       } else {
-        if model.entries.count > 1 {
-          tool("chevron.up", "上移  ⌥↑") { model.moveEntry(item.id, by: -1) }
-            .disabled(model.entries.first?.id == item.id)
-          tool("chevron.down", "下移  ⌥↓") { model.moveEntry(item.id, by: 1) }
-            .disabled(model.entries.last?.id == item.id)
-        }
         tool("minus", "移出列表") { model.removeWithUndo([item.id]) }
       }
-    }.padding(.horizontal, 6).frame(height: 44).background(
-      model.selectedID == item.id ? Mono.ink.opacity(0.14) : Mono.ink.opacity(0.035),
-      in: RoundedRectangle(cornerRadius: 8)
-    )
-    .onHover { inside in
-      if inside {
-        model.hoveredID = item.id
-      } else if model.hoveredID == item.id {
-        model.hoveredID = nil
-      }
-    }
+    }.padding(.horizontal, 6).frame(height: 44)
+    .background(selectionColor(item), in: RoundedRectangle(cornerRadius: 8))
+    .onHover { trackHover($0, item) }
+    .onDisappear { trackHover(false, item) }
+    .accessibilityAddTraits(model.selectedID == item.id ? .isSelected : [])
     .help(item.url.path)
   }
 
   func working(_ action: Action) -> some View {
     VStack(spacing: 18) {
-      Image(systemName: action.info.1).font(.system(size: 36)).foregroundStyle(Mono.ink)
-      Text(action.info.0 + "  ·  \(Int(model.progress*100))%").font(.headline)
-      ProgressView(value: model.progress).frame(width: 300)
+      Image(systemName: action.info.1).font(.system(size: 32)).foregroundStyle(ButtonTheme.current.color)
+      VStack(spacing: 10) {
+        HStack {
+          Text(action.info.0).font(.headline)
+          Spacer()
+          Text("\(Int(model.progress * 100))%").monospacedDigit().foregroundStyle(.secondary)
+        }
+        ProgressView(value: model.progress).progressViewStyle(.linear)
+      }.frame(width: 300)
       Button(model.cancelling ? "正在取消…" : "取消操作") {
         model.cancelling = true
         model.active?.cancel()
@@ -518,24 +557,24 @@ struct IslandView: View {
             ? result.files[0].lastPathComponent : "全部 \(result.files.count) 个文件"
         ).lineLimit(1).truncationMode(.middle)
         Spacer()
-        Text("拖出使用").foregroundStyle(Mono.ink)
-        Image(systemName: "arrow.up.right").foregroundStyle(Mono.ink)
-      }.padding(12).background(glass, in: RoundedRectangle(cornerRadius: 12))
+        Label("拖出使用", systemImage: "arrow.up.right")
+          .font(.callout.weight(.medium)).foregroundStyle(ButtonTheme.current.color).fixedSize()
+      }.padding(12).shelfSurface()
         .overlay(
           DragSource(
             urls: result.files, onClick: { model.togglePreview(0) }, onSuccess: model.finishDrag))
       Spacer()
       HStack {
-        Button("在 Finder 显示") {
+        Button("在访达中显示") {
           NSWorkspace.shared.activateFileViewerSelecting(result.files)
           if !model.pinned { model.hide() }
-        }.buttonStyle(ChipStyle(primary: true))
+        }.buttonStyle(.borderedProminent)
         Button("复制文件") {
           model.copyResults()
           if !model.pinned { model.hide() }
-        }.buttonStyle(ChipStyle())
-        Button("返回") { model.outcome = nil }.buttonStyle(ChipStyle())
-        Button(model.editing ? "清空草稿" : "移出文件") { model.clearPage() }.buttonStyle(ChipStyle())
+        }.buttonStyle(.bordered)
+        Button("返回") { model.outcome = nil }.buttonStyle(.bordered)
+        Button(model.editing ? "清空草稿" : "移出文件") { model.clearPage() }.buttonStyle(.bordered)
           .disabled(!model.canClearPage)
       }
     }
@@ -544,7 +583,7 @@ struct IslandView: View {
     HStack(spacing: 5) {
       if !model.error.isEmpty {
         Image(systemName: "exclamationmark.circle").foregroundStyle(.orange)
-        Text(model.error).foregroundStyle(Mono.ink).lineLimit(1).help(model.error)
+        Text(model.error).foregroundStyle(ink).lineLimit(1).help(model.error)
         Spacer()
         Button("关闭") { model.error = "" }.buttonStyle(.plain)
       } else if !model.clearNotice.isEmpty && !model.busy && model.outcome == nil && model.archiveScreen == nil {
@@ -556,9 +595,8 @@ struct IslandView: View {
         }
         Button { model.undoClear() } label: {
           Label("撤销", systemImage: "arrow.uturn.backward")
-            .fontWeight(.medium).foregroundStyle(Mono.ink)
-            .padding(.horizontal, 8).frame(height: 23)
-            .background(Mono.ink.opacity(0.09), in: Capsule())
+            .fontWeight(.medium).foregroundStyle(ButtonTheme.current.color)
+            .padding(.horizontal, 6).frame(height: 22)
         }.buttonStyle(.plain)
         Button("完成") { model.finishClear() }.buttonStyle(.plain)
           .padding(.leading, 4).help("立即结束撤销期限")

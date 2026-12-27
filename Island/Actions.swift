@@ -42,6 +42,7 @@ final class Entry: Identifiable {
   let id: UUID
   let url: URL
   let kind: Kind
+  let archiveSource: ArchiveTool.Source?
   private let bytes: Int?
   // Loading a custom Finder icon for every item stalls a large drop. Only the
   // visible rows and the capsule need these display values.
@@ -57,6 +58,7 @@ final class Entry: Identifiable {
     url = file
     let values = try? file.resourceValues(forKeys: [.isDirectoryKey, .fileSizeKey])
     kind = .of(file, isDirectory: values?.isDirectory ?? file.hasDirectoryPath)
+    archiveSource = kind == .archive ? ArchiveTool.Source(file) : nil
     bytes = values?.fileSize
   }
 }
@@ -184,7 +186,7 @@ enum Worker {
         try manager.createDirectory(at: sub, withIntermediateDirectories: false)
         count += try await ArchiveTool.extract(
           archive, into: sub, selected: settings.selected.isEmpty ? nil : settings.selected,
-          password: settings.secret, expected: settings.index
+          password: settings.secret, expected: settings.index, source: settings.passwordSources[archive]
         ) { fraction in progress((Double(i) + fraction) / Double(urls.count)) }
         let contents = try manager.contentsOfDirectory(at: sub, includingPropertiesForKeys: nil)
         if urls.count == 1 && contents.count == 1, let only = contents.first,

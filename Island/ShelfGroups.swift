@@ -11,14 +11,15 @@ extension Model {
     !entries.isEmpty || !draft.isEmpty || parked.values.contains { !$0.entries.isEmpty || !$0.draft.isEmpty }
   }
 
-  var canSwitchGroup: Bool {
+  var canEditShelf: Bool {
     !busy && !renaming && !isChoosing && !sharing && !translating && archiveScreen == nil
-      && outcome == nil
   }
+  var canSwitchGroup: Bool { canEditShelf && outcome == nil }
   func switchGroup(_ name: String, discardEmpty: Bool = false) {
     guard canSwitchGroup, !name.isEmpty, name != groupName else { return }
     finishClear()
     closePreview()
+    resetArchive()
     fileSearch = nil
     var groups = parked
     let next = groups.removeValue(forKey: name) ?? ShelfGroup()

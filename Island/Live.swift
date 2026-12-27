@@ -227,17 +227,18 @@ final class IslandLive: NSObject, ObservableObject {
   @objc func receive(_ note: Notification) {
     guard let payload = note.object as? String, payload.utf8.count <= 256 else { return }
     if let event = IslandAI(payload: payload) {
-      guard acceptEvent(true) || event.kind == "resume" else { return }
       let key = event.key
       let detail = key == event.source ? "" : "#" + String(key.suffix(6))
       switch event.kind {
       case "approval", "input":
+        guard acceptEvent(true) else { return }
         put(key, event.message, .attention, detail, event.origin)
-      case "resume":
-        guard rows.contains(where: { $0.id == key && $0.phase == .attention }) else { return }
+      case "resume", "done", "failed":
+        // Disabling reminders must not strand a pending approval from the same session.
+        let notify = event.kind != "resume" && acceptEvent(true)
+        guard notify || rows.contains(where: { $0.id == key && $0.phase == .attention }) else { return }
         rows.removeAll { $0.id == key }
-      case "done", "failed":
-        rows.removeAll { $0.id == key }
+        guard notify else { break }
         if event.kind == "done" {
           put(key + ".done", event.message, .completed, detail, event.origin)
         } else {

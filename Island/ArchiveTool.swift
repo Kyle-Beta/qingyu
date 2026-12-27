@@ -3,6 +3,34 @@ import Foundation
 import xlocale
 
 enum ArchiveTool {
+  // Compare against the opened descriptor on both passes, before giving a
+  // reader the password that was entered for a particular shelf archive.
+  struct Source: Equatable, Sendable {
+    private let device: dev_t
+    private let inode: ino_t
+    private let size: off_t
+    private let seconds: time_t
+    private let nanos: Int
+
+    init?(_ url: URL) {
+      var info = stat()
+      guard url.isFileURL, lstat(url.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { return nil }
+      self.init(info)
+    }
+
+    fileprivate init(_ info: stat) {
+      device = info.st_dev
+      inode = info.st_ino
+      size = info.st_size
+      seconds = info.st_mtimespec.tv_sec
+      nanos = info.st_mtimespec.tv_nsec
+    }
+  }
+
+  struct SourceChanged: LocalizedError {
+    var errorDescription: String? { "压缩包已变化或不可用，请重新添加文件并输入密码。" }
+  }
+
   struct Member: Identifiable, Sendable, Equatable {
     let id: Int
     let path: String
@@ -86,13 +114,21 @@ enum ArchiveTool {
   private static let unsafeName = Failure("压缩包含有不安全的路径、链接或特殊文件，已停止操作。")
   private static let changed = Failure("压缩包有变化，请重新预览。")
 
-  static func list(_ input: URL, password: String?) async throws -> [Member] {
-    try scan(input, password: password)
+  // The writer uses the same bounds to warn about an otherwise valid archive
+  // that this application cannot preview or extract.
+  static let maxEntries = 20_000
+  static func expansionBudget(compressed: Int64) -> Int64 {
+    let maximum: Int64 = 16 << 30
+    return min(maximum, max(256 << 20, min(maximum, compressed) * 250))
+  }
+
+  static func list(_ input: URL, password: String?, source: Source? = nil) async throws -> [Member] {
+    try scan(input, password: password, source: source)
   }
 
   // No suspension while the reader is active. This preserves the calling thread's locale.
   private static func scan(
-    _ input: URL, password: String?,
+    _ input: URL, password: String?, source: Source?,
     visit: ((Member, API, API.P, Bool) throws -> Void)? = nil
   ) throws -> [Member] {
     try Task.checkCancellation()
@@ -104,8 +140,8 @@ enum ArchiveTool {
     guard fstat(fd, &attributes) == 0, attributes.st_mode & S_IFMT == S_IFREG else {
       throw unsafeName
     }
-    let maxSize: Int64 = 16 << 30
-    let budget = min(maxSize, max(256 << 20, min(maxSize, attributes.st_size) * 250))
+    if let source, source != Source(attributes) { throw SourceChanged() }
+    let budget = expansionBudget(compressed: attributes.st_size)
     guard let locale = newlocale(LC_CTYPE_MASK, "UTF-8", nil) else {
       throw Failure("无法读取 UTF-8 文件名。")
     }
@@ -139,7 +175,7 @@ enum ArchiveTool {
       guard status == 0, let entry = raw else { throw api.failure(reader) }
       count += 1
       let bytes = api.size(entry)
-      guard count <= 20_000, bytes >= 0, bytes <= budget - total else { throw limitFailure }
+      guard count <= maxEntries, bytes >= 0, bytes <= budget - total else { throw limitFailure }
       total += bytes
       let kind = api.filetype(entry)
       let isDirectory = kind == S_IFDIR
@@ -163,7 +199,7 @@ enum ArchiveTool {
     return result
   }
 
-  private static func checkedPath(_ name: String) throws -> String {
+  static func checkedPath(_ name: String) throws -> String {
     let path = name.replacingOccurrences(of: "\\", with: "/")
     guard path.utf8.count <= 1000, path.utf8.first != 47, !path.utf8.contains(58),
       path.rangeOfCharacter(from: .controlCharacters) == nil
@@ -182,10 +218,10 @@ enum ArchiveTool {
 
   static func extract(
     _ input: URL, into directory: URL, selected: Set<Int>?, password: String?,
-    expected: [Member]? = nil,
+    expected: [Member]? = nil, source: Source? = nil,
     progress: @escaping (Double) -> Void
   ) async throws -> Int {
-    let index = try scan(input, password: password)
+    let index = try scan(input, password: password, source: source)
     if let expected, expected != index { throw changed }
     guard !index.isEmpty else { throw Failure("压缩包里没有文件。") }
     if let selected {
@@ -234,7 +270,7 @@ enum ArchiveTool {
     let buffer = UnsafeMutableRawPointer.allocate(byteCount: 256 << 10, alignment: 16)
     defer { buffer.deallocate() }
     progress(0.05)
-    let second = try scan(input, password: password) { member, api, reader, encrypted in
+    let second = try scan(input, password: password, source: source) { member, api, reader, encrypted in
       guard index.indices.contains(member.id), index[member.id] == member else { throw changed }
       guard wanted.contains(member.id) else { return }
       let parts = components(member.path)

@@ -2,6 +2,17 @@ import AppKit
 import ScreenCaptureKit
 import UniformTypeIdentifiers
 
+private extension ScreenshotMarkup {
+  // In-place OCR and exported crops must exclude the same obscured text.
+  var ocrRedactions: CaptureRedactions {
+    let paths = marks.compactMap { mark -> CGPath? in
+      guard mark.tool == .mosaic || mark.tool == .pen else { return nil }
+      return CGPath(rect: markBounds(mark).integral, transform: nil)
+    }
+    return CaptureRedactions(paths: paths, in: bounds)
+  }
+}
+
 /// Freeze the displays once, select and annotate in the original screen coordinates.
 /// Full-display snapshots exist only in memory; only the selected, flattened PNG is delivered.
 @MainActor
@@ -21,30 +32,36 @@ final class SnipCapture: NSObject {
     @MainActor func document(_ rect: CGRect) -> ScreenshotMarkup? {
       let crop = Self.pixelRect(rect, points: frame.size, pixels: CGSize(width: image.width, height: image.height))
       guard !crop.isNull, crop.width >= 2, crop.height >= 2, let cg = image.cropping(to: crop) else { return nil }
-      let bitmap = NSBitmapImageRep(cgImage: cg)
-      bitmap.size = CGSize(width: crop.width * frame.width / CGFloat(image.width),
-                           height: crop.height * frame.height / CGFloat(image.height))
-      guard let png = bitmap.representation(using: .png, properties: [:]) else { return nil }
-      return ScreenshotMarkup(data: png)
+      let size = CGSize(width: crop.width * frame.width / CGFloat(image.width),
+                        height: crop.height * frame.height / CGFloat(image.height))
+      return ScreenshotMarkup(source: cg, logicalSize: size)
     }
   }
 
   private let preferPin: Bool
   private let folder: URL
+  private let board: NSPasteboard
+  private(set) var redactions = CaptureRedactions.empty
   private var panels: [SnipPanel] = []
   private var pending: CheckedContinuation<ScreenshotMarkupEditor.Result?, Never>?
   private var keyMonitor: Any?
   private var savePanel: NSSavePanel?
+  private var exporting: Task<Void, Never>?
   private var cancelled = false
   private weak var previousApp: NSRunningApplication?
-  init(preferPin: Bool, folder: URL) { self.preferPin = preferPin; self.folder = folder }
+  init(preferPin: Bool, folder: URL, board: NSPasteboard = .general) {
+    self.preferPin = preferPin
+    self.folder = folder
+    self.board = board
+  }
 
   func capture() async throws -> ScreenshotMarkupEditor.Result? {
     let shareable = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
     try Task.checkCancellation()
     if cancelled { return nil }
-    let windows = (CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
-      as? [[String: Any]] ?? []).compactMap { info -> CGRect? in
+    let visible = (CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
+      as? [[String: Any]] ?? [])
+    let windows = visible.compactMap { info -> CGRect? in
       guard (info[kCGWindowLayer as String] as? NSNumber)?.intValue == 0,
         (info[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1 > 0,
         let dict = info[kCGWindowBounds as String] as? [String: Any],
@@ -61,10 +78,12 @@ final class SnipCapture: NSObject {
       config.width = max(2, Int((screen.frame.width * scale).rounded()))
       config.height = max(2, Int((screen.frame.height * scale).rounded()))
       config.showsCursor = false
-      let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+      let raw = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
       try Task.checkCancellation()
       if cancelled { return nil }
       let topBounds = CGDisplayBounds(id)
+      let blocks = CapturePrivacy.visibleBlocks(visible, display: topBounds)
+      let image = try CapturePrivacy.masked(raw, size: screen.frame.size, blocks: blocks)
       let local = windows.compactMap { window -> CGRect? in
         let hit = window.intersection(topBounds)
         guard !hit.isNull, hit.width >= 16, hit.height >= 16 else { return nil }
@@ -97,12 +116,14 @@ final class SnipCapture: NSObject {
         panel.isOpaque = true; panel.backgroundColor = .black; panel.hasShadow = false
         panel.isReleasedWhenClosed = false; panel.hidesOnDeactivate = false
         panel.acceptsMouseMovedEvents = true
-        let overlay = SnipView(snapshot: snapshot, preferPin: preferPin)
+        let overlay = SnipView(snapshot: snapshot, preferPin: preferPin, board: board)
         overlay.onSelect = { [weak self, weak overlay] in
           guard let self, let overlay else { return }
           for other in self.panels { if other.contentView !== overlay { (other.contentView as? SnipView)?.resetSelection() } }
         }
-        overlay.onFinish = { [weak self] data, destination in self?.finish(.init(data: data, destination: destination)) }
+        overlay.onFinish = { [weak self, weak overlay] destination in
+          if let overlay { self?.submit(overlay, destination) }
+        }
         overlay.onCancel = { [weak self] in self?.abort() }
         overlay.onSave = { [weak self, weak overlay] in if let overlay { self?.save(overlay) } }
         panel.contentView = overlay
@@ -110,7 +131,7 @@ final class SnipCapture: NSObject {
         panels.append(panel)
       }
       keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-        guard let self, self.savePanel == nil, let panel = event.window as? SnipPanel,
+        guard let self, self.savePanel == nil, self.exporting == nil, let panel = event.window as? SnipPanel,
           self.panels.contains(where: { $0 === panel }), let view = panel.contentView as? SnipView else { return event }
         return view.handleKey(event) ? nil : event
       }
@@ -123,8 +144,38 @@ final class SnipCapture: NSObject {
     }
   }
 
+  private func submit(_ view: SnipView, _ destination: ScreenshotMarkupEditor.Destination) {
+    guard pending != nil, exporting == nil, savePanel == nil else { return }
+    let generation = destination == .copy ? board.changeCount : nil
+    guard let document = view.document, let pixels = document.renderedImage() else {
+      NSSound.beep()
+      restore(view)
+      return
+    }
+    let size = document.logicalSize
+    if destination == .shelf || destination == .pin || destination == .copy {
+      redactions = document.ocrRedactions
+    }
+    for window in panels { window.orderOut(nil) }
+    exporting = Task { [weak self] in
+      let result = await ScreenshotMarkup.encode(pixels, size: size, forCopy: destination == .copy)
+      guard !Task.isCancelled, let self else { return }
+      self.exporting = nil
+      guard let result else {
+        NSSound.beep()
+        self.restore(view)
+        return
+      }
+      self.finish(.init(data: result.png, destination: destination, tiff: result.tiff,
+                        copyGeneration: generation))
+    }
+  }
+  private func restore(_ view: SnipView) {
+    for window in panels { window.orderFrontRegardless() }
+    view.window?.makeKeyAndOrderFront(nil)
+  }
   private func save(_ view: SnipView) {
-    guard savePanel == nil, let data = view.encoded() else { return }
+    guard savePanel == nil, exporting == nil, view.document != nil else { return }
     let panel = NSSavePanel()
     panel.allowedContentTypes = [.png]; panel.directoryURL = folder
     panel.nameFieldStringValue = "截图-" + UUID().uuidString.prefix(8) + ".png"
@@ -134,26 +185,32 @@ final class SnipCapture: NSObject {
     for window in panels { window.orderOut(nil) }
     NSApp.activate(ignoringOtherApps: true) // Only when the user opens the native save dialog.
     panel.begin { [weak self, weak view] response in
-      guard let self, self.savePanel === panel else { return }
+      guard let self, self.savePanel === panel, let view else { return }
       self.savePanel = nil
-      if response == .OK, let url = panel.url { self.finish(.init(data: data, destination: .save(url))) }
-      else {
-        for window in self.panels { window.orderFrontRegardless() }
-        view?.window?.makeKeyAndOrderFront(nil)
-      }
+      if response == .OK, let url = panel.url { self.submit(view, .save(url)) }
+      else { self.restore(view) }
     }
   }
-  @objc private func screenChanged() { abort() }
+  @objc private func screenChanged() {
+    // A submitted crop has its own pixels. Only an interactive selection still
+    // depends on display geometry. Explicit abort() remains available at quit.
+    if exporting == nil { abort() }
+  }
   func abort() {
     cancelled = true
     if let panel = savePanel { savePanel = nil; panel.cancel(nil) }
     finish(nil)
   }
   private func finish(_ result: ScreenshotMarkupEditor.Result?) {
+    exporting?.cancel()
+    exporting = nil
     let continuation = pending; pending = nil
     if let keyMonitor { NSEvent.removeMonitor(keyMonitor); self.keyMonitor = nil }
     NotificationCenter.default.removeObserver(self)
-    for panel in panels { panel.orderOut(nil); panel.close() }
+    for panel in panels {
+      if let view = panel.contentView { CaptureOCRView.current(in: view)?.dismiss() }
+      panel.orderOut(nil); panel.close()
+    }
     panels.removeAll()
     if let previousApp, previousApp.processIdentifier != ProcessInfo.processInfo.processIdentifier {
       previousApp.activate(options: [])
@@ -170,9 +227,10 @@ final class SnipCapture: NSObject {
 final class SnipView: NSView, NSTextFieldDelegate {
   let snapshot: SnipCapture.Snapshot
   let preferPin: Bool
+  private let board: NSPasteboard
   let base: NSImage
   var onSelect: () -> Void = {}
-  var onFinish: (Data, ScreenshotMarkupEditor.Destination) -> Void = { _, _ in }
+  var onFinish: (ScreenshotMarkupEditor.Destination) -> Void = { _ in }
   var onCancel: () -> Void = {}
   var onSave: () -> Void = {}
   private(set) var selection: CGRect?
@@ -199,21 +257,28 @@ final class SnipView: NSView, NSTextFieldDelegate {
   private var selectionButton: NSButton!
   private var undoButton: NSButton!
   private let colorChoices: [NSColor] = [.systemRed,.systemOrange,.systemYellow,.systemGreen,.systemBlue,.white,.black]
-  private let border = NSColor(calibratedRed: 0.13, green: 0.54, blue: 0.99, alpha: 1)
-  private let mainWidth: CGFloat = 488
+  private var border: NSColor { ButtonTheme.current.nsColor }
+  private var mainWidth: CGFloat = 0
+  private var ocr: CaptureOCRView? { CaptureOCRView.current(in: self) }
 
-  init(snapshot: SnipCapture.Snapshot, preferPin: Bool) {
-    self.snapshot = snapshot; self.preferPin = preferPin
+  init(snapshot: SnipCapture.Snapshot, preferPin: Bool, board: NSPasteboard = .general) {
+    self.snapshot = snapshot; self.preferPin = preferPin; self.board = board
     base = NSImage(cgImage: snapshot.image, size: snapshot.frame.size)
     super.init(frame: CGRect(origin: .zero, size: snapshot.frame.size))
     setAccessibilityLabel("截图选区")
     configureToolbar()
+    updateToolbarColors()
     toolbar.isHidden = true; palette.isHidden = true
   }
   required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
   override var acceptsFirstResponder: Bool { true }
   override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
   override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); window?.acceptsMouseMovedEvents = true }
+  override func viewDidChangeEffectiveAppearance() {
+    super.viewDidChangeEffectiveAppearance()
+    updateToolbarColors()
+    needsDisplay = true
+  }
   override func updateTrackingAreas() {
     for area in trackingAreas { removeTrackingArea(area) }
     addTrackingArea(NSTrackingArea(rect: bounds, options: [.activeAlways,.mouseMoved,.mouseEnteredAndExited,.inVisibleRect], owner: self, userInfo: nil))
@@ -224,7 +289,7 @@ final class SnipView: NSView, NSTextFieldDelegate {
   private func clipped(_ rect: CGRect) -> CGRect { rect.standardized.intersection(bounds) }
   private func hoveredWindow(_ point: CGPoint) -> CGRect? { snapshot.windows.first { $0.contains(point) } }
   override func mouseMoved(with event: NSEvent) {
-    guard anchor == nil else { return }
+    guard anchor == nil, ocr == nil else { return }
     if let selection,let document,selection.contains(point(event)) {
       let p=document.imagePoint(point(event),in:selection)
       if document.hitTestMark(at:p,includeInterior:activeTool==nil) != nil { NSCursor.openHand.set() }
@@ -235,6 +300,7 @@ final class SnipView: NSView, NSTextFieldDelegate {
   }
   override func mouseExited(with event: NSEvent) { if selection == nil { hover = nil; needsDisplay = true } }
   override func rightMouseDown(with event: NSEvent) {
+    if let ocr { ocr.dismiss(); return }
     if selectedMarkID != nil { deselectMark() }
     else if selection != nil { resetSelection() }
     else { onCancel() }
@@ -245,6 +311,7 @@ final class SnipView: NSView, NSTextFieldDelegate {
   }
 
   override func mouseDown(with event: NSEvent) {
+    guard ocr == nil else { return }
     let p = point(event)
     commitText()
     window?.makeKey(); window?.makeFirstResponder(self)
@@ -339,6 +406,7 @@ final class SnipView: NSView, NSTextFieldDelegate {
   }
 
   func resetSelection() {
+    ocr?.dismiss()
     textInput?.removeFromSuperview(); textInput = nil; textAnchor = nil
     anchor = nil; originalSelection = nil; draft = nil; selectedMarkID=nil; originalMark=nil; movedMark=nil; selection = nil; document = nil
     activeTool = nil; hover = nil; refresh(); needsDisplay = true
@@ -373,12 +441,12 @@ final class SnipView: NSView, NSTextFieldDelegate {
         border.setFill(); for p in handles(r) { NSBezierPath(rect: CGRect(x:p.x-3,y:p.y-3,width:6,height:6)).fill() }
       }
       let label = "\(Int(r.width * CGFloat(snapshot.image.width) / bounds.width)) × \(Int(r.height * CGFloat(snapshot.image.height) / bounds.height))" as NSString
-      let attrs: [NSAttributedString.Key:Any] = [.font:NSFont.monospacedDigitSystemFont(ofSize:12,weight:.medium),.foregroundColor:NSColor.white]
+      let attrs: [NSAttributedString.Key:Any] = [.font:NSFont.monospacedDigitSystemFont(ofSize:12,weight:.medium),.foregroundColor:NSColor.labelColor]
       let size = label.size(withAttributes: attrs)
-      let y = r.maxY + 24 < bounds.maxY ? r.maxY + 5 : r.maxY - 24
-      let box = CGRect(x:min(max(4,r.minX),bounds.width-size.width-12),y:y,width:size.width+12,height:20)
-      NSColor.black.withAlphaComponent(0.75).setFill(); NSBezierPath(roundedRect:box,xRadius:4,yRadius:4).fill()
-      label.draw(at:.init(x:box.minX+6,y:box.minY+3),withAttributes:attrs)
+      let y = r.maxY + 31 <= bounds.maxY ? r.maxY + 5 : r.maxY - 31
+      let box = CGRect(x:min(max(4,r.minX),bounds.width-size.width-16),y:y,width:size.width+12,height:26)
+      IslandGlass.drawSurface(box)
+      label.draw(at:.init(x:box.minX+6,y:box.midY-size.height/2),withAttributes:attrs)
     }
   }
 
@@ -394,9 +462,15 @@ final class SnipView: NSView, NSTextFieldDelegate {
     }
     undoButton = button("arrow.uturn.backward","撤销 ⌘Z",#selector(undo))
     install(undoButton,in:toolbar,x:&x); x += 5
-    for (symbol,title,action) in [("pin","贴图",#selector(pin)),("tray.and.arrow.down","上岛 / OCR",#selector(shelf)),("square.and.arrow.down","保存",#selector(save)),("doc.on.doc","复制 ⌘C",#selector(copyResult)),("xmark","取消 Esc",#selector(cancel)),("checkmark","完成 Enter",#selector(done))] {
+    for (symbol,title,action) in [
+      ("text.viewfinder","识别文字 ⇧⌘O",#selector(recognizeText)),
+      ("pin","贴图",#selector(pin)),("tray.and.arrow.down","上岛 / OCR",#selector(shelf)),
+      ("square.and.arrow.down","保存",#selector(save)),("doc.on.doc","复制 ⌘C",#selector(copyResult)),
+      ("xmark","取消 Esc",#selector(cancel)),("checkmark","完成 Enter",#selector(done))
+    ] {
       install(button(symbol,title,action),in:toolbar,x:&x)
     }
+    mainWidth = x + 5
     var px: CGFloat = 6
     for (i,color) in colorChoices.enumerated() {
       let b = button("circle.fill","颜色",#selector(changeColor(_:)),tag:i)
@@ -412,15 +486,16 @@ final class SnipView: NSView, NSTextFieldDelegate {
     palette.frame.size = CGSize(width:px+6,height:36)
   }
   private func configureBar(_ bar: NSView) {
-    bar.wantsLayer = true; bar.layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
-    bar.layer?.cornerRadius = 5; bar.layer?.borderWidth = 1; bar.layer?.borderColor = NSColor.separatorColor.cgColor
-    bar.layer?.shadowColor = NSColor.black.cgColor; bar.layer?.shadowOpacity = 0.3; bar.layer?.shadowRadius = 5; bar.layer?.shadowOffset = .init(width:0,height:-2)
+    bar.wantsLayer = true
+    bar.layer?.cornerRadius = 10; bar.layer?.cornerCurve = .continuous; bar.layer?.borderWidth = 0.6
+    bar.layer?.shadowColor = NSColor.black.cgColor; bar.layer?.shadowOpacity = 0.22; bar.layer?.shadowRadius = 8; bar.layer?.shadowOffset = .init(width:0,height:-2)
+    bar.addGlass(radius: 10, behindWindow: false)
     addSubview(bar)
   }
   private func button(_ symbol:String,_ help:String,_ action:Selector,tag:Int = 0)-> NSButton {
     let b = NSButton(image:NSImage(systemSymbolName:symbol,accessibilityDescription:help) ?? NSImage(),target:self,action:action)
     b.isBordered = false; b.imagePosition = .imageOnly; b.contentTintColor = .labelColor; b.tag = tag
-    b.toolTip = help; b.setAccessibilityLabel(help); b.wantsLayer = true; b.layer?.cornerRadius = 3
+    b.toolTip = help; b.setAccessibilityLabel(help); b.wantsLayer = true; b.layer?.cornerRadius = 7
     return b
   }
   private func install(_ b:NSButton,in bar:NSView,x:inout CGFloat,width:CGFloat = 31) {
@@ -436,7 +511,7 @@ final class SnipView: NSView, NSTextFieldDelegate {
   }
   private func layoutToolbar(hide:Bool=false) {
     guard !hide, let r=selection, document != nil else { toolbar.isHidden=true; palette.isHidden=true; return }
-    // 15 buttons × 31 points + gaps; always keep it inside the display.
+    // Fit the installed actions on narrow displays.
     let available = min(mainWidth,bounds.width-10)
     toolbar.frame = Self.toolbarFrame(selection:r,in:bounds,size:.init(width:available,height:36)); toolbar.isHidden=false
     if available < mainWidth {
@@ -449,26 +524,55 @@ final class SnipView: NSView, NSTextFieldDelegate {
     palette.frame.origin = .init(x:min(toolbar.frame.minX,max(5,bounds.width-pw-5)),y:min(max(5,y),bounds.height-palette.frame.height-5))
     palette.isHidden = activeTool == nil || activeTool == .mosaic
   }
+  private func updateToolbarColors() {
+    effectiveAppearance.performAsCurrentDrawingAppearance {
+      for bar in [toolbar, palette] {
+        bar.layer?.borderColor = NSColor.separatorColor.cgColor
+      }
+      @MainActor func select(_ button: NSButton?, _ active: Bool) {
+        button?.layer?.backgroundColor = active ? border.cgColor : nil
+        button?.contentTintColor = active ? ButtonTheme.current.selectedInk : .labelColor
+      }
+      select(selectionButton, activeTool == nil)
+      for (tool, b) in toolButtons { select(b, activeTool == tool) }
+      for (i, b) in colorButtons.enumerated() {
+        b.layer?.borderWidth = selectedColor == colorChoices[i] ? 1.5 : 0
+        b.layer?.borderColor = border.cgColor
+      }
+      for (i, b) in widthButtons.enumerated() {
+        b.wantsLayer = true
+        b.layer?.cornerRadius = 7
+        select(b, lineWidth == [CGFloat(2),4,7][i])
+      }
+    }
+  }
   private func refresh() {
-    selectionButton?.layer?.backgroundColor = activeTool == nil ? border.withAlphaComponent(0.22).cgColor : NSColor.clear.cgColor
-    for (tool,b) in toolButtons { b.layer?.backgroundColor = activeTool == tool ? border.withAlphaComponent(0.22).cgColor : NSColor.clear.cgColor }
+    updateToolbarColors()
     undoButton?.isEnabled = document?.canUndo == true
-    for (i,b) in colorButtons.enumerated() { b.layer?.borderWidth = selectedColor == colorChoices[i] ? 1.5 : 0; b.layer?.borderColor=border.cgColor }
-    for (i,b) in widthButtons.enumerated() { b.wantsLayer=true; b.layer?.cornerRadius=3; b.layer?.backgroundColor = lineWidth == [CGFloat(2),4,7][i] ? border.withAlphaComponent(0.18).cgColor : NSColor.clear.cgColor }
     layoutToolbar()
   }
   @objc private func selectTool(_ sender:NSButton) { commitText(); activeTool=ScreenshotMarkup.Tool(rawValue:sender.tag); selectedMarkID=nil; refresh(); needsDisplay=true; window?.makeFirstResponder(self) }
   @objc private func changeColor(_ sender:NSButton) { selectedColor=colorChoices[sender.tag]; refresh() }
   @objc private func changeWidth(_ sender:NSButton) { lineWidth=[CGFloat(2),4,7][sender.tag]; refresh() }
   @objc private func undo() { commitText(); document?.undo(); if document?.mark(id:selectedMarkID)==nil { selectedMarkID=nil }; refresh(); needsDisplay=true }
+  @objc private func recognizeText() {
+    guard ocr == nil, anchor == nil, let selection, let document else { return }
+    commitText()
+    guard let pixels = document.renderedImage() else { NSSound.beep(); return }
+    CaptureOCRView.present(in: self, selection: selection, pixels: pixels,
+                           excluding: document.ocrRedactions, copyBoard: board)
+  }
   @objc private func pin() { complete(.pin) }
   @objc private func shelf() { complete(.shelf) }
   @objc private func copyResult() { complete(.copy) }
   @objc private func done() { complete(preferPin ? .pin : .shelf) }
-  @objc private func save() { commitText(); onSave() }
+  @objc private func save() { guard ocr == nil else { return }; commitText(); onSave() }
   @objc private func cancel() { onCancel() }
-  func encoded() -> Data? { commitText(); return document?.png() }
-  private func complete(_ destination:ScreenshotMarkupEditor.Destination) { if let data=encoded() { onFinish(data,destination) } else { NSSound.beep() } }
+  private func complete(_ destination: ScreenshotMarkupEditor.Destination) {
+    guard ocr == nil else { return }
+    commitText()
+    if document != nil { onFinish(destination) } else { NSSound.beep() }
+  }
 
   private func startText(at p:CGPoint,imagePoint:CGPoint) {
     guard let r=selection else { return }
@@ -493,6 +597,7 @@ final class SnipView: NSView, NSTextFieldDelegate {
     field.removeFromSuperview(); refresh(); needsDisplay=true
   }
   func handleKey(_ event:NSEvent)->Bool {
+    if let ocr { return ocr.handleKey(event) }
     if event.keyCode == 53 {
       // IMEs own Escape while choosing a marked-text candidate; do not clear the annotation.
       if let editor = textInput?.currentEditor() as? NSTextView, editor.hasMarkedText() { return false }
@@ -514,6 +619,11 @@ final class SnipView: NSView, NSTextFieldDelegate {
         }
       }
       return false
+    }
+    if event.modifierFlags.intersection([.command, .shift, .option, .control]) == [.command, .shift],
+      event.charactersIgnoringModifiers?.lowercased() == "o" {
+      if !event.isARepeat { recognizeText() }
+      return true
     }
     if (event.keyCode == 51 || event.keyCode == 117),let id=selectedMarkID {
       document?.delete(id:id); selectedMarkID=nil; refresh(); needsDisplay=true; return true

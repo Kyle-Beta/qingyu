@@ -30,6 +30,25 @@ struct ClipTests {
     func text(_ value: String) {
       put([value as NSString])
     }
+    do {
+      precondition(ClipSuggestion.classify("head\n\n\t let value = 7") == .code)
+      precondition(ClipSuggestion.classify("head\r\n  SELECT a FROM b") == .code)
+      precondition(ClipSuggestion.classify("head\nlet value\n= 7") == .code)
+      // A quadratic scan of blank lines took several seconds at 4096 lines.
+      // Use a generous bound so scheduler noise doesn't mask the regression.
+      for count in [2048, 4096] {
+        let sample = "head" + String(repeating: "\n", count: count) + "tail"
+        let start = ProcessInfo.processInfo.systemUptime
+        text(sample)
+        precondition(history.items.first?.searchable == sample && history.items[0].suggestion == nil)
+        let restored = ClipRecord(history.items[0]).item()
+        precondition(restored.suggestion == nil && restored.searchable == sample)
+        let elapsed = ProcessInfo.processInfo.systemUptime - start
+        precondition(elapsed < 1.5, "Slow clipboard poll and restore for \(count) blank lines")
+        print("PASS · clipboard poll and restore for \(count) line breaks in \(Int(elapsed * 1000)) ms")
+      }
+      history.clear()
+    }
     history.excludedApps = ["example.private"]
     let secret = NSPasteboardItem()
     secret.setString("skip", forType: .string)
@@ -62,12 +81,146 @@ struct ClipTests {
     history.remove(expiredCard.id)
     try await Task.sleep(for: .milliseconds(1050))
     precondition(history.restore([(0, expiredCard)], lifetime: 1).isEmpty)
+    precondition(history.restore([(0, expiredCard)], lifetime: 1, inheritedPins: [expiredCard.id]).isEmpty)
     text("undo expiry")
     let replacement = history.items[0]
     precondition(history.restore([(0, expiredCard)], lifetime: 0).isEmpty)
     precondition(history.items.map(\.id) == [replacement.id])
     history.clear()
     print("PASS · undo rejects expired cards and preserves newer copies")
+    do {
+      history.capacity = 2
+      defer { history.clear(); history.capacity = 50 }
+      for pin in [true, false] {
+        text("old")
+        let old = history.items[0]
+        history.clear()
+        text("pending")
+        let pending = history.items[0]
+        history.remove(pending.id)
+        text("new")
+        _ = history.restoreBackup([old], removed: [pending], lifetime: 0)
+        if pin { history.togglePin(old.id) } else { text("old") }
+        let before = history.items.map(ClipPosition.init)
+        let restored = history.restore([(0, pending)], lifetime: 0, inheritedPins: [pending.id],
+                                       backup: .init([old]))
+        precondition(restored.isEmpty && history.items.map(ClipPosition.init) == before)
+        history.clear()
+      }
+      // Even if one old card could be evicted, a newer card must keep all
+      // its bytes. Failed undo must leave both cards and their previews alone.
+      text("older")
+      let old = history.items[0]
+      history.clear()
+      text("newer")
+      _ = history.restoreBackup([old], removed: [], lifetime: 0)
+      let large = ClipItem(kind: .text, title: "large", detail: "", searchable: "large",
+        payload: .text("large", url: nil, formats: [:]), byteCount: 96 * 1_048_576)
+      let before = history.items.map(ClipPosition.init)
+      precondition(history.restore([(0, large)], lifetime: 0, backup: .init([old])).isEmpty)
+      precondition(history.items.map(ClipPosition.init) == before)
+      print("PASS · startup undo never evicts a newer copy or pin, or partially evicts on failure")
+    }
+    do {
+      let hidden = "sk-" + String(repeating: "A", count: 10)
+      let suffix = String(repeating: "Z", count: 12)
+      let html = NSPasteboard.PasteboardType.html.rawValue
+      let rtf = NSPasteboard.PasteboardType.rtf.rawValue
+      let encoded = #"<a href="https://example.invalid/?id=%7&Tab;3k-\#(suffix)&NewLine;\#(suffix)">OK</a>"#
+      precondition(ClipPayload.containsAPIKey("OK", url: nil, formats: [html: Data(encoded.utf8)]))
+      let bold = "{\\rtf1\\ansi " + hidden + "{\\b " + suffix + "}}"
+      precondition(ClipPayload.containsAPIKey("OK", url: nil, formats: [rtf: Data(bold.utf8)]))
+      let safe = "{\\rtf1\\ansi " + hidden + "\\par {\\b " + suffix + "}}"
+      precondition(!ClipPayload.containsAPIKey("OK", url: nil, formats: [rtf: Data(safe.utf8)]))
+      func check(_ format: String, _ raw: String, _ expected: Bool) {
+        let detected = ClipPayload.containsAPIKey("OK", url: nil, formats: [format: Data(raw.utf8)])
+        precondition(detected == expected)
+      }
+      for inline in ["</span><span>", "<!-- comment -->", "<b></b>", "<i title='>'></i>"] {
+        check(html, "<span>\(hidden)\(inline)\(suffix)</span>", true)
+      }
+      for omitted in ["<style>b { color: red }</style>", "<template>other content</template>",
+                      "<script type='application/json'>{}</script>",
+                      "<input hidden><span HIDDEN><span>not visible</span></span>"] {
+        check(html, "<div>\(hidden)\(omitted)\(suffix)</div>", true)
+      }
+      // Locally rendered AppKit samples join the two fragments only when
+      // display:none wins. Keep production screening independent of WebKit.
+      func styled(_ css: String) -> String {
+        "<div>\(hidden)<span style=\"\(css)\"> . </span>\(suffix)</div>"
+      }
+      for css in ["display:none", "color:red;display: none!important", "DISPLAY : NONE ! IMPORTANT;",
+                  "display:/**/none", "display:none!important;display:inline",
+                  "display:inline!important;display:none!important"] {
+        check(html, styled(css), true)
+      }
+      for css in ["display:inline", "display:none;display:block", "display:inline!important;display:none",
+                  "display:noneX", "--display:none", "content:';display:none;'", "/*;display:none;*/"] {
+        check(html, styled(css), false)
+      }
+      check(html, "<span style='display:none'>\(hidden)<b>\(suffix)</b></span>", true)
+      check(html, "<div>\(hidden)<b style=display:none><i> . </i></b>\(suffix)</div>", true)
+      print("PASS · inline display priority, visible overrides and hidden rich credentials")
+      // Keep inspecting hidden fields, and do not drop prefixes split by formatting.
+      check(html, "<div hidden>\(hidden)<b>\(suffix)</b></div>", true)
+      check(html, "<b>s</b>k<i>-</i>\(suffix)\(suffix)", true)
+      check(html, "<a href='https://example.invalid/?id=s\tk\n-\(suffix)\(suffix)'>OK</a>", true)
+      check(rtf, "{\\rtf1\\ansi s{\\b k}-\(suffix)\(suffix)}", true)
+      for separator in ["\n", "&Tab;", "<br>", "</p><p>", "</td><td>", "<details></details>"] {
+        check(html, "<p>\(hidden)\(separator)\(suffix)</p>", false)
+      }
+      check(html, "<a title='\(hidden)&Tab;\(suffix)'>OK</a>", false)
+      check(html, "<a HREF = 'https://example.invalid/?id=\(hidden)&Tab;\(suffix)'>OK</a>", true)
+      for separator in [#"\~"#, #"\emspace "#, #"\enspace "#, #"\tab "#, #"\cell "#] {
+        check(rtf, "{\\rtf1\\ansi \(hidden)\(separator){\\b \(suffix)}}", false)
+      }
+      // AppKit ignores the optional quarter-em space in ordinary RTF.
+      // A key split by this control is contiguous when pasted as text.
+      let quarter = "{\\rtf1\\ansi \(hidden)\\qmspace \(suffix)}"
+      precondition(NSAttributedString(rtf: Data(quarter.utf8), documentAttributes: nil)?.string == hidden + suffix)
+      check(rtf, quarter, true)
+      for symbol in [#"\emdash "#, #"\endash "#, #"\bullet "#, #"\ldblquote "#, #"\rdblquote "#,
+                     #"\lquote "#, #"\rquote "#, #"\page "#, #"\_"#] {
+        let raw = "{\\rtf1\\ansi \(hidden)\(symbol)\(suffix)}"
+        let rendered = NSAttributedString(rtf: Data(raw.utf8), documentAttributes: nil)?.string
+        precondition(rendered?.count == hidden.count + 1 + suffix.count)
+        check(rtf, raw, false)
+      }
+      print("PASS · non-rendered HTML content, fragmented prefixes and RTF symbol boundaries")
+      for field in [#"{\*\comment two words}"#, #"{\*\unknown (placeholder)}"#,
+                    #"{\*\unknown {\b nested} \u30?}"#] {
+        let raw = "{\\rtf1\\ansi \(hidden)\(field)\(suffix)}"
+        precondition(NSAttributedString(rtf: Data(raw.utf8), documentAttributes: nil)?.string == hidden + suffix)
+        check(rtf, raw, true)
+      }
+      check(rtf, #"{\rtf1{\field{\*\fldinst HYPERLINK "https://example.invalid/?id=sk\'2dXXXXXXXXXXXXXXXXXXXX"}{\fldrslt OK}}}"#, true)
+      for escaped in [#"\u90\'5a"#, #"\uc2\u90??"#, #"\'5a"#, #"\uc0\u90 "#] {
+        check(rtf, "{\\rtf1\\ansi \(hidden){\\b\(escaped)\(suffix.dropFirst())}}", true)
+      }
+      check(rtf, #"{\rtf1\ansi {\uc2\u115??\u107??}\u45?XXXXXXXXXXXXXXXXXXXX}"#, true)
+      print("PASS · inline HTML, URL attributes, RTF Unicode fallback counts and visible whitespace")
+      print("PASS · HTML URL whitespace and RTF style splits are screened without joining paragraphs")
+    }
+    do {
+      let body = String(repeating: "x", count: 3 * 1_048_576)
+      let html = Data(("<html>&amp;" + body + "</html>").utf8)
+      let rtf = Data((#"{\rtf1\ansi "# + body + "}").utf8)
+      let rich = NSPasteboardItem()
+      rich.setString("Large", forType: .string)
+      rich.setData(html, forType: .html)
+      rich.setData(rtf, forType: .rtf)
+      put([rich])
+      precondition(history.items.first?.byteCount == html.count + rtf.count + 5)
+      let hidden = NSPasteboardItem()
+      hidden.setString("Hidden", forType: .string)
+      let tail = "&percnt;73k-" + String(repeating: "A", count: 22)
+      hidden.setData(Data(("<p>" + body + " " + tail + "</p>").utf8), forType: .html)
+      put([hidden])
+      text("Next")
+      precondition(history.items.map(\.title) == ["Next", "Large"])
+      history.clear()
+      print("PASS · large rich copies preserve both formats and reject an encoded key at the end")
+    }
     let sample = "  你好\nnew line\t🙂  "
     let formatted = NSPasteboardItem()
     let html = Data("<b>hello</b>".utf8)

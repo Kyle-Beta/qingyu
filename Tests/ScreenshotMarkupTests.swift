@@ -95,6 +95,26 @@ struct ScreenshotMarkupTests {
     defer { board.releaseGlobally() }
     precondition(ScreenshotMarkup.copy(rendered, to: board))
     precondition(board.data(forType: .png) == rendered)
+    let transient = NSPasteboard.PasteboardType("org.nspasteboard.TransientType")
+    precondition(!board.types!.contains(transient) && !board.types!.contains(CaptureRedactions.pasteboardType))
+    let generation = board.changeCount
+    let masks = CaptureRedactions(paths: [
+      CGPath(rect: CGRect(x: 400, y: 180, width: 210, height: 110), transform: nil)
+    ], in: markup.bounds)
+    precondition(ScreenshotMarkup.write(png: rendered, tiff: rep.tiffRepresentation, to: board,
+      ifUnchangedSince: generation, redactions: masks))
+    let item = board.pasteboardItems!.first!
+    precondition(item.types.contains(transient) && item.types.contains(CaptureRedactions.pasteboardType))
+    precondition(item.data(forType: .png) == rendered && item.data(forType: .tiff) != nil)
+    let restored = CaptureRedactions.read(from: item)
+    precondition(restored.savedBoxes == masks.savedBoxes)
+    precondition(restored.overlaps(CGRect(x: 0.74, y: 0.72, width: 0.1, height: 0.05)))
+    precondition(!restored.overlaps(CGRect(x: 0.02, y: 0.03, width: 0.2, height: 0.1)))
+    let updated = board.changeCount
+    precondition(!ScreenshotMarkup.write(png: original, tiff: nil, to: board,
+      ifUnchangedSince: generation, redactions: .excludeAll))
+    precondition(board.changeCount == updated && board.data(forType: .png) == rendered)
+    print("PASS · clipboard images retain OCR exclusions and stale exports preserve newer content")
     for _ in 0..<6 { markup.undo() }
     precondition(markup.png() == original)
     print("PASS · pixel-space scaling, five tools, mosaic bounds, Retina export, PNG clipboard, undo")
