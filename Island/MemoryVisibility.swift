@@ -45,11 +45,57 @@ import SwiftUI
 }
 
 extension View {
+  func memoryWindowTask(session: MemorySessionMonitor? = nil, enabled: Bool = true,
+                        priority: TaskPriority = .userInitiated,
+                        changed: @escaping @MainActor (Bool) -> Void = { _ in },
+                        _ action: @escaping @MainActor () async -> Void) -> some View {
+    modifier(MemoryWindowTask(session: session ?? .shared, enabled: enabled,
+      priority: priority, changed: changed, action: action))
+  }
+
   func onMemoryWindowVisibilityChange(session: MemorySessionMonitor? = nil,
                                       _ changed: @escaping @MainActor (Bool) -> Void) -> some View {
     background(MemoryWindowReader(session: session ?? .shared, changed: changed)
       .allowsHitTesting(false).accessibilityHidden(true))
     .onDisappear { changed(false) }
+  }
+}
+
+// A hide and reopen can be delivered in one SwiftUI update. Cancel at the
+// event itself so an already queued sample can't populate the reopened panel.
+private struct MemoryWindowTask: ViewModifier {
+  @MainActor private final class Activity {
+    var visible = false
+    var task: Task<Void, Never>?
+    deinit { task?.cancel() }
+  }
+
+  @State private var activity = Activity()
+  let session: MemorySessionMonitor
+  let enabled: Bool
+  let priority: TaskPriority
+  let changed: @MainActor (Bool) -> Void
+  let action: @MainActor () async -> Void
+
+  func body(content: Content) -> some View {
+    content.onMemoryWindowVisibilityChange(session: session) { visible in
+      activity.visible = visible
+      update()
+      changed(visible)
+    }.onChange(of: enabled) { update() }
+  }
+
+  private func update() {
+    guard enabled && activity.visible else {
+      activity.task?.cancel()
+      activity.task = nil
+      return
+    }
+    guard activity.task == nil else { return }
+    activity.task = Task(priority: priority) { [action] in
+      guard !Task.isCancelled else { return }
+      await action()
+    }
   }
 }
 
@@ -87,7 +133,7 @@ private struct MemoryWindowReader: NSViewRepresentable {
     func observe(_ session: MemorySessionMonitor) {
       guard self.session !== session else { return }
       self.session = session
-      subscription = session.$active.sink { [weak self] _ in self?.scheduleRefresh() }
+      subscription = session.$active.sink { [weak self] active in self?.scheduleRefresh(pause: !active) }
     }
 
     override func viewDidMoveToWindow() {
@@ -115,23 +161,32 @@ private struct MemoryWindowReader: NSViewRepresentable {
       session = nil
     }
 
-    override func viewDidHide() { super.viewDidHide(); scheduleRefresh() }
+    override func viewDidHide() { super.viewDidHide(); scheduleRefresh(pause: true) }
     override func viewDidUnhide() { super.viewDidUnhide(); scheduleRefresh() }
 
     @objc private func receive(_ note: Notification) {
-      scheduleRefresh()
+      scheduleRefresh(pause: note.name == NSWindow.willCloseNotification || !visible)
     }
 
-    func scheduleRefresh() {
+    private var visible: Bool {
+      session?.active == true && !NSApp.isHidden && !isHiddenOrHasHiddenAncestor
+        && window?.isVisible == true && window?.isMiniaturized == false
+        && window?.occlusionState.contains(.visible) == true
+    }
+
+    func scheduleRefresh(pause: Bool = false) {
+      // A wake or reopen may already be queued behind the suspension event.
+      if pause && delivered == true {
+        delivered = false
+        changed?(false)
+      }
       guard !scheduled else { return }
       scheduled = true
       // Read the current window after AppKit and SwiftUI finish updating it.
       DispatchQueue.main.async { [weak self] in
         guard let self else { return }
         scheduled = false
-        let active = session?.active == true && !NSApp.isHidden && !isHiddenOrHasHiddenAncestor
-          && window?.isVisible == true && window?.isMiniaturized == false
-          && window?.occlusionState.contains(.visible) == true
+        let active = visible
         guard delivered != active else { return }
         delivered = active
         changed?(active)

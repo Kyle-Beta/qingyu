@@ -41,6 +41,12 @@ extension IslandTests {
     try Data("A".utf8).write(to: a)
     try Data("B".utf8).write(to: b)
     precondition(paste([a as NSURL, b as NSURL]) && model.files == [a, b])
+    let filesGeneration = board.changeCount
+    precondition(PasteboardFiles.read(board, matching: [a, b]) == [a, b])
+    for wrong in [[a], [b, a], [a, a]] {
+      precondition(PasteboardFiles.read(board, matching: wrong) == nil)
+    }
+    precondition(board.changeCount == filesGeneration)
 
     let representations = image(png)
     precondition(representations.setData(tiff, forType: .tiff))
@@ -135,7 +141,7 @@ extension IslandTests {
       let both = image(png)
       precondition(both.setString(protected.absoluteString, forType: type))
       precondition(paste([both]) && model.files.contains(protected))
-      guard case .files(let files) = CommandInput.read(board) else {
+      guard case .files(let files, _) = CommandInput.read(board) else {
         preconditionFailure("A raster preview must not discard file exclusions")
       }
       precondition(files == [protected])
@@ -150,6 +156,26 @@ extension IslandTests {
     let port = image(png)
     precondition(port.setString("file://localhost:123" + protected.absoluteString.dropFirst(7), forType: .URL))
     precondition(!paste([port]) && CommandInput.read(board) == nil && PinnedPictures.clipboardImage(board) == nil)
+    let path = String(protected.absoluteString.dropFirst(7))
+    let revision = model.entries.map(\.searchRevision)
+    for raw in ["file:relative.png", "file://localhost:" + path, "file://user@localhost" + path,
+                "file://server" + path, "file://" + path + "?alt", "file://" + path + "#alt",
+                "file:///tmp/%00image.png", "file:///tmp/%2fimage.png", "file:////tmp/image.png"] {
+      for type in [NSPasteboard.PasteboardType.fileURL, .URL] {
+        let item = image(png)
+        precondition(item.setString(raw, forType: type))
+        precondition(!paste([item]) && CommandInput.read(board) == nil && PinnedPictures.clipboardImage(board) == nil)
+      }
+      precondition(!paste([a as NSURL, string(raw, .fileURL)]) && CommandInput.read(board) == nil)
+      precondition(model.entries.map(\.searchRevision) == revision)
+    }
+    let literal = root.appendingPathComponent("文件 #?%00%2F.png")
+    try png.write(to: literal)
+    try masks.store(on: literal)
+    precondition(paste([literal as NSURL]))
+    guard case .files(let files, _) = CommandInput.read(board) else { preconditionFailure() }
+    precondition(files == [literal] && CaptureRedactions.of(PinnedPictures.clipboardImage(board)!).savedBoxes == boxes)
+    print("PASS · paste, pin and commands reject ambiguous or reordered file URLs and preserve escaped filenames")
     for prefix in [" file:", "\u{200B}file:", "f\u{200C}ile:", "fi\tle:"] {
       let suspect = image(png)
       precondition(suspect.setString(prefix + protected.absoluteString.dropFirst(5), forType: .URL))

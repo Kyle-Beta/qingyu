@@ -132,7 +132,11 @@ struct CommandView: View {
 
   private var footer: some View {
     HStack(spacing: 15) {
-      if !state.feedback.isEmpty {
+      if state.fileAction != nil {
+        Text("正在核对原图…")
+        Spacer(minLength: 0)
+        Button("取消") { state.back() }.isletLink().help("取消核对  Esc")
+      } else if !state.feedback.isEmpty {
         Text(state.feedback).lineLimit(1).help(state.feedback)
       } else {
         if state.searching {
@@ -198,6 +202,7 @@ struct CommandView: View {
   }
 
   private func canExecute(_ item: PaletteItem) -> Bool {
+    if state.fileAction != nil { return false }
     if item.route == .cleanMemory { return !state.model.memoryCleanup.running }
     if item.route == .memoryOverview { return state.model.canOpenMemoryOverview }
     return item.route != .record || StatusAction.recording.enabled(recorder.phase)

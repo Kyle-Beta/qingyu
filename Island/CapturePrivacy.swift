@@ -109,7 +109,7 @@ final class CaptureRedactions: Sendable {
   struct OCRSource: Sendable {
     private let file: FileHandle
     private let url: URL
-    private let info: stat
+    let info: stat
     private let managed: Bool
 
     // Across retries a rename or restoring an exclusion can legitimately
@@ -185,16 +185,22 @@ final class CaptureRedactions: Sendable {
       }
     }
 
-    init(_ url: URL, managed: Bool) throws {
+    init(_ url: URL, managed: Bool, localPaste: Bool = false) throws {
       // External links point at user-selected files. Read the target's own
       // exclusions even when it was moved out of the private shelf directory.
       self.managed = managed
-      let fd = open(url.path, O_RDONLY | O_NONBLOCK | O_CLOEXEC | (managed ? O_NOFOLLOW : 0))
+      let links = localPaste ? O_NOFOLLOW_ANY : (managed ? O_NOFOLLOW : 0)
+      let fd = open(url.path, O_RDONLY | O_NONBLOCK | O_CLOEXEC | links)
       guard fd >= 0 else { throw CocoaError(.fileReadUnknown) }
       file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
       var initial = stat()
       guard fstat(fd, &initial) == 0, initial.st_mode & S_IFMT == S_IFREG, initial.st_size > 0
       else { throw CocoaError(.fileReadUnknown) }
+      if localPaste {
+        var volume = statfs()
+        guard initial.st_flags & UInt32(SF_DATALESS) == 0, fstatfs(fd, &volume) == 0,
+          volume.f_flags & UInt32(MNT_LOCAL | MNT_AUTOMOUNTED) == UInt32(MNT_LOCAL) else { throw Changed() }
+      }
       self.url = url
       info = initial
     }
@@ -325,10 +331,7 @@ final class CaptureRedactions: Sendable {
         if types.contains(type) {
           guard let raw = item.string(forType: type) else { return nil }
           if type == .fileURL || Self.hintsFile(raw) {
-            guard let url = URL(string: raw), url.isFileURL, url.path.hasPrefix("/"),
-              url.host == nil || url.host == "" || url.host?.lowercased() == "localhost",
-              url.port == nil, url.user == nil, url.password == nil, url.query == nil, url.fragment == nil
-            else { return nil }
+            guard let url = PasteboardFiles.localURL(raw) else { return nil }
             file = url
           }
         }
@@ -342,6 +345,11 @@ final class CaptureRedactions: Sendable {
 
   var fileURLsOnly: Bool {
     entries.allSatisfy { $0.file != nil && $0.item.types.contains(.fileURL) }
+  }
+
+  func readFiles(_ board: NSPasteboard) -> [URL]? {
+    guard revision == board.changeCount, fileURLsOnly else { return nil }
+    return PasteboardFiles.read(board, matching: entries.compactMap(\.file))
   }
 
   // Replacing a raster or URL in place need not change pasteboard ownership.

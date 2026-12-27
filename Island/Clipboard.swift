@@ -58,6 +58,8 @@ final class ClipState: ObservableObject {
   @Published private var entries: [ClipItem] = [] { didSet { cachedResults = nil } }
   @Published var query = "" {
     didSet {
+      // Focusing the field can echo its current value after the first click.
+      guard oldValue != query else { return }
       if !query.isEmpty && !searchEditing { searchEditing = true }
       cachedResults = nil
       cancelSearch()
@@ -71,9 +73,9 @@ final class ClipState: ObservableObject {
   @Published var groups: [ClipGroup] = [] { didSet { cachedResults = nil } }
   @Published var group: UUID? { didSet { cachedResults = nil; resetSelection() } }
   @Published var pinnedOnly = false { didSet { cachedResults = nil; resetSelection() } }
-  @Published var creating = false
+  @Published var creating = false { didSet { if creating { cancelTransfer() } } }
   @Published var groupName = ""
-  @Published var confirmingClear = false
+  @Published var confirmingClear = false { didSet { if confirmingClear { cancelTransfer() } } }
   struct LinkPrompt {
     let id: UUID
     let revision: UUID
@@ -98,14 +100,25 @@ final class ClipState: ObservableObject {
   }
   @Published var focusToken = 0
   @Published var selectedID: UUID? {
-    didSet { if selectedID != pendingPreview?.id { pendingPreview = nil } }
+    didSet {
+      if oldValue != selectedID { cancelTransfer() }
+      if selectedID != pendingPreview?.id { pendingPreview = nil }
+    }
   }
   @Published var enabled = true
   @Published var canPaste = false
   @Published var feedback = ""
-  @Published var marked: [UUID] = []
+  // Preserve selection order and the chosen copies without retaining pixels
+  // or rich data. Cache the IDs for the rank displayed by each visible card.
+  @Published private(set) var marked: [UUID] = []
+  private var markedCopies = [ClipPosition]() {
+    didSet {
+      cancelTransfer()
+      marked = markedCopies.map(\.id)
+    }
+  }
   @Published var searchToken = 0
-  @Published var searchEditing = false
+  @Published var searchEditing = false { didSet { if searchEditing { cancelTransfer() } } }
   @Published var showNumbers = false
   var commit: ([ClipItem], Bool, Bool) -> Void = { _, _, _ in }
   var quickAI: (ClipItem, String) -> Void = { _,_ in }
@@ -115,6 +128,16 @@ final class ClipState: ObservableObject {
   var showPreview: (ClipItem) -> Void = { _ in }
   var endPreview: () -> Bool = { false }
   private var pendingPreview: (id: UUID, revision: UUID)?
+  static let checkingImages = "正在核对原图…"
+  fileprivate var imageTransfer: (task: Task<Void, Never>, targetGroup: String?)?
+
+  fileprivate func cancelTransfer() {
+    guard let imageTransfer else { return }
+    imageTransfer.task.cancel()
+    self.imageTransfer = nil
+    if feedback == Self.checkingImages { feedback = "" }
+  }
+
   // SwiftUI can run a retiring card's task after orderOut, even if the host's
   // root view has already changed. Authorize only the currently mounted strip.
   private(set) var historySession: UUID?
@@ -162,12 +185,11 @@ final class ClipState: ObservableObject {
 
   // A short press during the first decode should never type into the search field.
   func requestPreview(_ selection: ClipItem, now: Date = Date()) {
+    cancelTransfer()
     history.expire(after: lifetime(), now: now)
     // A menu may outlive the thumbnail load or a second copy of a file at
     // the same URL. Only the thumbnail load preserves the copy revision.
-    guard let item = filtered.first(where: {
-      $0.id == selection.id && $0.searchRevision == selection.searchRevision
-    }) else { return }
+    guard let item = filtered.first(where: selection.isSameCopy(as:)) else { return }
     if item.canPreview {
       searchEditing = false
       pendingPreview = nil
@@ -219,21 +241,23 @@ final class ClipState: ObservableObject {
   }
 
   func cancelPreview() -> Bool {
+    cancelTransfer()
     let waiting = pendingPreview != nil
     pendingPreview = nil
     return endPreview() || waiting
   }
 
   func cancelMultiSelection() {
+    cancelTransfer()
     rangeAnchor = nil
-    if !marked.isEmpty { marked.removeAll() }
+    if !marked.isEmpty { markedCopies.removeAll() }
     if !feedback.isEmpty { feedback = "" }
   }
 
   private func clearSelection() {
     pendingPreview = nil
     rangeAnchor = nil
-    if !marked.isEmpty { marked.removeAll() }
+    if !marked.isEmpty { markedCopies.removeAll() }
     resetSelection()
   }
 
@@ -245,7 +269,7 @@ final class ClipState: ObservableObject {
       let ids = Set(visible.map(\.id))
       if !marked.allSatisfy(ids.contains) {
         rangeAnchor = nil
-        marked.removeAll { !ids.contains($0) }
+        markedCopies.removeAll { !ids.contains($0.id) }
       }
     }
     if !visible.contains(where: { $0.id == selectedID }) {
@@ -385,22 +409,27 @@ final class ClipState: ObservableObject {
     showGroup(entry.id)
   }
   func toggleMembership(_ item: ClipItem, in id: UUID) {
-    guard entries.contains(where: { $0.id == item.id }),
+    cancelTransfer()
+    guard entries.contains(where: item.isSameCopy(as:)),
       let index = groups.firstIndex(where: { $0.id == id }) else { return }
     if groups[index].members.remove(item.id) == nil { groups[index].members.insert(item.id) }
     if group == id { reconcileSelection() }
   }
   func deleteGroup(_ id: UUID) {
+    cancelTransfer()
     if group == id { showGroup() }
     groups.removeAll { $0.id == id }
   }
-  func resetSelection() { selectedID = filtered.first?.id }
+  func resetSelection() {
+    cancelTransfer()
+    selectedID = filtered.first?.id
+  }
   private func extendSelection(in list: [ClipItem], to end: Int) {
     let anchor = rangeAnchor ?? selectedID
     let start = list.firstIndex { $0.id == anchor } ?? end
     rangeAnchor = list[start].id
-    let ids = list[min(start, end)...max(start, end)].map(\.id)
-    marked = start <= end ? ids : Array(ids.reversed())
+    let copies = list[min(start, end)...max(start, end)].map(ClipPosition.init)
+    markedCopies = start <= end ? copies : Array(copies.reversed())
     selectedID = list[end].id
   }
 
@@ -419,10 +448,25 @@ final class ClipState: ObservableObject {
       if end != index { selectedID = list[end].id }
     }
   }
+  private func currentSelection() -> [ClipItem]? {
+    if marked.isEmpty {
+      guard let selectedID else { return nil }
+      return ClipItem.ordered([selectedID], in: filtered)
+    }
+    guard let items = ClipItem.ordered(marked, in: filtered),
+      items.count == markedCopies.count,
+      zip(items, markedCopies).allSatisfy({ $0.id == $1.id && $0.searchRevision == $1.revision }) else {
+      cancelMultiSelection()
+      feedback = "选中的记录已变化，请重新选择。"
+      return nil
+    }
+    return items
+  }
+
   func select(_ index: Int? = nil, plain: Bool = false, copyOnly: Bool = false) {
     let list = filtered
     if index == nil && !marked.isEmpty {
-      if let selected = ClipItem.ordered(marked, in: list) { commit(selected, plain, copyOnly) }
+      if let selected = currentSelection() { commit(selected, plain, copyOnly) }
     } else {
       let position = index ?? list.firstIndex { $0.id == selectedID } ?? 0
       guard list.indices.contains(position) else { return }
@@ -433,25 +477,27 @@ final class ClipState: ObservableObject {
     select(plain: plain, copyOnly: copyOnly)
   }
   func island(_ item: ClipItem? = nil) {
-    if let item, !marked.contains(item.id) {
-      collect([item])
-      return
+    if let item {
+      guard entries.contains(where: item.isSameCopy(as:)) else { return }
+      if !marked.contains(item.id) {
+        collect([item])
+        return
+      }
     }
-    let ids = marked.isEmpty ? (selectedID.map { [$0] } ?? []) : marked
-    if let items = ClipItem.ordered(ids, in: filtered) { collect(items) }
+    if let items = currentSelection() { collect(items) }
   }
   func choose(_ selection: ClipItem, modifiers: NSEvent.ModifierFlags = NSEvent.modifierFlags) {
     let list = filtered
-    guard let end = list.firstIndex(where: { $0.id == selection.id }) else { return }
+    guard let end = list.firstIndex(where: selection.isSameCopy(as:)) else { return }
     let item = list[end]
     searchEditing = false
     feedback = ""
     if modifiers.contains(.command) {
       rangeAnchor = nil
       if let index = marked.firstIndex(of: item.id) {
-        marked.remove(at: index)
+        markedCopies.remove(at: index)
       } else {
-        marked.append(item.id)
+        markedCopies.append(ClipPosition(item))
       }
     } else if modifiers.contains(.shift) {
       extendSelection(in: list, to: end)
@@ -463,27 +509,31 @@ final class ClipState: ObservableObject {
     selectedID = item.id
   }
   func pin(_ item: ClipItem, now: Date = Date()) {
+    cancelTransfer()
+    guard entries.contains(where: item.isSameCopy(as:)) else { return }
     // A pin must not revive expired content. Unpinning an old favorite
     // removes it immediately, before any observer can see it as unpinned.
     history.expire(after: lifetime(), now: now, unpinning: item.id)
     history.togglePin(item.id)
     if filtered.contains(where: { $0.id == item.id }) { selectedID = item.id }
   }
-  func remove(_ item: ClipItem) { removeVisible([item.id]) }
+  func remove(_ item: ClipItem) {
+    cancelTransfer()
+    guard entries.contains(where: item.isSameCopy(as:)) else { return }
+    removeVisible([item.id])
+  }
 
   func markAllVisible() {
     let visible = filtered
     guard !visible.isEmpty else { return }
     _ = cancelPreview()
     rangeAnchor = nil
-    marked = visible.map(\.id)
+    markedCopies = visible.map(ClipPosition.init)
     feedback = ""
   }
 
   func deleteSelection() {
-    let ids = Set(marked.isEmpty ? selectedID.map { [$0] } ?? [] : marked)
-    let requested = filtered.filter { ids.contains($0.id) }
-    guard let first = requested.first else { return }
+    guard let requested = currentSelection(), let first = requested.first else { return }
     _ = cancelPreview()
     if requested.count == 1 {
       removeVisible([first.id])
@@ -550,6 +600,7 @@ final class ClipState: ObservableObject {
 
   func undoRemoval() {
     guard let batch = undoBatch else { return }
+    cancelTransfer()
     discardUndo()
     guard batch.deadline > Date() else { return }
     let restored = history.restore(batch.cards, lifetime: lifetime(), inheritedPins: batch.inheritedPins,
@@ -568,6 +619,7 @@ final class ClipState: ObservableObject {
   }
 
   func clean(_ ids: Set<UUID>) {
+    cancelTransfer()
     removeVisible(ids.intersection(entries.filter { !$0.pinned }.map(\.id)), all: true)
     reconcileSelection()
   }
@@ -589,7 +641,6 @@ final class ClipState: ObservableObject {
       self?.discardUndo()
     }
     history.remove(actual)
-    marked.removeAll { actual.contains($0) }
     selectedID = next
     feedback = ""
   }
@@ -800,7 +851,7 @@ final class ClipboardController: NSObject, NSWindowDelegate {
     }
     state.commands = { [weak self] selection in
       guard let self, let item = self.currentItems([selection])?.first else { return }
-      self.model.openCommands(CommandInput(item.payload))
+      self.model.openCommands(CommandInput(item))
     }
     state.useSuggestion = { [weak self] selection in
       guard let self, let item = self.currentItems([selection])?.first,
@@ -818,28 +869,38 @@ final class ClipboardController: NSObject, NSWindowDelegate {
       self.state.feedback = self.board.setString(result, forType:.string) ? "已复制转换结果" : "复制失败"
     }
     state.collect = { [weak self] selection in
-      guard let self, let items = self.currentItems(selection) else { return }
-      self.sendToIsland(items)
+      self?.submit(selection, to: .shelf)
     }
-    state.settings = { [weak self] in self?.model.openClipSettings() }
-    state.pause = { [weak model] seconds in model?.pausedUntil = Date().addingTimeInterval(Double(seconds)) }
+    model.$groupName.removeDuplicates().dropFirst().sink { [weak state] _ in
+      if state?.imageTransfer?.targetGroup != nil { state?.cancelTransfer() }
+    }.store(in: &subscriptions)
+    state.settings = { [weak self] in
+      self?.state.cancelTransfer()
+      self?.model.openClipSettings()
+    }
+    state.pause = { [weak self] seconds in
+      self?.state.cancelTransfer()
+      self?.model.pausedUntil = Date().addingTimeInterval(Double(seconds))
+    }
     state.toggleRecording = { [weak self] in
       guard let self else { return }
+      self.state.cancelTransfer()
       if let until = self.model.pausedUntil, until > Date() { self.model.pausedUntil = nil } else { self.model.recordClips.toggle() }
     }
     state.commit = { [weak self] selection, plain, copy in
-      guard let self, let items = self.currentItems(selection) else { return }
-      self.choose(items, plain: plain, copyOnly: copy)
+      self?.submit(selection, to: .clipboard(plain: plain, copyOnly: copy))
     }
   }
 
-  // A context menu can outlive its card. Re-read the whole selection by ID
+  // A context menu can outlive its card. Revalidate every selected copy
   // before copying, opening a link or transferring data to the persistent shelf.
   private func currentItems(_ selection: [ClipItem]) -> [ClipItem]? {
+    state.cancelTransfer()
     let history = state.history
     history.expire(after: model.clipLifetime)
-    guard let items = ClipItem.ordered(selection.map(\.id), in: history.items) else {
-      state.feedback = "记录已过期或已移除，请重新选择。"
+    guard let items = ClipItem.ordered(selection.map(\.id), in: history.items),
+      zip(items, selection).allSatisfy({ $0.isSameCopy(as: $1) }) else {
+      state.feedback = "记录已过期、变化或移除，请重新选择。"
       return nil
     }
     return items
@@ -1044,7 +1105,7 @@ final class ClipboardController: NSObject, NSWindowDelegate {
     origin = nil
     localEditor = nil
     state.query = ""
-    state.feedback = ""
+    state.cancelMultiSelection()
   }
 
   private func cancel() {
@@ -1053,8 +1114,56 @@ final class ClipboardController: NSObject, NSWindowDelegate {
     if board.name == .general { relay.restore(target) }
   }
 
-  private func sendToIsland(_ items: [ClipItem]) {
-    guard !model.busy, !model.isChoosing, model.archiveScreen == nil, !model.sharing else {
+  private enum Destination {
+    case shelf
+    case clipboard(plain: Bool, copyOnly: Bool)
+  }
+
+  private func submit(_ selection: [ClipItem], to destination: Destination) {
+    guard let items = currentItems(selection) else { return }
+    guard let transfer = ClipImageTransfer(items, model: model, board: board) else {
+      state.feedback = "无法确认原图，请重新复制。"
+      return
+    }
+    if transfer.images.isEmpty {
+      deliver(items, to: destination, checked: [:])
+      return
+    }
+    // Only the URLs and copy identities survive the await. Re-resolve the
+    // entire batch before replacing the pasteboard or adding its first item.
+    let session = state.historySession
+    let targetGroup: String? = if case .shelf = destination { model.groupName } else { nil }
+    state.feedback = ClipState.checkingImages
+    let task = Task { [weak self] in
+      let checked = try? await CommandImageSource.validate(transfer.images, rendered: nil)
+      guard let self, !Task.isCancelled else { return }
+      let live: [ClipItem]?
+      if checked != nil, self.state.historySession == session, targetGroup == nil || targetGroup == self.model.groupName {
+        live = transfer.currentItems(in: self.state.history, lifetime: self.model.clipLifetime, writing: targetGroup == nil)
+      } else { live = nil }
+      guard !Task.isCancelled else { return }
+      self.state.imageTransfer = nil
+      self.state.feedback = ""
+      guard self.state.historySession == session, let live, let checked else {
+        self.state.feedback = "原图或剪贴板内容已变化，请重新选择。"
+        return
+      }
+      if case .shelf = destination, transfer.conflicts(with: self.model, checked: checked) {
+        self.state.feedback = "当前分组已有这张图片的其他版本，请先切换分组。"
+        return
+      }
+      self.deliver(live, to: destination, checked: checked)
+    }
+    state.imageTransfer = (task, targetGroup)
+  }
+
+  private func deliver(_ items: [ClipItem], to destination: Destination,
+                       checked: [URL: CommandImageSource.Identity]) {
+    if case .clipboard(let plain, let copyOnly) = destination {
+      choose(items, plain: plain, copyOnly: copyOnly)
+      return
+    }
+    guard model.canEditShelf else {
       state.feedback = "请先结束岛内的当前操作。"
       return
     }
@@ -1062,6 +1171,11 @@ final class ClipboardController: NSObject, NSWindowDelegate {
     defer { staging.releaseGlobally() }
     var completed = 0
     for item in items {
+      if case .files(let urls) = item.payload {
+        model.add(urls, refreshImages: false, checkedImages: checked)
+        completed += 1
+        continue
+      }
       let accepted = autoreleasepool {
         state.history.stage(item, on: staging) && model.accept(staging)
       }

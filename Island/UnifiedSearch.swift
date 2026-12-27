@@ -90,7 +90,7 @@ import AppKit
           if term.isEmpty || name.localizedStandardContains(term)
             || group.localizedStandardContains(term)
           {
-            rows.append(.init(.local(.files, entry.id.uuidString), name, "tray.full", group))
+            rows.append(.init(.local(.files, entry.searchRevision.uuidString), name, "tray.full", group))
             if rows.count >= limit { break outer }
           }
         }
@@ -231,7 +231,7 @@ import AppKit
       if let revision = UUID(uuidString: key),
         let card = history.items.first(where: { $0.searchRevision == revision })
       {
-        let input = CommandInput(card.payload)
+        let input = CommandInput(card)
         if let ai {
           guard let text = input.text else {
             palette.feedback = "请先选择纯文字"
@@ -240,10 +240,8 @@ import AppKit
           palette.feedback = palette.startAI(text, task: ai) ?? ""
         } else if process {
           palette.load(input)
-        } else if history.write(card) {
-          palette.close()
         } else {
-          palette.feedback = "复制失败"
+          palette.copyHistoryItem(card)
         }
         return
       }
@@ -251,9 +249,9 @@ import AppKit
       let groups =
         [(model.groupName, model.entries)] + model.parked.map { ($0.key, $0.value.entries) }
       for (group, entries) in groups {
-        guard let file = entries.first(where: { $0.id.uuidString == key }) else { continue }
+        guard let file = entries.first(where: { $0.searchRevision.uuidString == key }) else { continue }
         if process {
-          palette.load(.files([file.url]))
+          palette.load(.files([file.url], origin: .shelf([file])))
           return
         }
         guard model.canSwitchGroup else {

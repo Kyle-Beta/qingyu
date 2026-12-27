@@ -357,7 +357,7 @@ final class IslandCapture: ObservableObject {
 
   struct RecognitionOptions: Sendable {
     var timeout = CaptureVision.idleLimit
-    var firstLimit = CaptureVision.shelfFirstLimit
+    var firstLimit = CaptureVision.firstSegmentLimit
     #if INTEGRATION
     // Replace only the detector. Keep the file descriptor, deadline, mask
     // filtering and post-read source validation in the production path.
@@ -428,8 +428,10 @@ final class IslandCapture: ObservableObject {
     model.error = ""
   }
 
-  func prune(_ urls: [URL]) {
-    if let image, !urls.contains(image) { resetOCR() }
+  func prune() {
+    // Another group can have a different entry (and different exclusions)
+    // at the same path. Never transfer a result or pending read by URL alone.
+    if image != nil, sourceEntry == nil { resetOCR() }
   }
 
   func resetOCR() {

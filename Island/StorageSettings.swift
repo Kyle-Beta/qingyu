@@ -150,12 +150,10 @@ private struct MemorySettings: View {
         Button(cleanup.running ? "正在清理…" : "清理内存") { cleanup.start(model) }
           .buttonStyle(.borderedProminent).disabled(cleanup.running)
       }
-      .onMemoryWindowVisibilityChange { visible in
+      .memoryWindowTask(changed: { visible in
         windowVisible = visible
         if !visible { thumbnailMessage = "" }
-      }
-      .task(id: windowVisible) {
-        guard windowVisible, !Task.isCancelled else { return }
+      }) {
         measured = SystemMemory.footprint()
         estimated = previewBytes
         // Coalesce thumbnail batches without buffering copies of the images.

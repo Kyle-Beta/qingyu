@@ -19,9 +19,10 @@ enum CaptureVision {
   }
 
   private static let slots = DispatchSemaphore(value: 4)
-  private static let idleSeconds = 12
-  static let idleLimit: DispatchTimeInterval = .seconds(idleSeconds)
-  static let shelfFirstLimit: DispatchTimeInterval = .seconds(2 * idleSeconds)
+  static let idleLimit: DispatchTimeInterval = .seconds(12)
+  // Compiling the text model on a new build can take over 24 seconds.
+  // Both cancellable interfaces keep the original request on its worker.
+  static let firstSegmentLimit: DispatchTimeInterval = .seconds(45)
   private static let queue: OperationQueue = {
     let queue = OperationQueue()
     queue.maxConcurrentOperationCount = 2
@@ -45,12 +46,10 @@ enum CaptureVision {
     try await perform(priority: priority, timeout: timeout, firstLimit: nil, onSlow: nil, read).value
   }
 
-  // A cold detector can still be running after cancel(). Give a cancellable
-  // shelf read one more interval on the same worker, never a second request.
   // Search, queueing, file decoding and subsequent strips keep the idle limit.
   static func runForShelf<Value: Sendable>(
     timeout: DispatchTimeInterval = idleLimit,
-    firstLimit: DispatchTimeInterval = shelfFirstLimit,
+    firstLimit: DispatchTimeInterval = firstSegmentLimit,
     onSlow: @escaping @Sendable () -> Void,
     _ read: @escaping Read<Value>
   ) async throws -> Value {
@@ -58,11 +57,11 @@ enum CaptureVision {
                       onSlow: onSlow, read).value
   }
 
-  // Only the editor can wait the full 45 seconds. Propagate the slow flag
-  // with the value so that a delayed result never starts a translation.
+  // Propagate the slow flag with the value so that a delayed result never
+  // starts a translation.
   static func runForPanel<Value: Sendable>(
     timeout: DispatchTimeInterval = idleLimit,
-    firstLimit: DispatchTimeInterval = .seconds(45),
+    firstLimit: DispatchTimeInterval = firstSegmentLimit,
     onSlow: @escaping @Sendable () -> Void,
     _ read: @escaping Read<Value>
   ) async throws -> (value: Value, slow: Bool) {
@@ -138,12 +137,16 @@ enum CaptureVision {
       guard let operation, !operation.isCancelled else { return }
       do {
         try advance(.start)
-        let result = try read(request) {
-          guard !operation.isCancelled else { throw CancellationError() }
-          try advance(.beginSegment)
+        let result = Result {
+          try read(request) {
+            guard !operation.isCancelled else { throw CancellationError() }
+            try advance(.beginSegment)
+          }
         }
+        // A detector error can beat the timer callback after the hard limit.
+        // Apply the same deadline to errors and successful results.
         let slow = try advance(.finish)
-        reply.yield((result, slow))
+        reply.yield((try result.get(), slow))
         reply.finish()
       } catch {
         reply.finish(throwing: error)

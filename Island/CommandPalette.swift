@@ -31,7 +31,12 @@ final class CommandPalette: NSObject, ObservableObject, NSWindowDelegate {
   var model: Model { desktop.model }
   private(set) var window: NSPanel?
   private var task: Task<Void, Never>?
-  private var previewTask: Task<Void, Never>?
+  private(set) var previewTask: Task<Void, Never>?
+  private var targetGroupUpdates: AnyCancellable?
+  @Published private(set) var fileAction: Task<Void, Never>? {
+    didSet { if fileAction == nil { targetGroupUpdates = nil } }
+  }
+  private var previewFile: ClipImages.FileSource?
   @Published var thumbnail: NSImage?
   private var picking = false
   private var available = PaletteItem.catalog
@@ -46,8 +51,8 @@ final class CommandPalette: NSObject, ObservableObject, NSWindowDelegate {
   private var clipUpdates: AnyCancellable?
   private var pinUpdates: AnyCancellable?
   @Published private(set) var searching = false
-  @Published var scope: SearchScope = .all { didSet { if scope != oldValue { refresh() } } }
-  @Published var query = "" { didSet { if query != oldValue { refresh() } } }
+  @Published var scope: SearchScope = .all { didSet { if scope != oldValue { searchChanged() } } }
+  @Published var query = "" { didSet { if query != oldValue { searchChanged() } } }
   @Published var input: CommandInput?
   @Published var rows: [PaletteItem] = []
   @Published var index = 0
@@ -224,6 +229,8 @@ final class CommandPalette: NSObject, ObservableObject, NSWindowDelegate {
     task = nil
     previewTask?.cancel()
     previewTask = nil
+    cancelFileAction()
+    previewFile = nil
     thumbnail = nil
     let w = window
     window = nil
@@ -243,8 +250,17 @@ final class CommandPalette: NSObject, ObservableObject, NSWindowDelegate {
     rows = []
     feedback = ""
   }
+  private func cancelFileAction() {
+    guard let fileAction else { return }
+    fileAction.cancel()
+    self.fileAction = nil
+    feedback = ""
+  }
+
   func back() {
-    if aiTask != nil {
+    if fileAction != nil {
+      cancelFileAction()
+    } else if aiTask != nil {
       task?.cancel()
       task = nil
       aiTask = nil
@@ -264,15 +280,29 @@ final class CommandPalette: NSObject, ObservableObject, NSWindowDelegate {
   }
 
   func load(_ content: CommandInput?) {
+    cancelFileAction()
+    previewFile = nil
     input = content
     scope = .all
     previewTask?.cancel()
+    previewTask = nil
     thumbnail = nil
     let payload: ClipPayload?
     switch content {
     case .image(let data, let type, _): payload = .image(data, type: type.rawValue)
-    case .files(let urls) where urls.count == 1 && ClipImages.candidate(urls[0]):
-      payload = .files(urls)
+    case .files(let urls, let origin) where urls.count == 1 && ClipImages.candidate(urls[0]):
+      payload = nil
+      if origin.isCurrent(urls, in: desktop),
+        let source = CommandImageSource.images(urls, origin: origin, kinds: [.image], scratch: model.scratch).first
+      {
+        previewTask = Task { [weak self] in
+          guard let (result, checked) = await source.preview(), !Task.isCancelled, let self,
+            origin.isCurrent(urls, in: self.desktop), origin.bind([source.url.standardizedFileURL: checked])
+          else { return }
+          self.previewFile = checked.file
+          self.thumbnail = NSImage(cgImage: result.image, size: .zero)
+        }
+      }
     default: payload = nil
     }
     if let payload {
@@ -293,6 +323,11 @@ final class CommandPalette: NSObject, ObservableObject, NSWindowDelegate {
       available = PaletteItem.catalog
     }
     query = ""
+    refresh()
+  }
+
+  private func searchChanged() {
+    cancelFileAction()
     refresh()
   }
 
@@ -444,6 +479,7 @@ final class CommandPalette: NSObject, ObservableObject, NSWindowDelegate {
         return true
       case 9:
         if scope == .assistant { return false }
+        cancelFileAction()
         if let content = CommandInput.read(desktop.clips.state.history.board) {
           load(content)
         } else {
@@ -463,6 +499,7 @@ final class CommandPalette: NSObject, ObservableObject, NSWindowDelegate {
       }
     }
     if mods.isEmpty && [125, 126].contains(event.keyCode) {
+      cancelFileAction()
       if !rows.isEmpty {
         let down = event.keyCode == 125
         if index < 0 {
@@ -550,6 +587,7 @@ final class CommandPalette: NSObject, ObservableObject, NSWindowDelegate {
   }
 
   func execute(_ item: PaletteItem, keep: Bool = false) {
+    guard fileAction == nil else { return }
     let content = input
     // Keyboard shortcuts can invoke an action even while its button is disabled.
     if item.route == .record, !StatusAction.recording.enabled(model.screenRecorder.phase) { return }
@@ -683,13 +721,54 @@ final class CommandPalette: NSObject, ObservableObject, NSWindowDelegate {
     }
   }
 
-  private func routeContent(_ route: CommandRoute, _ content: CommandInput?) {
+  func copyHistoryItem(_ card: ClipItem) {
+    guard fileAction == nil else { return }
+    let history = desktop.clips.state.history
+    guard let transfer = ClipImageTransfer([card], model: model, board: history.board) else {
+      feedback = "无法确认原图，请重新复制"
+      return
+    }
+    guard !transfer.images.isEmpty else {
+      if history.write(card) { close() } else { feedback = "复制失败" }
+      return
+    }
+    checkImages(transfer.images, rendered: nil) { palette, _ in
+      let history = palette.desktop.clips.state.history
+      guard let current = transfer.currentItems(in: history, lifetime: palette.model.clipLifetime, writing: true)?.first else {
+        palette.feedback = "剪贴板已变化，请重新选择"
+        return
+      }
+      if history.write(current) { palette.close() } else { palette.feedback = "复制失败" }
+    }
+  }
+
+  private func checkImages(_ images: [CommandImageSource], rendered: ClipImages.FileSource?,
+                           then commit: @escaping (CommandPalette, [URL: CommandImageSource.Identity]) -> Void) {
+    feedback = ""
+    fileAction = Task { [weak self] in
+      do {
+        let identities = try await CommandImageSource.validate(images, rendered: rendered)
+        guard let self, !Task.isCancelled else { return }
+        commit(self, identities)
+        if !Task.isCancelled { self.fileAction = nil }
+      } catch {
+        guard let self, !Task.isCancelled else { return }
+        self.fileAction = nil
+        self.previewTask?.cancel()
+        self.feedback = "无法确认原图，请重新添加或复制"
+        self.thumbnail = nil
+      }
+    }
+  }
+
+  private func routeContent(_ route: CommandRoute, _ content: CommandInput?, reusing: Bool = false,
+                            checked: [URL: CommandImageSource.Identity]? = nil) {
     guard model.canSwitchGroup else {
       feedback = "请先结束岛内的当前操作"
       return
     }
     var source = content
-    var reuseShelf = false
+    var reuseShelf = reusing
     if source == nil {
       if case .process(let action) = route, [.translate, .note, .qr].contains(action) {
         guard !model.draft.isEmpty else {
@@ -698,7 +777,7 @@ final class CommandPalette: NSObject, ObservableObject, NSWindowDelegate {
         }
         source = .text(model.draft)
       } else if !model.shelfURLs.isEmpty {
-        source = .files(model.shelfURLs)
+        source = .files(model.shelfURLs, origin: .shelf(model.entries))
         reuseShelf = true
       } else {
         let picker = NSOpenPanel()
@@ -716,17 +795,52 @@ final class CommandPalette: NSObject, ObservableObject, NSWindowDelegate {
       }
     }
     guard let source else { return }
-    let advice = ActionRecommendation(kinds: source.kinds, draft: source.text)
+    let kinds = source.kinds
+    let advice = ActionRecommendation(kinds: kinds, draft: source.text)
     if case .process(let action) = route, !advice.allows(action) {
       feedback = "内容不适用，请按 ⌘V 粘贴要处理的内容"
       return
     }
-    if route == .ocr && source.kinds != [.image] {
+    if route == .ocr && kinds != [.image] {
       feedback = "请粘贴单张图片"
       return
     }
-    if case .files(let urls) = source,
-      !urls.allSatisfy({ FileManager.default.fileExists(atPath: $0.path) })
+    var conflict = false
+    // Files just picked in the open panel are an explicit new import.
+    if case .files(let urls, let origin) = source, content != nil || reuseShelf {
+      var sameBatch = true
+      if reuseShelf, case .shelf(let entries) = origin {
+        sameBatch = model.entries.elementsEqual(entries, by: { $0 === $1 })
+      }
+      guard sameBatch, origin.isCurrent(urls, in: desktop), origin.bind(checked ?? [:]) else {
+        previewTask?.cancel()
+        thumbnail = nil
+        feedback = "原内容已变化，请重新选择"
+        return
+      }
+      if checked == nil {
+        let images = CommandImageSource.images(urls, origin: origin, kinds: kinds, scratch: model.scratch)
+        if !images.isEmpty {
+          checkImages(images, rendered: previewFile) { palette, identities in
+            palette.routeContent(route, source, reusing: reuseShelf, checked: identities)
+          }
+          // A parked source can still be valid after a switch, but a pending
+          // command must never start writing into a different group.
+          targetGroupUpdates = model.$groupName.removeDuplicates().dropFirst().sink { [weak self] _ in
+            self?.cancelFileAction()
+            self?.feedback = "暂存分组已变化，请重新选择"
+          }
+          return
+        }
+      }
+      conflict = origin.conflicts(with: model, checked: checked ?? [:], collecting: route == .collect)
+      if conflict && route == .collect {
+        feedback = "当前分组已有同名路径，请先切换分组"
+        return
+      }
+    }
+    if case .files(let urls, _) = source,
+      !urls.allSatisfy({ checked?[$0.standardizedFileURL] != nil || FileManager.default.fileExists(atPath: $0.path) })
     {
       feedback = "文件已移动或不可用"
       return
@@ -751,25 +865,26 @@ final class CommandPalette: NSObject, ObservableObject, NSWindowDelegate {
       if !append && !model.draft.isEmpty && text != model.draft { isolate() }
       model.draft = append && !model.draft.isEmpty ? model.draft + "\n" + text : text
       model.editing = true
-    case .files(let urls):
-      if !append && !model.entries.isEmpty && model.shelfURLs != urls { isolate() }
+    case .files(let urls, let origin):
+      if !append && !model.entries.isEmpty && (model.shelfURLs != urls || conflict) { isolate() }
       // Only implicit commands reuse the current batch and its password.
       if reuseShelf {
         model.closePreview()
         model.editing = false
       } else {
-        model.add(urls)
+        let refreshImages = if case .shelf = origin { false } else { true }
+        model.add(urls, refreshImages: refreshImages, checkedImages: checked ?? [:])
       }
     case .image:
       if !append && !model.entries.isEmpty { isolate() }
       let pb = NSPasteboard.withUniqueName()
       defer { pb.releaseGlobally() }
       guard source.stageImage(on: pb), model.accept(pb) else {
-        desktop.show()
+        model.present()
         return
       }
     }
-    desktop.show()
+    model.present()
     model.showingLive = false
     switch route {
     case .rename: model.renameFiles()

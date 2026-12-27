@@ -3,17 +3,29 @@ import SwiftUI
 // The mock identity never comes from the workspace. Only the test process's
 // own footprint is read after the fixture becomes eligible.
 private final class SamplingApplication: NSRunningApplication, @unchecked Sendable {
+  enum Change: CaseIterable { case exitDuringName, cancelDuringName, changePIDDuringIcon, prohibitDuringIcon }
+  var change: Change?
+  var iconReads = 0
   var policy = NSApplication.ActivationPolicy.prohibited
   var pid: pid_t = 0
   var exited = false
   let image = NSImage(size: NSSize(width: 8, height: 8))
 
   override var bundleURL: URL? { URL(filePath: "/Applications/Fixture.app") }
-  override var localizedName: String? { "Fixture" }
+  override var localizedName: String? {
+    if change == .exitDuringName { exited = true }
+    if change == .cancelDuringName { withUnsafeCurrentTask { $0?.cancel() } }
+    return "Fixture"
+  }
   override var activationPolicy: NSApplication.ActivationPolicy { policy }
   override var processIdentifier: pid_t { pid }
   override var isTerminated: Bool { exited }
-  override var icon: NSImage? { image }
+  override var icon: NSImage? {
+    iconReads += 1
+    if change == .changePIDDuringIcon { pid = -1 }
+    if change == .prohibitDuringIcon { policy = .prohibited }
+    return image
+  }
 
   override func addObserver(_ observer: NSObject, forKeyPath keyPath: String,
                             options: NSKeyValueObservingOptions = [], context: UnsafeMutableRawPointer?) {
@@ -38,6 +50,8 @@ private func checkSamplingApplications() async {
       app.policy = .regular
       let active = await sampler.snapshot()
       precondition(active?.applications.map(\.id) == [getpid()] && active?.applications.first?.icon === app.image)
+      _ = await sampler.snapshot()
+      precondition(app.iconReads == 1)
       app.exited = true
       let terminated = await sampler.snapshot()
       precondition(terminated?.applications.isEmpty == true)
@@ -59,6 +73,23 @@ private func checkSamplingApplications() async {
   }
   precondition(closing == nil)
   print("PASS · live eligibility and PID changes, exit, reload and release without per-app KVO")
+
+  for change in SamplingApplication.Change.allCases {
+    let app = SamplingApplication()
+    app.pid = getpid()
+    app.policy = .regular
+    app.change = change
+    let sampler = MemorySampler()
+    await sampler.reload([app])
+    let result = await Task { await sampler.snapshot() }.value
+    if change == .cancelDuringName {
+      precondition(result == nil && app.iconReads == 0)
+    } else {
+      precondition(result?.applications.isEmpty == true && result?.skipped == 0)
+      precondition(app.iconReads == (change == .exitDuringName ? 0 : 1))
+    }
+  }
+  print("PASS · no stale rows or extra icon queries after mid-lookup exit, PID change, policy change or cancellation")
 }
 
 // Keep the fixture off screen. Simulate only the window state AppKit reports
@@ -74,6 +105,71 @@ private func checkSamplingApplications() async {
   func report() {
     NotificationCenter.default.post(name: NSWindow.didChangeOcclusionStateNotification, object: self)
   }
+}
+
+@MainActor private func checkSamplingRestarts(_ panel: SamplingPanel, session: MemorySessionMonitor,
+                                              screen: NotificationCenter) async throws {
+  var starts = 0, stops = 0, published = 0
+  var delayed = true
+  var pending: CheckedContinuation<Void, Never>?
+  defer { pending?.resume() }
+  @MainActor func page(_ enabled: Bool) -> some View {
+    Color.clear.memoryWindowTask(session: session, enabled: enabled) {
+      starts += 1
+      defer { stops += 1 }
+      if delayed {
+        await withCheckedContinuation { pending = $0 }
+      } else {
+        try? await Task.sleep(for: .seconds(60))
+      }
+      if !Task.isCancelled { published += 1 }
+    }
+  }
+  let host = NSHostingView(rootView: page(true))
+  panel.contentView = host
+  host.layoutSubtreeIfNeeded()
+  @MainActor func expect(_ started: Int, _ stopped: Int, line: UInt = #line) async throws {
+    let limit = ContinuousClock.now + .seconds(3)
+    while (starts < started || stops < stopped) && ContinuousClock.now < limit {
+      try await Task.sleep(for: .milliseconds(10))
+    }
+    precondition(starts == started && stops == stopped && published == 0,
+                 "Unexpected sampling task lifetime at line \(line)")
+  }
+  @MainActor func interrupt(_ burst: () -> Void) async throws {
+    let before = starts
+    // Queue a result immediately before the suspension. Both visibility
+    // events arrive before the main actor can publish that result.
+    let stale = pending!
+    pending = nil
+    stale.resume()
+    burst()
+    try await expect(before + 1, before)
+  }
+  try await expect(1, 0)
+  try await interrupt {
+    let (lock, unlock) = MemorySessionMonitor.lockEvents
+    screen.post(name: lock, object: nil)
+    screen.post(name: unlock, object: nil)
+  }
+  try await interrupt {
+    panel.covered = true; panel.report()
+    panel.covered = false; panel.report()
+  }
+  delayed = false
+  try await interrupt {
+    panel.displayed = false; panel.report()
+    panel.displayed = true; panel.report()
+  }
+  host.rootView = page(false)
+  host.layoutSubtreeIfNeeded()
+  try await expect(4, 4)
+  host.rootView = page(true)
+  host.layoutSubtreeIfNeeded()
+  try await expect(5, 4)
+  panel.contentView = nil
+  try await expect(5, 5)
+  print("PASS · rapid lock, cover and reopen discard late results, cleanup and page removal cancel sampling")
 }
 
 @MainActor
@@ -172,4 +268,5 @@ func checkMemorySampling() async throws {
   }
   precondition(replacement == [false, true])
   print("PASS · replacement memory views remain suspended across screen wake until session unlock")
+  try await checkSamplingRestarts(panel, session: session, screen: screen)
 }
