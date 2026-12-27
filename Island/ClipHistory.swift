@@ -40,16 +40,77 @@ enum ClipPayload: Equatable, Codable {
 
   // Look at each representation without rendering untrusted HTML or loading links.
   static func containsAPIKey(_ value: String, url: String?, formats: [String: Data] = [:]) -> Bool {
+    screenedFormats(value, url: url, formats: formats, allowPlainCopy: false) == nil
+  }
+
+  // Keep the raw detector conservative. An independent string can sometimes
+  // be saved on its own, but never with the ambiguous HTML attached.
+  fileprivate static func screenedFormats(
+    _ value: String, url: String?, formats: [String: Data], allowPlainCopy: Bool
+  ) -> [String: Data]? {
     func matches(_ text: String) -> Bool {
       var copy = text
       return copy.withUTF8 { containsKey($0) }
     }
-    if matches(value) { return true }
+    if matches(value) { return nil }
     // Canonically equivalent strings can contain different credential bytes.
-    if let url, !url.utf8.elementsEqual(value.utf8), matches(url) { return true }
-    return formats.contains { type, data in
-      data.withUnsafeBytes { containsKey($0.bindMemory(to: UInt8.self), format: type) }
+    if let url, !url.utf8.elementsEqual(value.utf8), matches(url) { return nil }
+    var safe = formats
+    for (type, data) in formats {
+      switch data.withUnsafeBytes({ screenFormat($0.bindMemory(to: UInt8.self), type) }) {
+      case .keep: continue
+      case .reject: return nil
+      case .ambiguous:
+        guard allowPlainCopy, url == nil, formats.count == 1, matchesPlainCopy(value, data)
+        else { return nil }
+      case .isolatedIdeograph: break
+      }
+      safe.removeValue(forKey: type)
     }
+    return safe
+  }
+
+  // Recreate a literal wrapper from the already screened string. Require
+  // byte equality, including byte order. No attributes, escapes, hidden
+  // content, or HTML parser. A BOM alone proves nothing.
+  private static func matchesPlainCopy(_ value: String, _ data: Data) -> Bool {
+    guard value.contains("sk-") else { return false }
+    var ideograph = false
+    for scalar in value.unicodeScalars {
+      switch scalar.value {
+      case 0x4e00...0x9fff: ideograph = true
+      case 32, 45, 48...57, 65...90, 95, 97...122: continue
+      default:
+        guard "，。！？；：、（）“”‘’《》【】".unicodeScalars.contains(scalar) else { return false }
+      }
+    }
+    guard ideograph else { return false }
+    let encoding: String.Encoding
+    let bom: Int
+    switch Array(data.prefix(2)) {
+    case [0xff, 0xfe]: encoding = .utf16LittleEndian; bom = 2
+    case [0xfe, 0xff]: encoding = .utf16BigEndian; bom = 2
+    case [0x3c, 0]: encoding = .utf16LittleEndian; bom = 0
+    case [0, 0x3c]: encoding = .utf16BigEndian; bom = 0
+    default: return false
+    }
+    var bytes = data.dropFirst(bom)
+    // Some producers terminate the single paragraph with a line ending.
+    let little = encoding == .utf16LittleEndian
+    if bytes.suffix(2).elementsEqual(little ? [10, 0] : [0, 10]) { bytes = bytes.dropLast(2) }
+    if bytes.suffix(2).elementsEqual(little ? [13, 0] : [0, 13]) { bytes = bytes.dropLast(2) }
+    let overhead = bytes.count / 2 - value.utf16.count
+    for tag in ["p", "span", "div"] {
+      let open = "<\(tag)>", close = "</\(tag)>"
+      guard overhead == open.utf8.count + close.utf8.count,
+        (open + value + close).data(using: encoding) == bytes else { continue }
+      // Resolve only ideographs inside a wide ASCII token. Another narrow
+      // or mixed-width prefix must still trip the original projection.
+      return bytes.withUnsafeBytes {
+        !foldedHTMLHasKey($0.bindMemory(to: UInt8.self), little: little, matchingPlain: true)
+      }
+    }
+    return false
   }
 
   // Search the original bytes in place. A multi-megabyte HTML or RTF copy
@@ -61,7 +122,7 @@ enum ClipPayload: Equatable, Codable {
     return hit - UnsafeMutableRawPointer(mutating: base)
   }
 
-  private static func literalKey(_ bytes: UnsafeBufferPointer<UInt8>) -> Bool {
+  private static func literalKey(_ bytes: UnsafeBufferPointer<UInt8>, allowAdjacent: Bool = false) -> Bool {
     func word(_ b: UInt8) -> Bool {
       (65...90).contains(b) || (97...122).contains(b) || (48...57).contains(b) || b == 95
     }
@@ -79,7 +140,7 @@ enum ClipPayload: Equatable, Codable {
     guard let first = find(UInt8(ascii: "s"), in: bytes), first <= bytes.count - 23 else { return false }
     candidate: for i in first...(bytes.count - 23) where bytes[i] == UInt8(ascii: "s") {
       if bytes[i + 1] != UInt8(ascii: "k") && bytes[i + 1] < 0xc2 { continue }
-      if i > 0 && word(bytes[i-1]) { continue }
+      if i > 0 && word(bytes[i-1]) && !allowAdjacent { continue }
       var j = i + 1
       if bytes[j] >= 0xc2 { skipHidden(&j) }
       guard j < bytes.count && bytes[j] == UInt8(ascii: "k") else { continue }
@@ -391,7 +452,7 @@ enum ClipPayload: Equatable, Codable {
     return hidden
   }
 
-  private static func projectedHTMLHasKey(_ bytes: UnsafeBufferPointer<UInt8>) -> Bool {
+  private static func projectedHTMLHasKey(_ bytes: UnsafeBufferPointer<UInt8>, allowAdjacent: Bool) -> Bool {
     func whitespace(_ c: UInt8) -> Bool { c == 32 || (9...13).contains(c) }
     var text = [UInt8]()
     // Preserve the original projection for screening hidden content too.
@@ -454,8 +515,8 @@ enum ClipPayload: Equatable, Codable {
           let raw = UnsafeBufferPointer(rebasing: bytes[start..<i])
           // Only URL attributes strip tabs/newlines after entity expansion.
           if let decoded = decode(raw, marker: 38) {
-            if decoded.withUnsafeBufferPointer(urlHasKey) { return true }
-          } else if urlHasKey(raw) { return true }
+            if decoded.withUnsafeBufferPointer({ urlHasKey($0, allowAdjacent: allowAdjacent) }) { return true }
+          } else if urlHasKey(raw, allowAdjacent: allowAdjacent) { return true }
         }
         if quote != nil && i < bytes.count { i += 1 }
       }
@@ -476,9 +537,9 @@ enum ClipPayload: Equatable, Codable {
     text.append(contentsOf: bytes[i...])
     func matches(_ content: UnsafeBufferPointer<UInt8>) -> Bool {
       if let decoded = decode(content, marker: 38) {
-        return decoded.withUnsafeBufferPointer { containsKey($0) }
+        return decoded.withUnsafeBufferPointer { containsKey($0, allowAdjacent: allowAdjacent) }
       }
-      return containsKey(content)
+      return containsKey(content, allowAdjacent: allowAdjacent)
     }
     if text.withUnsafeBufferPointer(matches) { return true }
     guard resume != 0 else { return false }
@@ -486,11 +547,11 @@ enum ClipPayload: Equatable, Codable {
     return visible.withUnsafeBufferPointer(matches)
   }
 
-  private static func urlHasKey(_ bytes: UnsafeBufferPointer<UInt8>) -> Bool {
+  private static func urlHasKey(_ bytes: UnsafeBufferPointer<UInt8>, allowAdjacent: Bool) -> Bool {
     guard find(9, in: bytes) != nil || find(10, in: bytes) != nil || find(13, in: bytes) != nil
     else { return false }
     return bytes.filter { $0 != 9 && $0 != 10 && $0 != 13 }
-      .withUnsafeBufferPointer { containsKey($0) }
+      .withUnsafeBufferPointer { containsKey($0, allowAdjacent: allowAdjacent) }
   }
 
   // Avoid parsing every tag of a large copy for a word such as "mask-free".
@@ -517,7 +578,7 @@ enum ClipPayload: Equatable, Codable {
   // an otherwise aligned wide token. A BOM or wide tags alone never exempt
   // narrow prefixes, percent escapes, entities or unrelated runs.
   private static func foldedHTMLHasKey(
-    _ bytes: UnsafeBufferPointer<UInt8>, format: String, little: Bool
+    _ bytes: UnsafeBufferPointer<UInt8>, little: Bool, matchingPlain: Bool = false
   ) -> Bool {
     func unit(_ i: Int) -> Int {
       let a = Int(bytes[i]), b = Int(bytes[i + 1])
@@ -530,55 +591,74 @@ enum ClipPayload: Equatable, Codable {
     var compact = [UInt8]()
     compact.reserveCapacity(bytes.count / 2)
     var body = 0
+    var prefix = 0
     var replaced = false
     for i in stride(from: 0, to: bytes.count, by: 2) {
       let value = unit(i)
       if value == 0 { return true }
-      if body >= 3, (0x4e00...0x9fff).contains(value), i + 5 < bytes.count,
-        token(unit(i + 2)), token(unit(i + 4)) {
-        compact.append(32)
+      if body > 0, (0x4e00...0x9fff).contains(value),
+        matchingPlain || (body >= 3 && i + 5 < bytes.count && token(unit(i + 2)) && token(unit(i + 4))) {
+        // Suppress only the proven wide prefix. A separator such as 歳
+        // can itself supply the bytes "sk" of a second, mixed-width key.
+        compact[prefix] = 32
         replaced = true
-      } else {
-        if bytes[i] != 0 { compact.append(bytes[i]) }
-        if bytes[i + 1] != 0 { compact.append(bytes[i + 1]) }
       }
       if value == 45 && i >= 4 && unit(i - 4) == 115 && unit(i - 2) == 107 {
+        prefix = compact.count - 2
         body = 1
       } else if body > 0 && body < 21 && token(value) {
         body += 1
       } else { body = 0 }
+      if bytes[i] != 0 { compact.append(bytes[i]) }
+      if bytes[i + 1] != 0 { compact.append(bytes[i + 1]) }
     }
-    return !replaced || compact.withUnsafeBufferPointer { containsKey($0, format: format) }
+    guard replaced else { return true }
+    return compact.withUnsafeBufferPointer { projection in
+      // Folding can erase word boundaries. Require a complete second
+      // credential even when an escape or its prefix spans code units.
+      containsKey(projection, format: NSPasteboard.PasteboardType.html.rawValue, allowAdjacent: true)
+    }
   }
 
-  private static func containsKey(_ bytes: UnsafeBufferPointer<UInt8>, format: String? = nil) -> Bool {
-    guard bytes.count >= 23 else { return false }
-    if find(0, in: bytes) != nil {
-      let folded = bytes.filter { $0 != 0 }.withUnsafeBufferPointer { containsKey($0, format: format) }
-      if let format {
-        // A leading NUL may be a delimiter, not just padding.
-        if !folded && (literalKey(bytes) || escapedKey(bytes, rich: true)) { return true }
-        guard format == NSPasteboard.PasteboardType.html.rawValue, bytes.count >= 46,
-          bytes.count.isMultiple(of: 2) else { return folded }
-        // Check the decoded text as well: U+200B becomes 0B 20 if folded.
-        var ambiguous = folded
-        for encoding in [String.Encoding.utf16LittleEndian, .utf16BigEndian] {
-          guard var text = String(bytes: bytes, encoding: encoding) else { continue }
-          if text.withUTF8({ utf8 in
-            if find(0, in: utf8) == nil { return containsKey(utf8, format: format) }
-            return utf8.filter { $0 != 0 }.withUnsafeBufferPointer { containsKey($0, format: format) }
-          }) { return true }
-          if ambiguous, text.drop(while: { $0.isWhitespace || $0 == "\u{feff}" }).first == "<" {
-            ambiguous = foldedHTMLHasKey(bytes, format: format, little: encoding == .utf16LittleEndian)
-          }
-        }
-        return ambiguous
+  private enum FormatScreen { case keep, reject, ambiguous, isolatedIdeograph }
+
+  private static func screenFormat(_ bytes: UnsafeBufferPointer<UInt8>, _ format: String) -> FormatScreen {
+    guard bytes.count >= 23 else { return .keep }
+    guard find(0, in: bytes) != nil else { return containsKey(bytes, format: format) ? .reject : .keep }
+    let folded = bytes.filter { $0 != 0 }.withUnsafeBufferPointer { containsKey($0, format: format) }
+    // Check raw bytes too. A NUL can delimit a narrow key even when
+    // another part of the same document had a folded match.
+    if literalKey(bytes) || escapedKey(bytes, rich: true) { return .reject }
+    guard format == NSPasteboard.PasteboardType.html.rawValue, bytes.count >= 46,
+      bytes.count.isMultiple(of: 2) else { return folded ? .reject : .keep }
+    // Check the decoded text as well: U+200B becomes 0B 20 if folded.
+    var ambiguous = folded
+    for encoding in [String.Encoding.utf16LittleEndian, .utf16BigEndian] {
+      guard var text = String(bytes: bytes, encoding: encoding) else { continue }
+      if text.withUTF8({ utf8 in
+        if find(0, in: utf8) == nil { return containsKey(utf8, format: format) }
+        return utf8.filter { $0 != 0 }.withUnsafeBufferPointer { containsKey($0, format: format) }
+      }) { return .reject }
+      if ambiguous, text.drop(while: { $0.isWhitespace || $0 == "\u{feff}" }).first == "<" {
+        ambiguous = foldedHTMLHasKey(bytes, little: encoding == .utf16LittleEndian)
       }
-      // A NUL can also precede the key. Check both original and joined words.
-      if folded { return true }
+    }
+    guard folded else { return .keep }
+    return ambiguous ? .ambiguous : .isolatedIdeograph
+  }
+
+  private static func containsKey(
+    _ bytes: UnsafeBufferPointer<UInt8>, format: String? = nil, allowAdjacent: Bool = false
+  ) -> Bool {
+    guard bytes.count >= 23 else { return false }
+    // Rich formats have already been unfolded by screenFormat. In plain text
+    // a NUL can also precede the key. Check both original and joined words.
+    if format == nil, find(0, in: bytes) != nil,
+      bytes.filter({ $0 != 0 }).withUnsafeBufferPointer({ containsKey($0, allowAdjacent: allowAdjacent) }) {
+      return true
     }
     let rtf = format == NSPasteboard.PasteboardType.rtf.rawValue
-    if format != nil {
+    if format != nil && !allowAdjacent {
       // Avoid projecting multi-megabyte copies with no possible prefix.
       // A nonliteral character must come from %, &, RTF hex or RTF Unicode.
       let escaped = find(37, in: bytes) != nil || find(38, in: bytes) != nil
@@ -586,16 +666,18 @@ enum ClipPayload: Equatable, Codable {
       if !escaped && (find(45, in: bytes) == nil || find(115, in: bytes) == nil
                       || find(107, in: bytes) == nil || !possiblePrefix(bytes, rtf: rtf)) { return false }
     }
-    if literalKey(bytes) { return true }
+    if literalKey(bytes, allowAdjacent: allowAdjacent) { return true }
     if format != nil {
       if rtf {
         if joinedRTF(bytes).withUnsafeBufferPointer({ containsKey($0) }) { return true }
-      } else if projectedHTMLHasKey(bytes) { return true }
+      } else if projectedHTMLHasKey(bytes, allowAdjacent: allowAdjacent) { return true }
     }
-    return escapedKey(bytes, rich: format != nil)
+    return escapedKey(bytes, rich: format != nil, allowAdjacent: allowAdjacent)
   }
 
-  private static func escapedKey(_ bytes: UnsafeBufferPointer<UInt8>, rich: Bool) -> Bool {
+  private static func escapedKey(
+    _ bytes: UnsafeBufferPointer<UInt8>, rich: Bool, allowAdjacent: Bool = false
+  ) -> Bool {
     // Also inspect raw attributes and up to two layers of percent encoding.
     var decoded: [UInt8]?
     let percent = UInt8(ascii: "%")
@@ -611,7 +693,7 @@ enum ClipPayload: Equatable, Codable {
         if marker == percent { break }
         continue
       }
-      if next.withUnsafeBufferPointer(literalKey) { return true }
+      if next.withUnsafeBufferPointer({ literalKey($0, allowAdjacent: allowAdjacent) }) { return true }
       decoded = next
     }
     return false
@@ -992,7 +1074,7 @@ final class ClipHistory: ObservableObject {
   var isScreening: Bool { pendingScreening != nil }
   private var previews: [UUID: Task<Void, Never>] = [:]
   private static let mib = 1_048_576
-  private static let sourceType = NSPasteboard.PasteboardType("org.nspasteboard.source")
+  nonisolated private static let sourceType = NSPasteboard.PasteboardType("org.nspasteboard.source")
 
   init(board: NSPasteboard = .general) {
     self.board = board
@@ -1455,6 +1537,7 @@ final class ClipHistory: ObservableObject {
       let kind: ClipKind
       let title, detail, searchable: String
       let suggestion: ClipSuggestion?
+      let formats: [String: Data]
     }
 
     // Nonisolated async runs on the generic executor and inherits cancellation.
@@ -1474,7 +1557,12 @@ final class ClipHistory: ObservableObject {
     }
 
     func screen() -> Details? {
-      guard !ClipPayload.containsAPIKey(value, url: url, formats: formats) else { return nil }
+      let independent = formats.count == 1 && types.contains(.string) && types.allSatisfy {
+        $0 == .string || $0 == .html || $0 == ClipHistory.sourceType
+      }
+      guard let safe = ClipPayload.screenedFormats(
+        value, url: url, formats: formats, allowPlainCopy: independent
+      ) else { return nil }
       let address = url ?? value
       let link =
         address.utf8.count <= 8192 ? URL(string: address, encodingInvalidCharacters: false) : nil
@@ -1485,13 +1573,16 @@ final class ClipHistory: ObservableObject {
         kind: isLink ? .link : .text, title: String((isLink ? address : value).prefix(200)),
         detail: isLink ? (link?.host ?? "链接") : "\(value.count) 个字符",
         searchable: value == address ? value : value + "\n" + address,
-        suggestion: ClipSuggestion.classify(isLink ? address : value))
+        suggestion: ClipSuggestion.classify(isLink ? address : value), formats: safe)
     }
 
     @MainActor func item(_ info: Details) -> ClipItem {
       ClipItem(kind: info.kind, title: info.title, detail: info.detail,
-        searchable: info.searchable, date: date, payload: .text(value, url: url, formats: formats),
-        byteCount: bytes, suggestion: info.suggestion)
+        searchable: info.searchable, date: date,
+        payload: .text(value, url: url, formats: info.formats),
+        byteCount: info.formats.count == formats.count ? bytes :
+          value.utf8.count + (url?.utf8.count ?? 0) + info.formats.values.reduce(0) { $0 + $1.count },
+        suggestion: info.suggestion)
     }
   }
 
@@ -1757,6 +1848,21 @@ struct ClipRecord: Codable {
     bundleID = item.sourceBundleID
     payload = item.payload
     byteCount = item.byteCount
+  }
+
+  // Backups use the same screening as live copies. A changed payload needs
+  // a fresh revision so the next save replaces the old encrypted record.
+  func screened(at position: ClipPosition) -> (ClipPosition, ClipRecord)? {
+    guard case .text(let value, let url, let formats) = payload else { return (position, self) }
+    guard let safe = ClipPayload.screenedFormats(
+      value, url: url, formats: formats, allowPlainCopy: kind == .text
+    ) else { return nil }
+    guard safe.count != formats.count else { return (position, self) }
+    let item = ClipItem(id: position.id, kind: kind, title: title, detail: detail, searchable: value,
+      date: position.date, recency: position.recency, pinned: position.pinned,
+      sourceName: source, sourceBundleID: bundleID, payload: .text(value, url: url, formats: safe),
+      byteCount: value.utf8.count + (url?.utf8.count ?? 0) + safe.values.reduce(0) { $0 + $1.count })
+    return (ClipPosition(item), ClipRecord(item))
   }
 
   func item(at position: ClipPosition? = nil) -> ClipItem {

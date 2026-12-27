@@ -77,6 +77,7 @@ enum ClipboardRegressionTests {
     defer { try? FileManager.default.removeItem(at: directory) }
     let key = SymmetricKey(size: .bits256)
     func store() -> ClipStore { ClipStore(directory: directory, key: { _ in key }) }
+    try checkWideBackup(directory: directory, store: store)
     let token = "sk-" + String(repeating: "X", count: 24)
     let safeURL = "https://example.invalid/"
     let sensitiveURL = safeURL + "?id=" + token
@@ -222,6 +223,44 @@ enum ClipboardRegressionTests {
     precondition(history.items.isEmpty)
     print("PASS · batch delete and undo preserve repeat copies made while confirmation is open")
     try await checkConcurrentRestore(board: board, store: store)
+  }
+
+  private static func checkWideBackup(directory: URL, store: () -> ClipStore) throws {
+    let start = "sk-" + String(repeating: "A", count: 10)
+    let end = String(repeating: "Z", count: 12)
+    func legacy(_ text: String, _ html: String) -> ClipItem {
+      let data = "<p>\(html)</p>".data(using: .utf16BigEndian)!
+      return ClipItem(kind: .text, title: text, detail: "Text", searchable: text, recency: 9,
+        pinned: true, sourceName: "Example", sourceBundleID: "example.app",
+        payload: .text(text, url: nil, formats: [NSPasteboard.PasteboardType.html.rawValue: data]),
+        byteCount: text.utf8.count + data.count)
+    }
+    let single = start + "中" + end
+    let safe = [single, start + "中华" + end, start + "中午" + end, "严格 " + single,
+                "並 " + single, "50% 引用 " + single, single + " mask-test"].map { legacy($0, $0) }
+    let mixed = "sk-獫-" + String(repeating: "Q", count: 23)
+    let original = safe + [legacy("Preview", start + end), legacy("Other", start + "中华" + end),
+                           legacy(mixed, mixed)]
+    let group = ClipGroup(name: "Wide", members: Set(original.map(\.id)))
+    try store().save(.init(items: original, groups: [group]), records: original.map(ClipRecord.init))
+    let (records, groups) = try store().load(lifetime: 0)
+    let items = records.map { $0.1.item(at: $0.0) }
+    precondition(items.map(\.id) == safe.map(\.id) && groups.first?.members == Set(safe.map(\.id)))
+    for (item, old) in zip(items, safe) {
+      precondition(item.searchRevision != old.searchRevision && item.date == old.date && item.pinned)
+      precondition(item.recency == old.recency && item.sourceName == old.sourceName)
+      precondition(item.sourceBundleID == old.sourceBundleID && item.byteCount == old.title.utf8.count)
+      precondition(item.payload == .text(old.title, url: nil, formats: [:]))
+    }
+    try store().save(.init(items: items, groups: groups), records: items.map(ClipRecord.init))
+    for item in original {
+      let file = directory.appendingPathComponent(item.searchRevision.uuidString + ".clip")
+      precondition(!FileManager.default.fileExists(atPath: file.path))
+    }
+    let (again, restoredGroups) = try store().load(lifetime: 0)
+    precondition(again.map { $0.0 } == items.map(ClipPosition.init) && restoredGroups == groups)
+    precondition(again.map { $0.1.payload } == items.map(\.payload))
+    print("PASS · ambiguous UTF-16 backups keep safe cards and replace old rich payloads on save")
   }
 
   private static func checkConcurrentRestore(board: NSPasteboard, store: () -> ClipStore) async throws {

@@ -1,6 +1,7 @@
 import AppKit
 import CoreImage
 import ScreenCaptureKit
+import Synchronization
 
 // AX ancestors arrive from the hit outwards. A scroll view with a short document
 // can sit inside a real scroller, and a web document can be taller than either.
@@ -575,6 +576,9 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
   }
   private var longCapture = false
   private(set) var longPreview: NSImage?
+  private(set) var blurPreviews: [Int: NSImage] = [:]
+  private var blurTasks: [Int: Task<Void, Never>] = [:]
+  private var failedBlurs = Set<Int>()
   private var previewTask: Task<Void, Never>?
   private var inspector: NSScrollView?
   private var inspectButton: NSButton?
@@ -620,6 +624,10 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
     previewTask?.cancel()
     previewTask = nil
     longPreview = nil
+    blurTasks.values.forEach { $0.cancel() }
+    blurTasks.removeAll()
+    blurPreviews.removeAll()
+    failedBlurs.removeAll()
   }
   func installLong(_ image: NSImage) {
     clearSelection()
@@ -672,28 +680,203 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
     return context.makeImage()
   }
 
+  // One small preview per strength, independent of stroke position. Hide
+  // the clipped area until its preview is ready. Never sample this for OCR.
+  private func previewBlur(_ preview: NSImage, blockSize: Int) -> NSImage? {
+    if let image = blurPreviews[blockSize] { return image }
+    guard blurTasks[blockSize] == nil, !failedBlurs.contains(blockSize) else { return nil }
+    guard let pixels = preview.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
+      failedBlurs.insert(blockSize)
+      return nil
+    }
+    let frame = region
+    blurTasks[blockSize] = Task { [weak self, weak preview] in
+      let image = await LongBitmap.shared.preview(pixels, frame: frame, blockSize: blockSize)
+      guard !Task.isCancelled, let self, let preview, self.longPreview === preview else { return }
+      self.blurTasks.removeValue(forKey: blockSize)
+      if let image {
+        self.blurPreviews[blockSize] = NSImage(cgImage: image, size: frame.size)
+      } else {
+        self.failedBlurs.insert(blockSize)
+      }
+      self.needsDisplay = true
+    }
+    return nil
+  }
+
+  // Immutable snapshot of the AppKit path, recorded on the main actor.
+  private struct Clip: @unchecked Sendable {
+    let path: CGPath
+    let flatness: CGFloat
+  }
+
+  // Keep the bitmap exclusive between the serial Core Image worker and
+  // main-actor AppKit batches. No graphics state or lock spans a suspension.
+  private actor LongBitmap {
+    static let shared = LongBitmap()
+
+    func preview(_ pixels: CGImage, frame: CGRect, blockSize: Int) -> CGImage? {
+      guard !Task.isCancelled,
+        let image = CaptureCanvas.blur(pixels, in: frame, rect: frame, blockSize: blockSize),
+        let buffer = CGContext(data: nil, width: pixels.width, height: pixels.height,
+          bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+          bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+      else { return nil }
+      buffer.draw(image, in: CGRect(x: 0, y: 0, width: pixels.width, height: pixels.height))
+      return buffer.makeImage()
+    }
+
+    func drawClipped(
+      _ source: CGImage, in frame: CGRect, blur: (rect: CGRect, blockSize: Int)?,
+      clip: Clip, onto surface: borrowing Mutex<CGContext>
+    ) throws -> Bool {
+      try Task.checkCancellation()
+      let image: CGImage, destination: CGRect
+      if let blur {
+        guard let filtered = CaptureCanvas.blur(source, in: frame, rect: blur.rect, blockSize: blur.blockSize)
+        else { return false }
+        image = filtered
+        destination = blur.rect
+      } else {
+        // Erase by painting the unmodified capture under the path, with
+        // source-over even for translucent pixels, exactly as in export.
+        image = source
+        destination = frame
+      }
+      try Task.checkCancellation()
+      // Materialize the potentially lazy CI result here, under the exact
+      // same clip and source-over blend as the exported AppKit image.
+      surface.withLock { bitmap in
+        bitmap.saveGState()
+        bitmap.clip(to: frame)
+        // AppKit's default curve tolerance differs from Core Graphics'.
+        // Match freehand edges exactly, including semitransparent coverage.
+        bitmap.setFlatness(clip.flatness)
+        bitmap.addPath(clip.path)
+        bitmap.clip()
+        bitmap.draw(image, in: destination)
+        bitmap.restoreGState()
+      }
+      try Task.checkCancellation()
+      return true
+    }
+
+    func copy(_ source: CGImage) throws -> sending CGContext {
+      try Task.checkCancellation()
+      let width = source.width, height = source.height
+      guard let bitmap = CGContext(
+        data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+        space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+      else { throw CocoaError(.fileReadUnknown) }
+      // Crop coordinates start at the top, bitmap coordinates at the bottom.
+      // Copy at 1:1 into the same format as renderedSelection, never the preview.
+      for top in stride(from: 0, to: height, by: 512) {
+        try Task.checkCancellation()
+        let rows = min(512, height - top)
+        guard let strip = source.cropping(to: CGRect(x: 0, y: top, width: width, height: rows))
+        else { throw CocoaError(.fileReadCorruptFile) }
+        bitmap.draw(strip, in: CGRect(x: 0, y: height - top - rows, width: width, height: rows))
+      }
+      try Task.checkCancellation()
+      return bitmap
+    }
+  }
+
+  func ocrSelection() -> (pixels: CGImage, redactions: CaptureRedactions, prepare: CaptureOCRView.PreparePixels?)? {
+    guard !region.isEmpty, drag == nil, field == nil else { return nil }
+    // installLong receives one CGImage-backed capture. Keep AppKit's normal
+    // rendering for arbitrary imports, live screen crops and cursor overlays.
+    guard longCapture, !marks.isEmpty, draft == nil, editingIndex == nil,
+      let image = replayImage, image.representations.count == 1,
+      let pixels = image.cgImage(forProposedRect: nil, context: nil, hints: nil),
+      pixels.width == image.representations[0].pixelsWide, pixels.height == image.representations[0].pixelsHigh
+    else {
+      guard let crop = renderedSelection(),
+        let pixels = crop.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return nil }
+      return (pixels, .of(crop), nil)
+    }
+    let selection = region, snapshot = marks, revision = markRevision
+    let inherited = CaptureRedactions.of(image)
+    let masks = CaptureRedactions(paths: snapshot.compactMap(\.redactionPath), in: selection,
+                                  inheriting: inherited)
+    return (pixels, masks, { [weak self] in
+      @MainActor func validate() throws {
+        try Task.checkCancellation()
+        guard self?.markRevision == revision, self?.region == selection, self?.replayImage === image,
+          CaptureRedactions.of(image) === inherited else { throw CancellationError() }
+      }
+      try validate()
+      let surface = Mutex(try await LongBitmap.shared.copy(pixels))
+      try validate()
+      guard let self else { throw CancellationError() }
+      surface.withLock { bitmap in
+        bitmap.scaleBy(x: CGFloat(pixels.width) / selection.width, y: CGFloat(pixels.height) / selection.height)
+        bitmap.translateBy(x: -selection.minX, y: -selection.minY)
+      }
+      var start = 0
+      while start < snapshot.count {
+        if start != 0 {
+          await Task.yield()
+          try validate()
+        }
+        // Start a new batch at each image filter and every 16 labels.
+        let batch = snapshot[start...].prefix(16)
+        let end = batch.dropFirst().firstIndex { $0.kind == .mosaic || $0.kind == .eraser } ?? batch.endIndex
+        let mark = snapshot[start]
+        var regular = start
+        if mark.kind == .eraser || (mark.kind == .mosaic && mark.smooth) {
+          let clip = mark.filterClip
+          let rect = clip.bounds.intersection(selection)
+          if !rect.isEmpty, !rect.isNull {
+            let rendered = try await LongBitmap.shared.drawClipped(
+              pixels, in: selection, blur: mark.kind == .eraser ? nil : (rect, mark.blockSize),
+              clip: Clip(path: clip.cgPath, flatness: clip.flatness), onto: surface)
+            try validate()
+            if rendered { regular += 1 }
+          }
+        }
+        if regular < end {
+          // If CI failed, use the same pixelation fallback as export without
+          // invoking CI again on the main thread.
+          surface.withLock { bitmap in
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = NSGraphicsContext(cgContext: bitmap, flipped: false)
+            self.drawMarks(snapshot[regular..<end], allowBlur: false)
+            NSGraphicsContext.restoreGraphicsState()
+          }
+        }
+        start = end
+      }
+      try validate()
+      guard let result = surface.withLock({ $0.makeImage() }) else { throw CocoaError(.fileReadUnknown) }
+      return result
+    })
+  }
+
   private func recognizeSelection(translate: Bool) {
     guard !region.isEmpty, drag == nil, field == nil else { return }
     cancelScrollLookup()
     clearMessage()
     let selection = region
-    guard let crop = renderedSelection(),
-      let pixels = crop.cgImage(forProposedRect: nil, context: nil, hints: nil)
-    else { return }
+    guard let crop = ocrSelection() else { return }
     // The same frozen crop supplies both the OCR exclusions and the fill behind each line.
     let palette = TranslationPalette()
-    CaptureOCRView.present(in: self, selection: selection, pixels: pixels, excluding: .of(crop),
-                           copyBoard: copyBoard, translate: translate) { [weak self] lines, values in
-      guard let self, self.region == selection else { return }
+    CaptureOCRView.present(in: self, selection: selection, pixels: crop.pixels, excluding: crop.redactions,
+                           copyBoard: copyBoard, translate: translate, prepare: {
+      let pixels = try await crop.prepare?() ?? crop.pixels
+      palette.image = pixels
+      return pixels
+    }) { [weak self] lines, values in
+      guard let self, self.region == selection, let pixels = palette.image else { return }
       self.vertex = nil
       self.selected = nil
       self.tool = nil
       self.applyTranslations(lines, values, image: pixels, backgrounds: palette.colors)
       self.refreshTips()
     }
-    let size = CGSize(width: pixels.width, height: pixels.height)
+    let size = CGSize(width: crop.pixels.width, height: crop.pixels.height)
     CaptureOCRView.current(in: self)?.prepareApply = { lines in
-      palette.prepare(pixels, lines: lines)
+      if let pixels = palette.image { palette.prepare(pixels, lines: lines) }
     }
     CaptureOCRView.current(in: self)?.firstOverflow = { lines, values in
       Self.firstOverflow(lines, values, pixels: size)
@@ -738,6 +921,7 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
   // Both callbacks belong to one OCR dialog and its immutable crop. Closing
   // the dialog releases the palette and cancels any remaining sampling.
   @MainActor private final class TranslationPalette {
+    var image: CGImage?
     var colors: [NSColor]?
     private var task: Task<Void, Never>?
 
@@ -905,7 +1089,20 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
     get { smooth ? blurSize : mosaicSize }
     set { if smooth { blurSize = newValue } else { mosaicSize = newValue } }
   }
-  private static let ciContext = CIContext(options: [.cacheIntermediates: false])
+  nonisolated private static let ciContext = CIContext(options: [.cacheIntermediates: false])
+  nonisolated private static func blur(
+    _ image: CGImage, in frame: CGRect, rect: CGRect, blockSize: Int
+  ) -> CGImage? {
+    let sx = CGFloat(image.width) / frame.width, sy = CGFloat(image.height) / frame.height
+    let target = CGRect(
+      x: (rect.minX - frame.minX) * sx, y: (rect.minY - frame.minY) * sy,
+      width: rect.width * sx, height: rect.height * sy)
+    let input = CIImage(cgImage: image).clampedToExtent()
+    let output = input.applyingFilter(
+      "CIGaussianBlur", parameters: [kCIInputRadiusKey: CGFloat(blockSize) * sx])
+    return ciContext.createCGImage(output, from: target)
+  }
+
   private func intensity(_ x: CGFloat) -> Int {
     min(24, max(3, 3 + Int(((x - 109) * 21 / 50).rounded())))
   }
@@ -1111,6 +1308,11 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
       if angle != 0 { path.transform(using: rotation as AffineTransform) }
       return path.cgPath
     }
+    var filterClip: NSBezierPath {
+      let clip = mask
+      if angle != 0 { clip.transform(using: rotation as AffineTransform) }
+      return clip
+    }
     var mask: NSBezierPath {
       if area && !rect.isEmpty { return NSBezierPath(rect: rect) }
       if area || points.allSatisfy({ $0 == points[0] }) {
@@ -1131,7 +1333,8 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
         x: min(a.x, b.x), y: min(a.y, b.y), width: abs(a.x - b.x), height: abs(a.y - b.y))
     }
   }
-  private var marks: [Mark] = []
+  private var markRevision: UInt = 0
+  private var marks: [Mark] = [] { didSet { markRevision &+= 1 } }
   private var history: [[Mark]] = []
   private var future: [[Mark]] = []
   private var selected: Int?
@@ -1245,8 +1448,8 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
       drawSymbol("hourglass", x: region.midX, y: region.midY, color: .secondaryLabelColor)
     } else {
       (longPreview ?? replayImage)?.draw(in: region)
+      drawMarks(preview: longPreview)
     }
-    drawMarks()
     showHandles()
     drawSelection(region)
     if let vertex, !toolsOpen, CaptureOCRView.current(in: self) == nil {
@@ -1392,12 +1595,26 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
     }
   }
 
-  private func drawMarks() {
+  private func drawMarks(preview: NSImage? = nil) {
+    let visible = marks + (draft.map { [$0] } ?? [])
+    if preview != nil, !blurTasks.isEmpty || !blurPreviews.isEmpty {
+      // Sliding the strength must not retain one image per visited value.
+      let active = Set(visible.lazy.filter { $0.kind == .mosaic && $0.smooth }.map(\.blockSize))
+      for key in blurTasks.keys where !active.contains(key) {
+        blurTasks.removeValue(forKey: key)?.cancel()
+      }
+      blurPreviews = blurPreviews.filter { active.contains($0.key) }
+    }
+    drawMarks(visible[...], skipping: editingIndex, preview: preview)
+  }
+
+  private func drawMarks(
+    _ snapshot: ArraySlice<Mark>, skipping editingIndex: Int? = nil, preview: NSImage? = nil, allowBlur: Bool = true
+  ) {
     NSGraphicsContext.saveGraphicsState()
     defer { NSGraphicsContext.restoreGraphicsState() }
     region.clip()
-    for (index, mark) in (marks + (draft.map { [$0] } ?? [])).enumerated()
-    where index != editingIndex {
+    for (index, mark) in snapshot.enumerated() where index != editingIndex {
       let path = NSBezierPath()
       path.lineWidth = mark.width
       path.lineJoinStyle = .round
@@ -1456,38 +1673,38 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
           attributes: mark.attributes)
         NSGraphicsContext.restoreGraphicsState()
       case .eraser, .mosaic:
-        let clip = mark.mask
-        if mark.angle != 0 { clip.transform(using: mark.rotation as AffineTransform) }
+        let clip = mark.filterClip
         let rect = clip.bounds.intersection(region)
         guard !rect.isEmpty, !rect.isNull else { continue }
         NSGraphicsContext.saveGraphicsState()
         defer { NSGraphicsContext.restoreGraphicsState() }
         clip.addClip()
+        // Only the screen draw supplies a thumbnail. Use the same source
+        // and coordinate system as its background for all replay tools.
+        let replay = preview ?? replayImage
         if mark.kind == .eraser {
-          if let replayImage {
-            replayImage.draw(in: region)
+          if let replay {
+            replay.draw(in: region)
           } else {
             source.draw(in: bounds)
             drawCapturedPointer()
           }
           continue
         }
-        if mark.smooth {
+        if mark.smooth, let preview {
+          if let blurred = previewBlur(preview, blockSize: mark.blockSize) {
+            blurred.draw(in: region)
+            continue
+          }
+          // The export fallback also protects the area while its preview
+          // is loading, and permanently if CI cannot render this strength.
+        } else if mark.smooth && allowBlur {
           let original = replayImage ?? source
           let frame = replayImage == nil ? bounds : region
-          if let image = original.cgImage(forProposedRect: nil, context: nil, hints: nil) {
-            let sx = CGFloat(image.width) / frame.width
-            let sy = CGFloat(image.height) / frame.height
-            let target = CGRect(
-              x: (rect.minX - frame.minX) * sx, y: (rect.minY - frame.minY) * sy,
-              width: rect.width * sx, height: rect.height * sy)
-            let input = CIImage(cgImage: image).clampedToExtent()
-            let output = input.applyingFilter(
-              "CIGaussianBlur", parameters: [kCIInputRadiusKey: CGFloat(mark.blockSize) * sx])
-            if let blurred = Self.ciContext.createCGImage(output, from: target) {
-              NSImage(cgImage: blurred, size: rect.size).draw(in: rect)
-              continue
-            }
+          if let image = original.cgImage(forProposedRect: nil, context: nil, hints: nil),
+            let blurred = Self.blur(image, in: frame, rect: rect, blockSize: mark.blockSize) {
+            NSImage(cgImage: blurred, size: rect.size).draw(in: rect)
+            continue
           }
         }
         let unit = CGFloat(mark.blockSize) * 2
@@ -1495,14 +1712,14 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
           size: NSSize(width: ceil(rect.width / unit), height: ceil(rect.height / unit)))
         tiny.lockFocus()
         var from = rect
-        if let replayImage {
-          let sx = replayImage.size.width / region.width
-          let sy = replayImage.size.height / region.height
+        if let replay {
+          let sx = replay.size.width / region.width
+          let sy = replay.size.height / region.height
           from = CGRect(
             x: (rect.minX - region.minX) * sx, y: (rect.minY - region.minY) * sy,
             width: rect.width * sx, height: rect.height * sy)
         }
-        (replayImage ?? source).draw(
+        (replay ?? source).draw(
           in: CGRect(origin: .zero, size: tiny.size), from: from, operation: .copy, fraction: 1)
         tiny.unlockFocus()
         NSGraphicsContext.saveGraphicsState()

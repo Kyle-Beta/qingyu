@@ -113,7 +113,7 @@ struct CaptureLine: Sendable {
     for index in 0..<count {
       try Task.checkCancellation()
       try beginSegment()
-      if count > 1 { onSegment?(index + 1, count) }
+      onSegment?(index + 1, count)
       let start = index * height / count
       let top = min(height - stripHeight, max(0, start - margin))
       let bottom = top + stripHeight
@@ -216,6 +216,7 @@ final class CaptureOCRView: NSView {
     board.clearContents()
     return board.writeObjects([item])
   }
+  typealias PreparePixels = @MainActor () async throws -> CGImage
   typealias ApplyTranslation = ([CaptureLine], [String]) -> Void
 
   static func current(in host: NSView) -> CaptureOCRView? {
@@ -224,7 +225,8 @@ final class CaptureOCRView: NSView {
 
   static func present(
     in host: NSView, selection: CGRect, pixels: CGImage, excluding redactions: CaptureRedactions,
-    copyBoard: NSPasteboard = .general, translate: Bool = false, apply: ApplyTranslation? = nil
+    copyBoard: NSPasteboard = .general, translate: Bool = false, prepare: PreparePixels? = nil,
+    apply: ApplyTranslation? = nil
   ) {
     current(in: host)?.dismiss()
     let overlay = CaptureOCRView(frame: host.bounds)
@@ -234,7 +236,7 @@ final class CaptureOCRView: NSView {
     overlay.autoresizingMask = [.width, .height]
     host.addSubview(overlay)
     host.window?.makeFirstResponder(overlay)
-    overlay.read(pixels, excluding: redactions, translate: translate)
+    overlay.read(pixels, excluding: redactions, translate: translate, prepare: prepare)
   }
 
   private var selection = CGRect.zero
@@ -263,8 +265,8 @@ final class CaptureOCRView: NSView {
   private var job: Task<Void, Never>?
   private(set) var isReading = false
   private(set) var isTranslating = false
-  var recognizedText: String { original.editor.string }
-  var translatedText: String { translation.editor.string }
+  var recognizedText: String { original.editor?.string ?? "" }
+  var translatedText: String { translation.editor?.string ?? "" }
 
   override init(frame: CGRect) {
     super.init(frame: frame)
@@ -299,7 +301,7 @@ final class CaptureOCRView: NSView {
     applyButton.bezelColor = ButtonTheme.current.nsColor
     applyButton.target = self
     applyButton.action = #selector(applyResult)
-    for view in [original, translation, close, status, spinner, progress, readButton, note, translateButton, applyButton] {
+    for view in [original, close, status, spinner, progress, readButton, note] {
       addSubview(view)
     }
     let center = NotificationCenter.default
@@ -330,7 +332,9 @@ final class CaptureOCRView: NSView {
     if let retryRead { retryRead() } else { dismiss() }
   }
 
-  private func read(_ pixels: CGImage, excluding redactions: CaptureRedactions, translate: Bool) {
+  private func read(
+    _ pixels: CGImage, excluding redactions: CaptureRedactions, translate: Bool, prepare: PreparePixels?
+  ) {
     // Pin an explicit translation to the provider chosen before OCR began.
     // A network/configuration notification can update the button while we wait.
     let requestedService = translate ? service : nil
@@ -347,17 +351,30 @@ final class CaptureOCRView: NSView {
     }
     refresh()
     let report: @Sendable (Int, Int) -> Void = { [weak self] part, total in
-      guard part > 1 else { return }
+      guard part > 1 || total == 1 else { return }
       Task { @MainActor in
-        guard let self, self.readID == id else { return }
-        self.showSegment(part, of: total)
+        guard let self, self.readID == id, self.isReading else { return }
+        if total > 1 { self.showSegment(part, of: total) }
+        // Prepare an empty editor while Vision works, separately from the
+        // first frame and final text layout. Never expose a partial result.
+        if part == 2 || total == 1 { self.original.prepareEditor() }
       }
     }
     job = Task { [weak self] in
       let result: Result<[CaptureLine], Error>
+      var prepared: CGImage?
       do {
+        // Never send the unmarked source to Vision if composition failed. Start
+        // the Vision timeout only after the same-size marked image is ready.
+        try Task.checkCancellation()
+        let image = try await prepare?() ?? pixels
+        try Task.checkCancellation()
+        guard image.width == pixels.width, image.height == pixels.height else {
+          throw CocoaError(.fileReadCorruptFile)
+        }
+        prepared = image
         result = .success(try await CaptureVision.run { request, begin in
-          try CaptureLine.read(pixels, excluding: redactions, request: request,
+          try CaptureLine.read(image, excluding: redactions, request: request,
                                beginSegment: begin, onSegment: report)
         })
       } catch {
@@ -373,6 +390,8 @@ final class CaptureOCRView: NSView {
           self.status.stringValue = "未识别到文字，请调整选区"
         } else {
           self.original.load(self.lines.map(\.text).joined(separator: "\n"))
+          self.addSubview(self.translateButton)
+          self.addSubview(self.applyButton)
         }
       case .failure(let error):
         switch error {
@@ -382,8 +401,10 @@ final class CaptureOCRView: NSView {
         }
         // A retry is local only. Require a new translation action, even
         // if an earlier attempt requested translation or the provider changed.
+        let retryPixels = prepared ?? pixels
+        let retryPreparation = prepared == nil ? prepare : nil
         self.retryRead = { [weak self] in
-          self?.read(pixels, excluding: redactions, translate: false)
+          self?.read(retryPixels, excluding: redactions, translate: false, prepare: retryPreparation)
         }
       }
       self.refresh()
@@ -418,12 +439,13 @@ final class CaptureOCRView: NSView {
   }
 
   private func startTranslation(using service: TranslationProvider) {
-    guard !isReading, !isTranslating, !lines.isEmpty, !original.editor.hasMarkedText(),
-      !translation.editor.hasMarkedText(), service.name == self.service?.name else { return }
+    guard !isReading, !isTranslating, !lines.isEmpty, let editor = original.editor,
+      !editor.hasMarkedText(), translation.editor?.hasMarkedText() != true,
+      service.name == self.service?.name else { return }
     // UTF-16 units are a cheap lower bound on UTF-8 bytes. Reject huge pastes
     // without copying the entire NSTextStorage or recomputing every control.
     let tooLong = "文字超过 100 KB，请分段处理。"
-    guard (original.editor.textStorage?.length ?? 0) <= 100_000 else {
+    guard (editor.textStorage?.length ?? 0) <= 100_000 else {
       setNote(tooLong)
       return
     }
@@ -432,9 +454,10 @@ final class CaptureOCRView: NSView {
       setNote(tooLong)
       return
     }
-    if window?.firstResponder === translation.editor { window?.makeFirstResponder(original.editor) }
-    let selection = original.editor.selectedRange()
+    if let target = translation.editor, window?.firstResponder === target { window?.makeFirstResponder(editor) }
+    let selection = editor.selectedRange()
     isTranslating = true
+    if translation.superview == nil { addSubview(translation, positioned: .below, relativeTo: status) }
     prepareApply?(lines)
     status.stringValue = "正在准备翻译…"
     refresh()
@@ -443,7 +466,7 @@ final class CaptureOCRView: NSView {
         let prepared = try await Self.prepare(source)
         try Task.checkCancellation()
         guard self?.superview != nil else { return }
-        guard !prepared.indices.isEmpty, self?.original.editor.hasMarkedText() == false else {
+        guard !prepared.indices.isEmpty, !editor.hasMarkedText() else {
           self?.isTranslating = false
           self?.job = nil
           self?.refresh()
@@ -456,7 +479,7 @@ final class CaptureOCRView: NSView {
         self.isTranslating = false
         self.job = nil
         // An IME can start composing before didChangeText delivers the edit.
-        guard self.recognizedText == source, !self.original.editor.hasMarkedText() else {
+        guard self.recognizedText == source, !editor.hasMarkedText() else {
           self.refresh("原文已修改，请重新翻译")
           return
         }
@@ -471,8 +494,8 @@ final class CaptureOCRView: NSView {
         self.translation.load(rows.joined(separator: "\n"))
         self.refresh()
         // Don't steal a selection or caret the user moved while waiting.
-        if self.window?.firstResponder === self.original.editor,
-           selection.length == 0, self.original.editor.selectedRange() == selection {
+        if self.window?.firstResponder === editor,
+           selection.length == 0, editor.selectedRange() == selection {
           self.translation.focus()
         }
       } catch {
@@ -532,16 +555,17 @@ final class CaptureOCRView: NSView {
   }
 
   @objc private func applyResult() {
-    guard let apply, !translation.editor.hasMarkedText(), !original.editor.hasMarkedText(),
+    guard let apply, let editor = translation.editor, !editor.hasMarkedText(),
+      original.editor?.hasMarkedText() == false,
       let parts = applicableRows else { return }
     let rows = parts.map(String.init)
     if let index = firstOverflow?(lines, rows), parts.indices.contains(index) {
       // Keep the original UTF-16 range, including preceding emoji and CRLF.
       let part = parts[index]
       let range = NSRange(part.startIndex..<part.endIndex, in: part.base)
-      window?.makeFirstResponder(translation.editor)
-      translation.editor.setSelectedRange(range)
-      translation.editor.scrollRangeToVisible(range)
+      window?.makeFirstResponder(editor)
+      editor.setSelectedRange(range)
+      editor.scrollRangeToVisible(range)
       refresh("第 \(index + 1) 行译文过长，请缩短")
       return
     }
@@ -563,11 +587,11 @@ final class CaptureOCRView: NSView {
     let hasTranslation = translatedSource != nil
     let stale = hasTranslation && translatedSource != recognizedText
     let busy = isReading || isTranslating
-    original.scroll.isHidden = lines.isEmpty
+    original.scroll?.isHidden = lines.isEmpty
     translation.isHidden = !hasTranslation && !isTranslating
-    translation.scroll.isHidden = isTranslating
+    translation.scroll?.isHidden = isTranslating
     for pane in [original, translation] {
-      pane.copyButton.isEnabled = !pane.scroll.isHidden && (pane.editor.textStorage?.length ?? 0) > 0
+      pane.copyButton.isEnabled = pane.scroll?.isHidden == false && (pane.editor?.textStorage?.length ?? 0) > 0
     }
     status.isHidden = !lines.isEmpty && !isTranslating
     let segmented = isReading && segments > 1
@@ -617,8 +641,8 @@ final class CaptureOCRView: NSView {
     retryRead = nil
     lines = []
     translatedSource = nil
-    original.load("")
-    translation.load("")
+    original.clear()
+    translation.clear()
   }
 
   override func viewWillMove(toSuperview newSuperview: NSView?) {
@@ -642,8 +666,8 @@ final class CaptureOCRView: NSView {
     let title: NSTextField
     let copyButton = NSButton()
     private let icon = NSImageView()
-    let scroll = ResultTextView.scrollableTextView()
-    var editor: ResultTextView { scroll.documentView as! ResultTextView }
+    private(set) var scroll: NSScrollView?
+    var editor: ResultTextView? { scroll?.documentView as? ResultTextView }
 
     init(title: String, symbol: String) {
       self.title = NSTextField(labelWithString: title)
@@ -660,10 +684,23 @@ final class CaptureOCRView: NSView {
       copyButton.setAccessibilityLabel("复制" + title)
       copyButton.target = self
       copyButton.action = #selector(copyResult)
+      addSubview(icon)
+      addSubview(self.title)
+    }
+
+    // Never start a text input session for the hidden translation pane.
+    func prepareEditor() {
+      guard scroll == nil else { return }
+      let scroll = ResultTextView.scrollableTextView()
+      let editor = scroll.documentView as! ResultTextView
       scroll.borderType = .noBorder
       scroll.drawsBackground = false
       scroll.autohidesScrollers = true
+      scroll.frame = textFrame
+      scroll.isHidden = true
       editor.pane = self
+      editor.writingToolsBehavior = .none
+      editor.isAutomaticTextCompletionEnabled = false
       editor.drawsBackground = false
       editor.isEditable = true
       editor.isSelectable = true
@@ -680,32 +717,48 @@ final class CaptureOCRView: NSView {
       editor.textContainerInset = NSSize(width: 6, height: 9)
       editor.font = .systemFont(ofSize: 14)
       editor.textColor = .labelColor
-      editor.setAccessibilityLabel(title)
-      for view in [icon, self.title, copyButton, scroll] { addSubview(view) }
+      editor.setAccessibilityLabel(title.stringValue)
+      self.scroll = scroll
+      addSubview(scroll)
+      editor.setSelectedRange(NSRange(location: 0, length: 0))
     }
 
     required init?(coder: NSCoder) { fatalError() }
 
     func load(_ value: String) {
+      prepareEditor()
+      guard let editor else { return }
+      if copyButton.superview == nil { addSubview(copyButton) }
       editor.string = value
       editor.undoManager?.removeAllActions()
       editor.setSelectedRange(NSRange(location: 0, length: 0))
       editor.scrollRangeToVisible(editor.selectedRange())
     }
 
+    func clear() {
+      guard let editor else { return }
+      editor.string = ""
+      editor.undoManager?.removeAllActions()
+    }
+
     func focus() {
+      guard let editor else { return }
       window?.makeFirstResponder(editor)
       editor.setSelectedRange(NSRange(location: 0, length: 0))
     }
 
     @objc @discardableResult func copyResult() -> Bool {
-      guard let owner, owner.superview != nil, copyButton.isEnabled else { return false }
+      guard let owner, let editor, owner.superview != nil, copyButton.isEnabled else { return false }
       let range = editor.selectedRange()
       let value = range.length > 0 ? (editor.string as NSString).substring(with: range) : editor.string
       // Also mark cuts and edited translations as transient, just like local OCR.
       let copied = CaptureOCRView.copyTransient(value, to: owner.copyBoard)
       owner.refresh(copied ? "已复制" : "复制失败，请重试")
       return copied
+    }
+
+    private var textFrame: NSRect {
+      NSRect(x: 0, y: 0, width: bounds.width, height: max(0, bounds.height - 40))
     }
 
     override func layout() {
@@ -715,11 +768,11 @@ final class CaptureOCRView: NSView {
       icon.frame = NSRect(x: 2, y: h - 30, width: 19, height: 19)
       copyButton.frame = NSRect(x: w - 75 - reserved, y: h - 34, width: 76, height: 28)
       title.frame = NSRect(x: 27, y: h - 31, width: max(0, copyButton.frame.minX - 31), height: 20)
-      scroll.frame = NSRect(x: 0, y: 0, width: w, height: max(0, h - 40))
+      scroll?.frame = textFrame
     }
 
     override func draw(_ dirtyRect: NSRect) {
-      let field = NSBezierPath(roundedRect: scroll.frame.insetBy(dx: 0.5, dy: 0.5), xRadius: 9, yRadius: 9)
+      let field = NSBezierPath(roundedRect: textFrame.insetBy(dx: 0.5, dy: 0.5), xRadius: 9, yRadius: 9)
       NSColor.textBackgroundColor.setFill()
       field.fill()
       NSColor.separatorColor.setStroke()
