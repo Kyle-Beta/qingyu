@@ -153,6 +153,30 @@ enum FolderRulesTests {
     }
     print("PASS · hot directory rechecks file replacement and chained symlink targets")
 
+    // A vnode watch alone cannot see an ancestor replaced at the same path.
+    for change in ["entry", "parent", "after-unrelated-write"] {
+      let shared = root.appendingPathComponent("group-\(change)")
+      let scattered = try (0..<40).map { n in
+        let dir = shared.appendingPathComponent("dir-\(n)")
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir.appendingPathComponent("missing")
+      }
+      let index = SortFolder.Protection(Set(scattered.map(\.path)))
+      for _ in 0..<2 { precondition(!index.contains(candidate.stamp, at: "candidate")) }
+      if change == "after-unrelated-write" {
+        try Data([0]).write(to: scattered[1].appendingPathExtension("other"))
+        precondition(!index.contains(candidate.stamp, at: "candidate"))
+      }
+      if change == "parent" {
+        try fm.moveItem(at: shared, to: root.appendingPathComponent("old-group"))
+        try fm.createDirectory(at: scattered[0].deletingLastPathComponent(), withIntermediateDirectories: true)
+      }
+      try fm.createSymbolicLink(at: scattered[0], withDestinationURL: file(candidate.name))
+      precondition(!folder.apply(candidate, undo: false, protection: index))
+      precondition(exists(candidate.name))
+    }
+    print("PASS · scattered shelf paths detect new links and parent replacement")
+
     // A stale preview must not modify either the old or the replacement folder.
     try write("原始.pdf")
     let stale = folder.plan(["原始.pdf"], rules: rules)

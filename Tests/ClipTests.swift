@@ -139,7 +139,34 @@ struct ClipTests {
       for inline in ["</span><span>", "<!-- comment -->", "<b></b>", "<i title='>'></i>"] {
         check(html, "<span>\(hidden)\(inline)\(suffix)</span>", true)
       }
-      for separator in ["\n", "&Tab;", "<br>", "</p><p>", "</td><td>"] {
+      for omitted in ["<style>b { color: red }</style>", "<template>other content</template>",
+                      "<script type='application/json'>{}</script>",
+                      "<input hidden><span HIDDEN><span>not visible</span></span>"] {
+        check(html, "<div>\(hidden)\(omitted)\(suffix)</div>", true)
+      }
+      // Locally rendered AppKit samples join the two fragments only when
+      // display:none wins. Keep production screening independent of WebKit.
+      func styled(_ css: String) -> String {
+        "<div>\(hidden)<span style=\"\(css)\"> . </span>\(suffix)</div>"
+      }
+      for css in ["display:none", "color:red;display: none!important", "DISPLAY : NONE ! IMPORTANT;",
+                  "display:/**/none", "display:none!important;display:inline",
+                  "display:inline!important;display:none!important"] {
+        check(html, styled(css), true)
+      }
+      for css in ["display:inline", "display:none;display:block", "display:inline!important;display:none",
+                  "display:noneX", "--display:none", "content:';display:none;'", "/*;display:none;*/"] {
+        check(html, styled(css), false)
+      }
+      check(html, "<span style='display:none'>\(hidden)<b>\(suffix)</b></span>", true)
+      check(html, "<div>\(hidden)<b style=display:none><i> . </i></b>\(suffix)</div>", true)
+      print("PASS · inline display priority, visible overrides and hidden rich credentials")
+      // Keep inspecting hidden fields, and do not drop prefixes split by formatting.
+      check(html, "<div hidden>\(hidden)<b>\(suffix)</b></div>", true)
+      check(html, "<b>s</b>k<i>-</i>\(suffix)\(suffix)", true)
+      check(html, "<a href='https://example.invalid/?id=s\tk\n-\(suffix)\(suffix)'>OK</a>", true)
+      check(rtf, "{\\rtf1\\ansi s{\\b k}-\(suffix)\(suffix)}", true)
+      for separator in ["\n", "&Tab;", "<br>", "</p><p>", "</td><td>", "<details></details>"] {
         check(html, "<p>\(hidden)\(separator)\(suffix)</p>", false)
       }
       check(html, "<a title='\(hidden)&Tab;\(suffix)'>OK</a>", false)
@@ -147,6 +174,19 @@ struct ClipTests {
       for separator in [#"\~"#, #"\emspace "#, #"\enspace "#, #"\tab "#, #"\cell "#] {
         check(rtf, "{\\rtf1\\ansi \(hidden)\(separator){\\b \(suffix)}}", false)
       }
+      // AppKit ignores the optional quarter-em space in ordinary RTF.
+      // A key split by this control is contiguous when pasted as text.
+      let quarter = "{\\rtf1\\ansi \(hidden)\\qmspace \(suffix)}"
+      precondition(NSAttributedString(rtf: Data(quarter.utf8), documentAttributes: nil)?.string == hidden + suffix)
+      check(rtf, quarter, true)
+      for symbol in [#"\emdash "#, #"\endash "#, #"\bullet "#, #"\ldblquote "#, #"\rdblquote "#,
+                     #"\lquote "#, #"\rquote "#, #"\page "#, #"\_"#] {
+        let raw = "{\\rtf1\\ansi \(hidden)\(symbol)\(suffix)}"
+        let rendered = NSAttributedString(rtf: Data(raw.utf8), documentAttributes: nil)?.string
+        precondition(rendered?.count == hidden.count + 1 + suffix.count)
+        check(rtf, raw, false)
+      }
+      print("PASS · non-rendered HTML content, fragmented prefixes and RTF symbol boundaries")
       for field in [#"{\*\comment two words}"#, #"{\*\unknown (placeholder)}"#,
                     #"{\*\unknown {\b nested} \u30?}"#] {
         let raw = "{\\rtf1\\ansi \(hidden)\(field)\(suffix)}"

@@ -179,7 +179,7 @@ struct PaletteItem: Identifiable {
   // Match suffixes too (db_password, smtpPassword, 数据库密码). A JSON
   // boolean such as "hasPassword": false is metadata, not a string secret.
   private static let marker: NSRegularExpression = {
-    let name = #"(?:密码|验证码|password|api[_-]?key|access[_-]?token|verification\h*code|one[- ]time\h*(?:code|password)|passcode|otp)"#
+    let name = #"(?:密码|验证码|password|api[\h_-]?key|access[\h_-]?token|verification\h*code|one[- ]time\h*(?:code|password)|passcode|otp)"#
     let assignment = #"(?:[:=：]|["']\s*[=：]|["']\s*:(?!\s*(?:true|false)\s*[,}]))"#
     // OCR often puts a field label on a line of its own. Keep the label
     // requirement so unrelated table rows containing a number stay public.
@@ -188,14 +188,15 @@ struct PaletteItem: Identifiable {
       pattern: #"(?i)\#(name)(?:[\s+]*\#(assignment)|\#(adjacent))"#)
   }()
 
-  // Form labels in screenshots can have a required-field asterisk, a
-  // parenthesized hint, or spaces inserted by Vision. Require an adjacent
-  // nonempty line and keep this extra heuristic out of general JSON input.
-  // Vision can also drop the final descender in “API Key”, yielding “API Ke”.
+  // OCR may split one form label across lines or run a short code straight
+  // into the label. Keep this tolerance out of general text and JSON.
   private static let captureLabel: NSRegularExpression = {
-    let name = #"(?:密\h*码|验\h*证\h*码|password|api[\h_-]*key?|access[\h_-]*token|verification\h*code|one[- ]time\h*(?:code|password)|passcode|otp(?:\h*code)?)"#
-    let suffix = #"[\h*＊:：]*+(?:[(（][^)\r\n）]{1,48}[)）][\h*＊:：]*+)?"#
-    return try! NSRegularExpression(pattern: #"(?i)\#(name)\#(suffix)\R\s*\S"#)
+    let name = #"(?:密\s*码|验\s*证\s*码|password|api[\s_-]*key?|access[\s_-]*token|verification\s*code|one[-\s]+time\s*(?:code|password)|passcode|otp(?:\s*code)?)"#
+    let hint = #"[\h*＊]*+(?:[(（][^)\r\n）]{1,48}[)）][\h*＊]*+)?"#
+    // Vision sometimes drops the final descender in “API Key”. A label
+    // alone needs a following row, an assignment, or a 4–8 digit value.
+    return try! NSRegularExpression(
+      pattern: #"(?i)\#(name)\#(hint)(?:[:=：]|\R\s*\S|\d{4,8}(?!\d))"#)
   }()
 
   // Check the inexpensive literal prefixes before doing Unicode boundary work.
@@ -211,6 +212,27 @@ struct PaletteItem: Identifiable {
   private static let jwt = try! NSRegularExpression(
     pattern: #"(?i)(?<![\w-])(?>[\w-]*?(?:\b|(?<=\p{Default_Ignorable_Code_Point}))eyJ)[\w-]++\.[\w.\-]{8}"#)
 
+  // Removing an invisible delimiter AND an invisible inside a credential
+  // would join it to preceding prose. Match that combination on the raw
+  // copy, only when the compact copy has a candidate prefix.
+  private static let hiddenCredential: NSRegularExpression = {
+    let gap = #"\p{Default_Ignorable_Code_Point}*+"#
+    let names = ["sk-", "ghp_", "github_pat_", "bearer"].map {
+      $0.map(String.init).joined(separator: gap) + ($0 == "bearer" ? gap + #"\s[\s\p{Default_Ignorable_Code_Point}]*+"# : "")
+    }.joined(separator: "|")
+    return try! NSRegularExpression(
+      pattern: #"(?i)(?<=\p{Default_Ignorable_Code_Point})(?:\#(names))(?:\#(gap)[\w.-]){8}"#)
+  }()
+
+  // The same single scan per header as above, with hidden separators
+  // allowed inside the header and payload.
+  private static let hiddenJWT: NSRegularExpression = {
+    let hidden = #"\p{Default_Ignorable_Code_Point}"#
+    let run = #"[\w\#(hidden)-]"#
+    return try! NSRegularExpression(
+      pattern: #"(?i)(?<!\#(run))(?>\#(run)*?(?<=\#(hidden))e\#(hidden)*+y\#(hidden)*+J)\#(hidden)*+[\w-]\#(run)*+\.(?:\#(hidden)*+[\w.-]){8}"#)
+  }()
+
   // Keeping the whole-input check separate lets ICU skip unrelated characters
   // when searching for the other markers in large texts.
   private static let passcode = try! NSRegularExpression(pattern: #"^\s*\d{4,8}\s*$"#)
@@ -223,47 +245,66 @@ struct PaletteItem: Identifiable {
     let bytes = Array(text.utf8)
     var result = [UInt8]()
     result.reserveCapacity(bytes.count)
+    // Ignore invisible scalars only *inside* a successful escape. Filtering
+    // the entire string first could erase a credential's leading boundary.
+    // Speculative reads advance a local cursor, never the main scan.
+    func nextASCII(_ cursor: inout Int) -> UInt8? {
+      while cursor < bytes.count {
+        let byte = bytes[cursor]
+        if byte < 0x80 {
+          cursor += 1
+          return byte
+        }
+        var input = bytes[cursor...].makeIterator()
+        var decoder = UTF8()
+        guard case let .scalarValue(scalar) = decoder.decode(&input),
+          scalar.properties.isDefaultIgnorableCodePoint else { return nil }
+        cursor += scalar.utf8.count
+      }
+      return nil
+    }
+    func hexByte(_ cursor: inout Int) -> UInt8? {
+      guard let high = nextASCII(&cursor), let low = nextASCII(&cursor) else { return nil }
+      return ClipPayload.hexByte(high, low)
+    }
+    func codeUnit(_ cursor: inout Int) -> UInt32? {
+      guard let high = hexByte(&cursor), let low = hexByte(&cursor) else { return nil }
+      return UInt32(high) << 8 | UInt32(low)
+    }
     var i = 0
     while i < bytes.count {
       let byte = bytes[i]
       i += 1
-      if byte == percent, i + 2 <= bytes.count,
-        let decoded = ClipPayload.hexByte(bytes[i], bytes[i + 1])
-      {
+      var cursor = i
+      if byte == percent, let decoded = hexByte(&cursor) {
         result.append(decoded)
-        i += 2
+        i = cursor
         continue
       }
-      if byte == slash, i < bytes.count {
-        if bytes[i] == UInt8(ascii: "u"), i + 5 <= bytes.count,
-          let high = ClipPayload.hexByte(bytes[i + 1], bytes[i + 2]),
-          let low = ClipPayload.hexByte(bytes[i + 3], bytes[i + 4])
-        {
-          let unit = UInt32(high) << 8 | UInt32(low)
-          i += 5
+      if byte == slash, let kind = nextASCII(&cursor) {
+        if kind == UInt8(ascii: "u"), let unit = codeUnit(&cursor) {
+          i = cursor
           // JSON encodes supplementary characters (including invisible tags
           // and variation selectors) as two escaped UTF-16 code units.
-          if (0xd800...0xdbff).contains(unit), i + 6 <= bytes.count,
-            bytes[i] == slash, bytes[i + 1] == UInt8(ascii: "u"),
-            let hi = ClipPayload.hexByte(bytes[i + 2], bytes[i + 3]), (0xdc...0xdf).contains(hi),
-            let lo = ClipPayload.hexByte(bytes[i + 4], bytes[i + 5])
+          if (0xd800...0xdbff).contains(unit), nextASCII(&cursor) == slash,
+            nextASCII(&cursor) == UInt8(ascii: "u"),
+            let trail = codeUnit(&cursor), (0xdc00...0xdfff).contains(trail)
           {
-            let trail = UInt32(hi) << 8 | UInt32(lo)
             let code = 0x10000 + ((unit - 0xd800) << 10) + (trail - 0xdc00)
             result.append(contentsOf: (UnicodeScalar(code) ?? "\u{fffd}").utf8)
-            i += 6
+            i = cursor
           } else {
             result.append(contentsOf: (UnicodeScalar(unit) ?? "\u{fffd}").utf8)
           }
           continue
         }
-        switch bytes[i] {
-        case slash, UInt8(ascii: "\""), UInt8(ascii: "/"): result.append(bytes[i])
+        switch kind {
+        case slash, UInt8(ascii: "\""), UInt8(ascii: "/"): result.append(kind)
         case UInt8(ascii: "r"), UInt8(ascii: "n"), UInt8(ascii: "t"),
           UInt8(ascii: "b"), UInt8(ascii: "f"): result.append(32)
         default: result.append(byte); continue
         }
-        i += 1
+        i = cursor
         continue
       }
       result.append(byte)
@@ -272,17 +313,27 @@ struct PaletteItem: Identifiable {
   }
 
   static func sensitive(_ text: String, forOCR: Bool = false) -> Bool {
-    func containsMarker(_ value: String) -> Bool {
+    func containsMarker(_ value: String, original: String? = nil) -> Bool {
       let range = NSRange(location: 0, length: value.utf16.count)
-      if value.rangeOfCharacter(from: separators) != nil {
-        if marker.firstMatch(in: value, range: range) != nil { return true }
-        if forOCR, captureLabel.firstMatch(in: value, range: range) != nil { return true }
+      let separated = value.rangeOfCharacter(from: separators) != nil
+      if separated, marker.firstMatch(in: value, range: range) != nil { return true }
+      // Without a separator the only possible OCR match is a numeric code.
+      if forOCR, separated || value.rangeOfCharacter(from: .decimalDigits) != nil,
+        captureLabel.firstMatch(in: value, range: range) != nil { return true }
+      func matches(_ pattern: NSRegularExpression, fallback: NSRegularExpression) -> Bool {
+        if pattern.firstMatch(in: value, range: range) != nil { return true }
+        guard let original else { return false }
+        return fallback.firstMatch(in: original, range: NSRange(location: 0, length: original.utf16.count)) != nil
       }
       if prefix.firstMatch(in: value, range: range) != nil,
-        credential.firstMatch(in: value, range: range) != nil { return true }
-      if value.utf8.contains(UInt8(ascii: ".")),
-        value.utf8.contains(UInt8(ascii: "J")) || value.utf8.contains(UInt8(ascii: "j")),
-        jwt.firstMatch(in: value, range: range) != nil
+        matches(credential, fallback: hiddenCredential) { return true }
+      // Even a one-byte payload character needs eight bytes after the dot.
+      // Skip both scans when all dots fall inside that last short suffix.
+      let bytes = value.utf8
+      if let dot = bytes.firstIndex(of: UInt8(ascii: ".")),
+        bytes.index(dot, offsetBy: 9, limitedBy: bytes.endIndex) != nil,
+        bytes.contains(UInt8(ascii: "J")) || bytes.contains(UInt8(ascii: "j")),
+        matches(jwt, fallback: hiddenJWT)
       {
         return true
       }
@@ -295,17 +346,19 @@ struct PaletteItem: Identifiable {
     // split by invisible characters. Never alter the actual request bytes.
     func check(_ value: String, depth: Int) -> Bool {
       var compact = value
+      var original: String?
       if value.utf8.contains(where: { $0 >= 0x80 }),
         value.unicodeScalars.contains(where: { $0.properties.isDefaultIgnorableCodePoint })
       {
         compact = String(value.unicodeScalars.filter { !$0.properties.isDefaultIgnorableCodePoint })
         if compact.isEmpty { return false }
+        original = value
         if containsMarker(value) { return true }
         if depth < 2, let decoded = decodedMarkers(value), check(decoded, depth: depth + 1) {
           return true
         }
       }
-      if containsMarker(compact) { return true }
+      if containsMarker(compact, original: original) { return true }
       let range = NSRange(location: 0, length: compact.utf16.count)
       if passcode.firstMatch(in: compact, options: .anchored, range: range) != nil { return true }
       guard depth < 2, let decoded = decodedMarkers(compact) else { return false }

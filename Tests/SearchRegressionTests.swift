@@ -199,6 +199,16 @@ func checkSearchRegression(in screenshots: URL) async throws {
     #"{"note":"密钥\uDB40\uDC7F"# + sample + #""}"#,
     #"{"note":"密钥\uDB40\uDC20"# + sample + #""}"#,
     "密钥\u{200b}" + sample, "x\u{200b}" + #"\u0073k-abcdefghijk"#,
+    // One invisible separates prose from the credential, another splits
+    // the prefix or value. Checking only the two unmodified forms loses it.
+    "密钥\u{200b}s\u{200b}k-abcdefghijk",
+    #"{"note":"密钥\uDB40\uDD00s\u200bk-synthetic0"}"#,
+    "key\u{200b}Bear\u{200b}er synthetic0", "key\u{200b}e\u{200b}yJabc.synthetic0",
+    "key\u{200b}ghp_ab\u{200c}cdefgh", "key\u{200b}github_pa\u{2060}t_abcdefgh",
+    "key\u{200b}Be\u{200b}arer \u{200b} synthetic0",
+    "key\u{200b}%7\u{200b}3k-synthetic0", "key\u{200b}\\u0\u{200b}073k-synthetic0",
+    "key\u{200b}\\\u{e0100}u0\u{200b}073k-synthetic0", "key\u{200b}%2\u{200b}57\u{200b}3k-synthetic0",
+    "API Key: sample", "Access Token：sample",
     "eyJabc.defghijk", "prefix-eyJabc.defghijk", "x\u{e0100}eyJabc.defghijk",
     "Authorization: Bearer secret_value", "-----BEGIN RSA PRIVATE KEY-----",
     "\u{feff}" + #"{"pa\u0073sword":"DEMO"}"#,
@@ -242,6 +252,11 @@ func checkSearchRegression(in screenshots: URL) async throws {
     ["验证码", "123456"], ["Verification code", "123456"], ["Password", "private demo"],
     ["短信验证\u{200b}码", "", "123456"], ["OTP", "123456"], ["API_KEY", "sample"],
     ["title", "密码", "sensitive"], ["Password: example"],
+    ["key\u{200b}Be\u{200b}arer \u{200b} synthetic0"],
+    ["key\u{200b}%7\u{200b}3k-synthetic0"], ["key\u{200b}\\u0\u{200b}073k-synthetic0"],
+    ["验证码123456"], ["验证码１２３４５６"], ["Verification code 123456"], ["验 证 码：123456"],
+    ["Verification", "Code", "123456"], ["API", "Key", "sample"],
+    ["Password * : sample"], ["OTP Code (6 digits) 123456"],
     ["API Key", "123456"], ["API Ke", "123456"], ["Access token", "123456"], ["OTP Code", "123456"],
     ["Verification Code (OTP)", "123456"], ["验证码（6位）", "123456"],
     ["Password *", "123456"], ["API\u{00a0}Key＊", "sample"],
@@ -252,7 +267,10 @@ func checkSearchRegression(in screenshots: URL) async throws {
     let blocked = try? await CommandAI.captureInput(rows)
     precondition(blocked == nil)
   }
-  let ordinary = ["Report", "123456", "地区", "1234", "task-assignment", "👩‍🔬"]
+  let ordinary = [
+    "Report", "123456", "地区", "1234", "task-assignment", "👩‍🔬",
+    "task%7\u{200b}3k-synthetic0", "Price list 123456", "OTP report 123456", "task-synthetic0", "ta\u{200b}sk-short",
+  ]
   let accepted = try await CommandAI.captureInput(ordinary)
   let decoded = try JSONDecoder().decode([String].self, from: Data(accepted.text.utf8))
   precondition(decoded == ordinary)

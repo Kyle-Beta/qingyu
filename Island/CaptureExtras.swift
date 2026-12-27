@@ -144,7 +144,7 @@ struct ScrollMosaic {
         }
         ys[row] = changes
       }
-      return band(ys, range.count, runLimit: 5, minSpan: 80)
+      return band(ys, range.count, runLimit: 3, minSpan: 80)
     }
     guard let y = movingRows(interior) else { return nil }
     // A stationary divider is better evidence of a pane boundary than the
@@ -167,9 +167,9 @@ struct ScrollMosaic {
         guard distance >= 8, counts[outer] < across.count / 10 else { continue }
         // Do not replace an established boundary with the first moving
         // column of the document. Even a 1–4 px strip may be page padding.
-        // With no padding, a repainted sidebar ends directly at dense motion.
+        // With no padding even a sparse line may touch a fixed sidebar.
         // The active-row check below rules out a scrolling line-number gutter.
-        let movingEdge = !rows && result == nil && outside > 0 && counts[inner] > across.count / 2
+        let movingEdge = !rows && result == nil && counts[inner] >= across.count / 10
         let thinLine = result.map { distance - $0 <= 4 } ?? false
         guard movingEdge || (rows && thinLine) || counts[inner] < across.count / 10 else { continue }
         var stable = 0
@@ -194,7 +194,7 @@ struct ScrollMosaic {
               return abs(Int(p[i]) - Int(q[i])) >= 5
             }) { active += 1 }
           }
-          if active * 4 > samples.count { break }
+          if active * 3 > samples.count { break }
         }
         result = distance
       }
@@ -208,12 +208,35 @@ struct ScrollMosaic {
         colors.append(Int(p[row * w + col]))
       }
     }
-    let reference = colors.sorted()[colors.count / 2]
+    let sorted = colors.sorted()
+    var reference = sorted[sorted.count / 2]
+    // Dense text may account for more than half of the sampled pixels.
+    // A consistent background is stronger evidence of the paper color.
+    var run = 0
+    for (index, value) in sorted.enumerated() {
+      run = index > 0 && sorted[index - 1] == value ? run + 1 : 1
+      if run * 4 >= sorted.count {
+        reference = value
+        break
+      }
+    }
     func edge(_ counts: [Int], motion: Range<Int>, across: Range<Int>, rows: Bool, reversed: Bool) -> Int {
       let extent = counts.count
       let length = reversed ? extent - motion.upperBound : motion.lowerBound
       let line = divider(counts, across: across, rows: rows, reversed: reversed)
       let start = line ?? 0
+      if !rows, start > 0, start < length {
+        // A contrasting, stationary region between a fixed sidebar and
+        // moving content is document padding. Ignore lines drawn *within*
+        // the sidebar if both sides still share its background.
+        let outer = reversed ? w - 6 : 5
+        let inner = reversed ? w - 1 - start : start
+        var contrast = 0
+        for row in across {
+          if abs(Int(p[row * w + inner]) - Int(p[row * w + outer])) >= 6 { contrast += 1 }
+        }
+        if contrast * 5 >= across.count * 4 { return start }
+      }
       guard length - start >= 4, length >= 8 else { return start }
       var ink = 0
       for i in stride(from: start + 1, to: length - 1, by: 2) {

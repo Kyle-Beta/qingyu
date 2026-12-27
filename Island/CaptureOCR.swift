@@ -22,6 +22,7 @@ struct CaptureLine: Sendable {
     let span = 2560, margin = 160
     let count = height > 4096 && height > image.width ? (height + span - 1) / span : 1
     let stripHeight = count == 1 ? height : span + 2 * margin
+    var excluded = [CGRect]()
     var result = [CaptureLine]()
     var pending = [CaptureLine]()
     for index in 0..<count {
@@ -44,7 +45,11 @@ struct CaptureLine: Sendable {
             box.origin.y = (CGFloat(height - bottom) + box.minY * rect.height) / CGFloat(height)
             box.size.height *= rect.height / CGFloat(height)
           }
-          guard !redactions.overlaps(box), let text = obs.topCandidates(1).first?.string else { return nil }
+          if redactions.overlaps(box) {
+            if count > 1 { excluded.append(box) }
+            return nil
+          }
+          guard let text = obs.topCandidates(1).first?.string else { return nil }
           return CaptureLine(text: text, box: box)
         }
       }
@@ -68,7 +73,36 @@ struct CaptureLine: Sendable {
       pending = current
     }
     result.append(contentsOf: pending)
-    return result
+    return excludingDuplicates(result, of: excluded, height: height)
+  }
+
+  // The same line can have slightly different bounds in two Vision crops.
+  // If either observation touches a mask, don't let its smaller copy through.
+  // Index only geometry by vertical band, never the masked text itself.
+  static func excludingDuplicates(_ lines: [CaptureLine], of excluded: [CGRect], height: Int)
+    -> [CaptureLine]
+  {
+    guard !excluded.isEmpty, !lines.isEmpty else { return lines }
+    let scale = CGFloat(height) / 128
+    func bands(_ box: CGRect) -> ClosedRange<Int> {
+      Int(box.minY * scale)...Int(box.maxY * scale)
+    }
+    var hidden = [Int: [CGRect]]()
+    for box in excluded {
+      for band in bands(box) { hidden[band, default: []].append(box) }
+    }
+    return lines.filter { line in
+      let box = line.box
+      for band in bands(box) {
+        guard let masks = hidden[band] else { continue }
+        for other in masks where box.intersects(other) {
+          let shared = box.intersection(other)
+          if shared.height >= 0.5 * min(box.height, other.height),
+             shared.width >= 0.5 * min(box.width, other.width) { return false }
+        }
+      }
+      return true
+    }
   }
 }
 
@@ -311,11 +345,21 @@ final class CaptureOCRView: NSView {
     }
   }
 
+  // Plain-text paste may retain controls, braille blanks and AppKit's
+  // attachment placeholder. None can replace a line on their own.
+  nonisolated static func hasVisibleText(_ text: String) -> Bool {
+    text.unicodeScalars.contains { scalar in
+      let properties = scalar.properties
+      return !properties.isWhitespace && !properties.isDefaultIgnorableCodePoint
+        && properties.generalCategory != .control && properties.generalCategory != .format
+        && scalar.value != 0x2800 && scalar.value != 0xFFFC
+    }
+  }
+
   private var applicableRows: [String]? {
     guard apply != nil, !isTranslating, translatedSource == recognizedText else { return nil }
     let rows = Self.rows(translatedText)
-    guard rows.count == lines.count,
-      rows.allSatisfy({ !$0.trimmingCharacters(in: .whitespaces).isEmpty }) else { return nil }
+    guard rows.count == lines.count, rows.allSatisfy(Self.hasVisibleText) else { return nil }
     return rows
   }
 

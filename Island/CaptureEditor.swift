@@ -574,6 +574,7 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
     needsDisplay = true
   }
   private var longCapture = false
+  private var longPreview: NSImage?
   private var inspector: NSScrollView?
   private var inspectButton: NSButton?
   @objc private func toggleInspection() {
@@ -615,6 +616,7 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
     inspectButton?.removeFromSuperview()
     inspectButton = nil
     longCapture = false
+    longPreview = nil
   }
   func installLong(_ image: NSImage) {
     clearSelection()
@@ -632,8 +634,32 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
     let w = image.size.width * factor
     let h = image.size.height * factor
     region = CGRect(x: bounds.midX - w / 2, y: bounds.midY - h / 2, width: w, height: h)
+    longPreview = reducedPreview(image, size: region.size)
     refreshTips()
   }
+
+  // Resample once in a bitmap context. Repeatedly drawing a very tall source
+  // into the layer can block the main thread on color conversion and scaling.
+  // Inspection, OCR, redactions and export always use the original replayImage.
+  private func reducedPreview(_ image: NSImage, size: CGSize) -> NSImage? {
+    guard size.width.isFinite, size.height.isFinite else { return nil }
+    let scale = window?.backingScaleFactor ?? 2
+    let width = Int(ceil(size.width * scale))
+    let height = Int(ceil(size.height * scale))
+    guard width > 0, height > 0,
+      let source = image.cgImage(forProposedRect: nil, context: nil, hints: nil),
+      source.height >= height * 2, source.colorSpace?.model == .rgb,
+      let context = CGContext(
+        data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+        space: source.colorSpace ?? CGColorSpaceCreateDeviceRGB(),
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+    else { return nil }
+    context.interpolationQuality = .high
+    context.draw(source, in: CGRect(x: 0, y: 0, width: width, height: height))
+    guard let reduced = context.makeImage() else { return nil }
+    return NSImage(cgImage: reduced, size: size)
+  }
+
   private func recognizeSelection(translate: Bool) {
     guard !region.isEmpty, drag == nil, field == nil else { return }
     cancelScrollLookup()
@@ -659,9 +685,16 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
   }
   // Measure at a fixed scale. A long capture may only be a few points wide
   // in the preview. Readability depends on exported pixels, not that zoom.
-  private static func translationSize(_ text: NSString, in size: CGSize) -> CGFloat {
-    let width = text.size(withAttributes: [.font: NSFont.systemFont(ofSize: 16)]).width
-    return min(size.height * 0.8, size.width * 16 / max(1, width))
+  // A different system-font size can use different glyph widths. Scale the
+  // measured run as one unit so preview and export keep the same bounds.
+  private static func translationLayout(_ text: NSString, in size: CGSize)
+    -> (font: NSFont, height: CGFloat, scale: CGFloat)
+  {
+    let font = NSFont.systemFont(ofSize: 16)
+    let measured = text.size(withAttributes: [.font: font])
+    let scale = min(size.height * 0.8 / font.pointSize, size.width / max(1, measured.width),
+                    size.height / max(1, measured.height))
+    return (font, measured.height, scale)
   }
 
   static func translationsFit(_ lines: [CaptureLine], _ values: [String], pixels: CGSize) -> Bool {
@@ -669,8 +702,10 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
     return zip(lines, values).allSatisfy { line, value in
       let size = CGSize(width: line.box.width * pixels.width, height: line.box.height * pixels.height)
       // Tiny originals can keep their size, but never shrink any further.
-      return size.width > 0 && size.height > 0 && value.utf8.count <= 100_000
-        && translationSize(value as NSString, in: size) >= min(10, size.height * 0.8)
+      guard size.width > 0, size.height > 0, value.utf8.count <= 100_000,
+        CaptureOCRView.hasVisibleText(value) else { return false }
+      let layout = translationLayout(value as NSString, in: size)
+      return layout.scale * layout.font.pointSize >= min(10, size.height * 0.8)
     }
   }
   // The median resists foreground glyphs and avoids sampling adjacent lines.
@@ -1132,7 +1167,7 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
     }
     defer { drawStatus() }
     guard !region.isEmpty else { return }
-    replayImage?.draw(in: region)
+    (longPreview ?? replayImage)?.draw(in: region)
     drawMarks()
     showHandles()
     drawSelection(region)
@@ -1298,11 +1333,14 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
         mark.translationFill.setFill()
         r.fill()
         let text = mark.text as NSString
-        let fit = NSFont.systemFont(ofSize: Self.translationSize(text, in: r.size))
-        let size = text.size(withAttributes: [.font: fit])
-        text.draw(
-          at: CGPoint(x: r.minX, y: r.midY - size.height / 2),
-          withAttributes: [.font: fit, .foregroundColor: mark.ink])
+        let layout = Self.translationLayout(text, in: r.size)
+        guard layout.scale > 0, let context = NSGraphicsContext.current?.cgContext else { continue }
+        context.saveGState()
+        context.clip(to: r)
+        context.translateBy(x: r.minX, y: r.midY - layout.height * layout.scale / 2)
+        context.scaleBy(x: layout.scale, y: layout.scale)
+        text.draw(at: .zero, withAttributes: [.font: layout.font, .foregroundColor: mark.ink])
+        context.restoreGState()
       case .shape:
         NSGraphicsContext.saveGraphicsState()
         defer { NSGraphicsContext.restoreGraphicsState() }

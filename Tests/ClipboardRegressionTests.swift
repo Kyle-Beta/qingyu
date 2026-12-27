@@ -19,14 +19,19 @@ enum ClipboardRegressionTests {
     let address = "https://example.invalid/" + String(repeating: "x", count: 250) + "?id=synthetic"
     var sent = [String]()
     state.quickAI = { item, _ in sent.append(CommandInput(item.payload).text!) }
-    for prefix in ["\u{200B}", "\u{200E}", "\u{2060}", "\u{200C}", " \t\u{200B}", "\u{E0100}"] {
-      let text = prefix + address
+    func checkConfirmation(_ text: String) {
       let card = copyText(text)
       precondition(card.kind == .link)
       state.requestQuickAI(card, task: "翻译")
       precondition(sent.isEmpty && state.pendingLinkItem?.id == card.id)
       precondition(CommandInput(state.pendingLinkItem!.payload).text!.utf8.elementsEqual(text.utf8))
       state.pendingLinkPrompt = nil
+    }
+    for prefix in ["\u{200B}", "\u{200E}", "\u{2060}", "\u{200C}", " \t\u{200B}", "\u{E0100}"] {
+      checkConfirmation(prefix + address)
+    }
+    for scheme in ["htt\tps", "ht\ntps", "ht\rtps"] {
+      checkConfirmation(scheme + "://example.invalid/path?id=synthetic")
     }
     let text = "htt\u{200D}ps://example.invalid/"
     let legacy = ClipItem(kind: .text, title: text, detail: "", searchable: text,

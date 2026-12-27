@@ -137,20 +137,26 @@ final class SortFolder: @unchecked Sendable {
     private final class Changes {
       private let queue = kqueue()
       private var handles = [Int32]()
-      init?(_ path: String, _ entries: [String: ino_t]) {
+      // A nil base denotes absolute directory paths. In this mode
+      // changes to the directory's children must invalidate the cache too.
+      init?(_ base: String?, _ entries: [String: ino_t]) {
         var limit = rlimit()
         guard queue >= 0, getrlimit(RLIMIT_NOFILE, &limit) == 0,
               entries.count <= min(1024, limit.rlim_cur / 4) else { return nil }
         var changes: [kevent] = []
+        var mask = UInt32(NOTE_DELETE | NOTE_RENAME | NOTE_REVOKE | NOTE_LINK)
+        if base == nil { mask |= UInt32(NOTE_WRITE | NOTE_ATTRIB) }
         for (name, inode) in entries {
-          let fd = open(path + "/" + name, O_EVTONLY | O_SYMLINK | O_CLOEXEC)
+          let path = base.map { $0 + "/" + name } ?? name
+          let fd = open(path, O_EVTONLY | O_SYMLINK | O_CLOEXEC)
           guard fd >= 0 else { return nil }
           handles.append(fd)
           var info = stat()
           guard fstat(fd, &info) == 0, info.st_ino == inode else { return nil }
+          if base == nil && info.st_mode & S_IFMT != S_IFDIR { return nil }
           changes.append(kevent(ident: UInt(fd), filter: Int16(EVFILT_VNODE),
                                 flags: UInt16(EV_ADD | EV_CLEAR),
-                                fflags: UInt32(NOTE_DELETE | NOTE_RENAME | NOTE_REVOKE | NOTE_LINK),
+                                fflags: mask,
                                 data: 0, udata: nil))
         }
         guard kevent(queue, changes, Int32(changes.count), nil, 0, nil) == 0 else { return nil }
@@ -166,6 +172,35 @@ final class SortFolder: @unchecked Sendable {
       }
     }
 
+    // Many sibling folders can otherwise require thousands of stat calls
+    // per move. A vnode watch follows the object across ancestor renames,
+    // so also verify the paths of the shared parents on every lookup.
+    private struct DirectoryWatch {
+      let events: Changes
+      var parents = [String: FileID]()
+
+      init?(_ folders: [String: Directory]) {
+        guard (32...1024).contains(folders.count) else { return nil }
+        for path in folders.keys {
+          let name = (path as NSString).lastPathComponent
+          guard path.hasPrefix("/"), name != ".", name != ".." else { return nil }
+          let parent = (path as NSString).deletingLastPathComponent
+          if parents[parent] == nil {
+            guard parents.count < folders.count / 4, let dir = Directory(parent) else { return nil }
+            parents[parent] = dir.identity
+          }
+        }
+        guard let queue = Changes(nil, folders.mapValues({ $0.identity.inode })) else { return nil }
+        events = queue
+      }
+
+      func unchanged() -> Bool {
+        parents.allSatisfy { Directory($0.key)?.identity == $0.value } && events.unchanged()
+      }
+    }
+
+    private var directoryWatch: DirectoryWatch?
+    private var triedDirectoryWatch = false
     private var canWatch = true
 
     private struct Directory {
@@ -247,6 +282,7 @@ final class SortFolder: @unchecked Sendable {
     }
 
     private func rebuild() {
+      directoryWatch = nil
       held.removeAll(keepingCapacity: true)
       watched.removeAll(keepingCapacity: true)
       canWatch = true
@@ -286,13 +322,23 @@ final class SortFolder: @unchecked Sendable {
     }
 
     fileprivate func referencesTarget(_ stamp: Stamp) -> Bool {
-      if !watched.isEmpty {
+      if let directoryWatch {
+        // An event is stronger evidence than a timestamp on volumes with
+        // coarse ctime. Rebuild once and use individual checks thereafter.
+        if !directoryWatch.unchanged() { rebuild() }
+      } else if !watched.isEmpty {
+        if !triedDirectoryWatch && watched.count >= 32 {
+          triedDirectoryWatch = true
+          directoryWatch = DirectoryWatch(watched)
+          if directoryWatch != nil { canWatch = false }
+        }
+        // Validate the original snapshots after registering the queue too.
         for parent in Array(watched.keys) where watched[parent]?.current(parent, canWatch: &canWatch) != true {
           rebuild()
           break
         }
-        if held.contains(FileID(device: stamp.device, inode: stamp.inode)) { return true }
       }
+      if held.contains(FileID(device: stamp.device, inode: stamp.inode)) { return true }
       return scan.contains { path in
         var info = stat()
         return stat(path, &info) == 0 && info.st_dev == stamp.device && info.st_ino == stamp.inode

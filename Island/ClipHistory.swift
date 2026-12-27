@@ -21,7 +21,10 @@ enum ClipPayload: Equatable, Codable {
     let first = text.utf8.drop(while: { $0 <= 32 }).startIndex
     var prefix = ""
     for scalar in text.unicodeScalars[first...] {
-      if scalar.properties.isDefaultIgnorableCodePoint { continue }
+      // Browsers also remove embedded ASCII tabs and line breaks in URLs.
+      if scalar.properties.isDefaultIgnorableCodePoint || scalar == "\t" || scalar == "\n" || scalar == "\r" {
+        continue
+      }
       if prefix.isEmpty && (scalar.properties.isWhitespace || scalar.value <= 32) { continue }
       guard scalar.isASCII else { break }
       prefix.unicodeScalars.append(scalar)
@@ -202,8 +205,10 @@ enum ClipPayload: Equatable, Codable {
           } else if symbol == 39, i + 1 < bytes.count, let hex = hexByte(bytes[i], bytes[i + 1]) {
             emit(hex)
             i += 2
-          } else if symbol == 123 || symbol == 125 || symbol == 92 || symbol == 126 {
-            emit(symbol == 126 ? 32 : symbol)  // \~ is a nonbreaking space.
+          } else if symbol == 123 || symbol == 125 || symbol == 92 {
+            emit(symbol)
+          } else if symbol == 126 || symbol == 95 {  // Nonbreaking space or hyphen.
+            emit(32)
           } else if skip > 0 { skip -= 1 }
           continue
         }
@@ -219,6 +224,8 @@ enum ClipPayload: Equatable, Codable {
         }
         if i < bytes.count && bytes[i] == 32 { i += 1 }
         if skip > 0 { skip -= 1; continue }
+        // Single-letter styling controls (e.g. bold and italic) are common.
+        if control.count == 1 && control.first != 117 { continue }
         if control.elementsEqual("uc".utf8) {
           fallback = negative ? 1 : value
         } else if control.elementsEqual("u".utf8) {
@@ -226,8 +233,12 @@ enum ClipPayload: Equatable, Codable {
           skip = fallback
         } else if control.elementsEqual("par".utf8) || control.elementsEqual("line".utf8)
           || control.elementsEqual("tab".utf8) || control.elementsEqual("emspace".utf8)
-          || control.elementsEqual("enspace".utf8) || control.elementsEqual("qmspace".utf8)
+          || control.elementsEqual("enspace".utf8)
           || control.elementsEqual("cell".utf8) || control.elementsEqual("row".utf8)
+          || control.elementsEqual("page".utf8) || control.elementsEqual("bullet".utf8)
+          || control.elementsEqual("emdash".utf8) || control.elementsEqual("endash".utf8)
+          || control.elementsEqual("ldblquote".utf8) || control.elementsEqual("rdblquote".utf8)
+          || control.elementsEqual("lquote".utf8) || control.elementsEqual("rquote".utf8)
         {
           text.append(32)
         }
@@ -242,16 +253,86 @@ enum ClipPayload: Equatable, Codable {
   // Join inline runs and comments, but preserve block and whitespace boundaries.
   private static let blocks: Set<String> = [
     "address", "article", "aside", "blockquote", "br", "dd", "div", "dl", "dt", "fieldset",
-    "footer", "form", "h1", "h2", "h3", "h4", "h5", "h6", "header", "hr", "li", "main",
-    "nav", "ol", "p", "pre", "section", "table", "td", "th", "tr", "ul",
+    "details", "figure", "figcaption", "footer", "form", "h1", "h2", "h3", "h4", "h5", "h6",
+    "header", "hr", "li", "main", "nav", "ol", "p", "pre", "section", "summary", "table",
+    "td", "th", "tr", "ul",
+  ]
+  private static let voidElements: Set<String> = [
+    "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta",
+    "param", "source", "track", "wbr",
   ]
   private static let urlAttributes: Set<String> = [
     "href", "src", "action", "formaction", "cite", "poster", "data", "xlink:href",
   ]
 
+  // Read only simple inline display declarations. Do not render a document,
+  // follow URLs or copy large style attributes. Later declarations of equal
+  // priority win, including a visible display overriding an earlier "none".
+  private static func hidesInlineContent(_ style: UnsafeBufferPointer<UInt8>) -> Bool {
+    guard style.count >= 12, find(110, in: style) != nil || find(78, in: style) != nil else { return false }
+    var i = 0
+    func comment() -> Bool {
+      guard i + 1 < style.count, style[i] == 47, style[i + 1] == 42 else { return false }
+      i += 2
+      while i + 1 < style.count && !(style[i] == 42 && style[i + 1] == 47) { i += 1 }
+      i = min(i + 2, style.count)
+      return true
+    }
+    func token() -> String {
+      while i < style.count {
+        if style[i] == 32 || (9...13).contains(style[i]) { i += 1 }
+        else if !comment() { break }
+      }
+      guard i < style.count, style[i] != 59 else { return "" }
+      let start = i
+      if style[i] == 58 || style[i] == 33 { i += 1 }
+      else {
+        while i < style.count && (style[i] == 45 || (97...122).contains(style[i] | 32)) { i += 1 }
+      }
+      guard i > start, i - start <= 24 else { return "?" }
+      return String(decoding: style[start..<i], as: UTF8.self).lowercased()
+    }
+    var hidden = false, important = false
+    while i < style.count {
+      if token() == "display", token() == ":" {
+        let value = token()
+        let priority = token()
+        let forced = priority == "!" && token() == "important" && token().isEmpty
+        if forced || (!important && priority.isEmpty) {
+          switch value {
+          case "none", "inline", "block", "inline-block", "flex", "inline-flex", "grid", "inline-grid",
+               "contents", "table", "table-cell", "inline-table", "list-item", "flow-root", "inherit",
+               "initial", "revert", "unset":
+            hidden = value == "none"
+            important = forced
+          default: break
+          }
+        }
+      }
+      // Semicolons in quoted strings, comments or function arguments are data.
+      var quote: UInt8?, depth = 0
+      while i < style.count {
+        if quote == nil && comment() { continue }
+        let b = style[i]
+        i += 1
+        if b == 92 { if i < style.count { i += 1 } }
+        else if quote != nil { if b == quote { quote = nil } }
+        else if b == 34 || b == 39 { quote = b }
+        else if b == 40 { depth += 1 }
+        else if b == 41 && depth > 0 { depth -= 1 }
+        else if b == 59 && depth == 0 { break }
+      }
+    }
+    return hidden
+  }
+
   private static func projectedHTMLHasKey(_ bytes: UnsafeBufferPointer<UInt8>) -> Bool {
     func whitespace(_ c: UInt8) -> Bool { c == 32 || (9...13).contains(c) }
     var text = [UInt8]()
+    // Preserve the original projection for screening hidden content too.
+    // Lazily build the visible projection only for complete hidden subtrees.
+    var visible = [UInt8]()
+    var hiddenTag = "", depth = 0, startHidden = 0, resume = 0
     var i = 0
     func name() -> String {
       let start = i
@@ -271,15 +352,27 @@ enum ClipPayload: Equatable, Codable {
         }
         continue
       }
-      if i < bytes.count && bytes[i] == 47 { i += 1 }
+      let closing = i < bytes.count && bytes[i] == 47
+      if closing { i += 1 }
       guard i < bytes.count, (65...90).contains(bytes[i]) || (97...122).contains(bytes[i]) else {
         text.append(60)
         continue
       }
-      if blocks.contains(name()) { text.append(32) }
+      // Of the one-letter tags only <p> is a block. Skip allocating a
+      // name for simple tags when no hidden ancestor needs to match it.
+      if depth == 0 && i + 1 < bytes.count && bytes[i + 1] == 62 {
+        if bytes[i] == 80 || bytes[i] == 112 { text.append(32) }
+        i += 2
+        continue
+      }
+      let element = name()
+      let position = text.count
+      if blocks.contains(element) { text.append(32) }
+      var hidden = element == "script" || element == "style" || element == "template"
       while i < bytes.count && bytes[i] != 62 {
         if whitespace(bytes[i]) || bytes[i] == 47 { i += 1; continue }
         let attribute = name()
+        if attribute == "hidden" { hidden = true }
         while i < bytes.count && whitespace(bytes[i]) { i += 1 }
         guard i < bytes.count, bytes[i] == 61 else { continue }
         i += 1
@@ -290,7 +383,9 @@ enum ClipPayload: Equatable, Codable {
         let start = i
         if let quote { i = find(quote, in: bytes, from: i) ?? bytes.count }
         else { while i < bytes.count && !whitespace(bytes[i]) && bytes[i] != 62 { i += 1 } }
-        if i - start >= 23 && urlAttributes.contains(attribute) {
+        if !hidden && depth == 0 && attribute == "style" {
+          hidden = hidesInlineContent(UnsafeBufferPointer(rebasing: bytes[start..<i]))
+        } else if i - start >= 23 && urlAttributes.contains(attribute) {
           let raw = UnsafeBufferPointer(rebasing: bytes[start..<i])
           // Only URL attributes strip tabs/newlines after entity expansion.
           if let decoded = decode(raw, marker: 38) {
@@ -300,15 +395,30 @@ enum ClipPayload: Equatable, Codable {
         if quote != nil && i < bytes.count { i += 1 }
       }
       if i < bytes.count { i += 1 }
+      if depth > 0 && element == hiddenTag {
+        depth += closing ? -1 : 1
+        if depth == 0 {
+          visible.append(contentsOf: text[resume..<startHidden])
+          resume = text.count
+        }
+      } else if depth == 0 && hidden && !closing && !element.isEmpty && !voidElements.contains(element) {
+        hiddenTag = element
+        depth = 1
+        startHidden = position
+      }
     }
     guard i > 0 else { return false }
     text.append(contentsOf: bytes[i...])
-    return text.withUnsafeBufferPointer { visible in
-      if let decoded = decode(visible, marker: 38) {
+    func matches(_ content: UnsafeBufferPointer<UInt8>) -> Bool {
+      if let decoded = decode(content, marker: 38) {
         return decoded.withUnsafeBufferPointer { containsKey($0) }
       }
-      return containsKey(visible)
+      return containsKey(content)
     }
+    if text.withUnsafeBufferPointer(matches) { return true }
+    guard resume != 0 else { return false }
+    visible.append(contentsOf: text[resume...])
+    return visible.withUnsafeBufferPointer(matches)
   }
 
   private static func urlHasKey(_ bytes: UnsafeBufferPointer<UInt8>) -> Bool {
@@ -316,6 +426,25 @@ enum ClipPayload: Equatable, Codable {
     else { return false }
     return bytes.filter { $0 != 9 && $0 != 10 && $0 != 13 }
       .withUnsafeBufferPointer { containsKey($0) }
+  }
+
+  // Avoid parsing every tag of a large copy for a word such as "mask-free".
+  // Use only when no entity, percent or RTF character escape can supply a
+  // prefix byte. Keep possible formatting and URL whitespace splits.
+  private static func possiblePrefix(_ bytes: UnsafeBufferPointer<UInt8>, rtf: Bool) -> Bool {
+    func split(_ b: UInt8) -> Bool {
+      if b == 10 || b == 13 { return true }
+      return rtf ? (b == 92 || b == 123 || b == 125) : (b == 60 || b == 9)
+    }
+    for i in 0...(bytes.count - 23) where bytes[i] == 115 {
+      if i > 0 {
+        let prev = bytes[i - 1]
+        if (65...90).contains(prev) || (97...122).contains(prev) { continue }
+      }
+      if split(bytes[i + 1]) { return true }
+      if bytes[i + 1] == 107, bytes[i + 2] == 45 || split(bytes[i + 2]) { return true }
+    }
+    return false
   }
 
   private static func containsKey(_ bytes: UnsafeBufferPointer<UInt8>, format: String? = nil) -> Bool {
@@ -330,7 +459,7 @@ enum ClipPayload: Equatable, Codable {
       let escaped = find(37, in: bytes) != nil || find(38, in: bytes) != nil
         || (rtf && (find(39, in: bytes) != nil || find(117, in: bytes) != nil))
       if !escaped && (find(45, in: bytes) == nil || find(115, in: bytes) == nil
-                      || find(107, in: bytes) == nil) { return false }
+                      || find(107, in: bytes) == nil || !possiblePrefix(bytes, rtf: rtf)) { return false }
     }
     if literalKey(bytes) { return true }
     if format != nil {

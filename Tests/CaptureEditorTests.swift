@@ -131,7 +131,70 @@ struct CaptureEditorTests {
     let visible = try! CaptureLine.read(image.makeImage()!, excluding: restored)
     precondition(visible.map { $0.text.lowercased() } == ["public notice", "public notice", "bottom"],
                  "A saved mask at the seam must remove the line from both overlapping strips")
+    // A thin mask catches the taller of two slightly offset observations.
+    // Keep an identical label in the next row and in a different column.
+    let masked = CGRect(x: 0.049, y: 0.499, width: 0.26, height: 0.004)
+    let duplicate = CGRect(x: 0.05, y: 0.5, width: 0.25, height: 0.003)
+    let neighbors = [duplicate.offsetBy(dx: 0, dy: 0.004), duplicate.offsetBy(dx: 0.4, dy: 0)]
+    let candidates = ([duplicate] + neighbors).map { CaptureLine(text: "Notice", box: $0) }
+    let filtered = CaptureLine.excludingDuplicates(candidates, of: [masked], height: 18_000)
+    precondition(filtered.map { $0.box } == neighbors, "A shifted seam copy must stay redacted")
+    // A screen-sized preview must never replace the full image or its exclusions.
+    let canvas = CaptureCanvas(frame: CGRect(x: 0, y: 0, width: 800, height: 600))
+    let original = NSImage(cgImage: image.makeImage()!, size: frame.size)
+    restored.attach(to: original)
+    canvas.installLong(original)
+    var exported = false
+    canvas.complete = { result in
+      guard case .finish(let output, _) = result else { preconditionFailure() }
+      precondition(output === original && CaptureRedactions.of(output).savedBoxes == saved)
+      exported = true
+    }
+    canvas.keyDown(with: NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [.command],
+      timestamp: 1, windowNumber: 0, context: nil, characters: "\r", charactersIgnoringModifiers: "\r",
+      isARepeat: false, keyCode: 36)!)
+    precondition(exported, "Exporting a long preview must preserve the original")
     print("PASS · long OCR preserves order, seam ownership, repeated labels and original mask coordinates")
+  }
+
+  @MainActor private static func checkTranslationBounds() {
+    let frame = CGRect(x: 0, y: 0, width: 800, height: 600)
+    let panel = TestPanel(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel],
+                          backing: .buffered, defer: false)
+    let context = CGContext(data: nil, width: 800, height: 600, bitsPerComponent: 8, bytesPerRow: 0,
+      space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+    context.setFillColor(gray: 1, alpha: 1)
+    context.fill(frame)
+    let image = NSImage(cgImage: context.makeImage()!, size: frame.size)
+    let line = CaptureLine(text: "Notice", box: CGRect(x: 0.2, y: 0.4, width: 0.09, height: 0.03))
+    let value = String(repeating: "i", count: 30)
+    precondition(CaptureCanvas.translationsFit([line], [value], pixels: frame.size))
+    for zoom in [1.0, 0.1] {
+      let canvas = CaptureCanvas(frame: frame)
+      panel.contentView = canvas
+      canvas.editPin(image, in: CGRect(x: 0, y: 0, width: 800 * zoom, height: 600 * zoom))
+      canvas.applyTranslations([line], [value])
+      var exported = false
+      canvas.complete = { result in
+        guard case .finish(let final, .pin) = result,
+          let bitmap = final.representations.first as? NSBitmapImageRep else { preconditionFailure() }
+        let end = Int((line.box.maxX * CGFloat(bitmap.pixelsWide)).rounded())
+        var rightmost = 0
+        for y in (bitmap.pixelsHigh * 55 / 100)..<(bitmap.pixelsHigh * 62 / 100) {
+          for x in (end - 12)..<(end + 42)
+          where bitmap.colorAt(x: x, y: y)!.usingColorSpace(.sRGB)!.redComponent < 0.95 {
+            rightmost = max(x, rightmost)
+          }
+        }
+        precondition(rightmost > 0 && rightmost < end, "Translated text must stay inside its OCR box")
+        exported = true
+      }
+      canvas.keyDown(with: NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 1,
+        windowNumber: panel.windowNumber, context: nil, characters: "\r", charactersIgnoringModifiers: "\r",
+        isARepeat: false, keyCode: 36)!)
+      precondition(exported)
+    }
+    print("PASS · translation stays in the OCR box at full and reduced preview scales")
   }
 
   @MainActor private static func checkRedactions() {
@@ -449,8 +512,13 @@ struct CaptureEditorTests {
       let apply = button("应用到截图", in: dialog)
       translated.insertText("第一行\n第二行", replacementRange: NSRange(location: 0, length: 4))
       precondition(!apply.isEnabled, "Do not silently discard extra rows when applying")
+      for blank in ["\u{200C}", "\0", "\u{07}", "\u{1B}", "\u{81}", "\u{2800}",
+                    "\u{FFF9}", "\u{FFFA}", "\u{FFFB}", "\u{FFFC}"] {
+        translated.insertText(blank, replacementRange: NSRange(location: 0, length: translated.string.utf16.count))
+        precondition(!apply.isEnabled, "An invisible translation must not erase the original text")
+      }
       let overflow = String(repeating: "译文", count: 125)
-      translated.insertText(overflow, replacementRange: NSRange(location: 0, length: 7))
+      translated.insertText(overflow, replacementRange: NSRange(location: 0, length: translated.string.utf16.count))
       apply.performClick(nil)
       precondition(CaptureOCRView.current(in: canvas) === dialog && dialog.translatedText == overflow)
       precondition(dialog.subviews.compactMap { $0 as? NSTextField }.contains { $0.stringValue.contains("译文过长") })
@@ -540,6 +608,7 @@ struct CaptureEditorTests {
     _ = NSApplication.shared
     checkRedactions()
     checkLongOCR()
+    checkTranslationBounds()
     let bounds = CGRect(x: 0, y: 0, width: 1000, height: 560)
     let panel = TestPanel(
       contentRect: bounds, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered,
@@ -1515,6 +1584,35 @@ struct CaptureEditorTests {
                    "sidebar and padding \(padding)")
     }
     print("PASS · retain padding beside a repainted sidebar")
+    // Sparse rows of text can be shorter than a scrollbar repaint.
+    for right in [false, true] {
+      for gap in [0, 4, 12] {
+        for lineHeight in [4, 8, 16] {
+          var page = ScrollMosaic()
+          page.refineEdges = true
+          for offset in [0, 53, 108] {
+            let view = bitmap(240)
+            view.setFillColor(gray: right ? 0.16 : 0.93, alpha: 1)
+            view.fill(CGRect(x: 0, y: 0, width: 160, height: 240))
+            view.setFillColor(gray: 1, alpha: 1)
+            view.fill(CGRect(x: right ? 0 : 40, y: 0, width: 120, height: 240))
+            view.setFillColor(gray: 0.2, alpha: 1)
+            view.fill(CGRect(x: right ? 136 : 12, y: 80 + offset, width: 12, height: 30))
+            for row in 0..<240 where (row + offset) % 25 < lineHeight {
+              let i = (row + offset) / 25
+              view.setFillColor(gray: CGFloat(i * 11 % 32) / 55, alpha: 1)
+              let width = 60 + i * 17 % 41
+              let left = right ? 120 - gap - width : 40 + gap
+              view.fill(CGRect(x: left, y: 239 - row, width: width, height: 1))
+            }
+            _ = page.append(view.makeImage()!)
+          }
+          precondition(right ? page.crop?.maxX == 120 : page.crop?.minX == 40)
+          precondition(page.height == 348 && page.width >= 100 + gap)
+        }
+      }
+    }
+    print("PASS · preserve sparse text and padding on both sides of a long screenshot")
     func numberedPage(_ offset: Int) -> CGImage {
       let view = bitmap(200)
       let frame = sourcePage.cropping(to: CGRect(x: 0, y: offset, width: 160, height: 200))!
