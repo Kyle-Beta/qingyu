@@ -2,10 +2,14 @@ import AppKit
 
 // Search only live app data. Keep OCR results tied to the lifetime of the source image.
 @MainActor final class UnifiedSearch {
-  private final class Recognition {
+  final class Recognition {
     let id = UUID().uuidString
     let text: String
-    init(_ text: String) { self.text = text }
+    let redactions: CaptureRedactions
+    init(_ text: String, redactions: CaptureRedactions) {
+      self.text = text
+      self.redactions = redactions
+    }
   }
   private let texts = NSMapTable<NSImage, Recognition>(
     keyOptions: [.weakMemory, .objectPointerPersonality], valueOptions: .strongMemory)
@@ -26,20 +30,37 @@ import AppKit
     return (start == body.startIndex ? "" : "…")
       + body[start...].prefix(88).split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
   }
-  private func recognize(_ image: NSImage) async -> Recognition? {
-    if let cached = texts.object(forKey: image) { return cached }
-    guard !Task.isCancelled, let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil)
-    else { return nil }
+  private func cachedRecognition(_ image: NSImage) -> Recognition? {
+    guard let cached = texts.object(forKey: image) else { return nil }
+    guard cached.redactions === CaptureRedactions.of(image) else {
+      texts.removeObject(forKey: image)
+      return nil
+    }
+    return cached
+  }
+
+  func recognize(
+    _ image: NSImage,
+    using read: @escaping @Sendable (CGImage, CaptureRedactions) throws -> [CaptureLine] = {
+      try CaptureLine.read($0, excluding: $1)
+    }
+  ) async -> Recognition? {
+    guard !Task.isCancelled else { return nil }
+    if let cached = cachedRecognition(image) { return cached }
+    guard let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return nil }
     let redactions = CaptureRedactions.of(image)
     let work = Task.detached(priority: .utility) {
-      guard !Task.isCancelled else { return "" }
-      return (try? CaptureLine.read(cg, excluding: redactions))?.map(\.text).joined(separator: "\n") ?? ""
+      try Task.checkCancellation()
+      return try read(cg, redactions).map(\.text).joined(separator: "\n")
     }
-    let value = await withTaskCancellationHandler(
-      operation: { await work.value }, onCancel: { work.cancel() })
-    guard !Task.isCancelled else { return nil }
-    if let cached = texts.object(forKey: image) { return cached }
-    let result = Recognition(value)
+    let outcome = await withTaskCancellationHandler(
+      operation: { await work.result }, onCancel: { work.cancel() })
+    guard !Task.isCancelled, CaptureRedactions.of(image) === redactions else { return nil }
+    if let cached = cachedRecognition(image) { return cached }
+    // An empty successful read is cacheable. A failed tile must be retried
+    // on the next search, without caching partial or unmasked text.
+    guard case .success(let value) = outcome else { return nil }
+    let result = Recognition(value, redactions: redactions)
     texts.setObject(result, forKey: image)
     return result
   }
@@ -202,7 +223,7 @@ import AppKit
     case .captures:
       let value = key == capture.textID.uuidString
         ? capture.text
-        : capture.recentImages.compactMap { texts.object(forKey: $0) }.first { $0.id == key }?.text
+        : capture.recentImages.compactMap { cachedRecognition($0) }.first { $0.id == key }?.text
       guard let value, !value.isEmpty else {
         palette.captureResultChanged()
         return

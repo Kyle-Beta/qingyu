@@ -101,6 +101,73 @@ struct CaptureEditorTests {
     print("PASS · file pins, mixed clipboard, replacement and restored pins preserve exclusions; malformed metadata blocks OCR")
   }
 
+  @MainActor private static func checkLongOCRPanel(_ image: CGImage, excluding masks: CaptureRedactions) {
+    let panel = TestPanel(contentRect: CGRect(x: 0, y: 0, width: 520, height: 520),
+      styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+    let host = panel.contentView!
+    let board = NSPasteboard.withUniqueName()
+    let oldProvider = CaptureOCRView.translationProvider
+    defer { CaptureOCRView.translationProvider = oldProvider; board.releaseGlobally() }
+    let overflow = String(repeating: "长", count: 32)
+    var calls = 0
+    CaptureOCRView.translationProvider = {
+      .init(name: "Local fixture") { texts, _ in
+        calls += 1
+        precondition(texts.map { $0.lowercased() } == ["public notice", "center", "public notice", "bottom"])
+        return ["🌊", "中文", overflow, "末行"]
+      }
+    }
+    func show() -> CaptureOCRView {
+      CaptureOCRView.present(in: host, selection: host.bounds, pixels: image, excluding: masks,
+                             copyBoard: board, translate: true) { _, _ in
+        preconditionFailure("Overflow must never apply")
+      }
+      let dialog = CaptureOCRView.current(in: host)!
+      dialog.layoutSubtreeIfNeeded()
+      return dialog
+    }
+    func snapshot(_ dialog: CaptureOCRView, _ name: String) {
+      guard CommandLine.arguments.contains("--preview") else { return }
+      dialog.layoutSubtreeIfNeeded()
+      let rep = dialog.bitmapImageRepForCachingDisplay(in: dialog.bounds)!
+      dialog.cacheDisplay(in: dialog.bounds, to: rep)
+      try! rep.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: ".build/\(name).png"))
+    }
+    let dismissed = show()
+    let buttons = dismissed.subviews.compactMap { $0 as? NSButton }
+    let cancel = buttons.first { $0.title == "取消识别" }!
+    let bar = dismissed.subviews.compactMap { $0 as? NSProgressIndicator }.first { !$0.isIndeterminate }!
+    precondition(!bar.isHidden && bar.maxValue == 4 && !cancel.isHidden)
+    precondition(dismissed.recognizedText.isEmpty && dismissed.isReading)
+    cancel.performClick(nil)
+    precondition(!dismissed.isReading && dismissed.superview == nil)
+    let dialog = show()
+    dialog.firstOverflow = { _, rows in rows.firstIndex(of: overflow) }
+    let deadline = Date(timeIntervalSinceNow: 15)
+    var snapshotted = false
+    while (dialog.isReading || dialog.isTranslating) && Date() < deadline {
+      if dialog.isReading {
+        precondition(dialog.recognizedText.isEmpty && calls == 0)
+        if !snapshotted && dialog.subviews.compactMap({ $0 as? NSProgressIndicator })
+          .contains(where: { !$0.isIndeterminate && $0.doubleValue > 0 }) {
+          snapshot(dialog, "OCRProgress")
+          snapshotted = true
+        }
+      }
+      RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01))
+    }
+    precondition(calls == 1 && !dialog.isReading && !dialog.isTranslating)
+    precondition(dismissed.recognizedText.isEmpty && dismissed.translatedText.isEmpty)
+    let apply = dialog.subviews.compactMap { $0 as? NSButton }.first { $0.title == "应用到截图" }!
+    apply.performClick(nil)
+    let editor = panel.firstResponder as! NSTextView
+    precondition(editor.selectedRange() == NSRange(location: "🌊\n中文\n".utf16.count, length: overflow.utf16.count))
+    precondition(dialog.subviews.compactMap { $0 as? NSTextField }.contains { $0.stringValue.hasPrefix("第 3 行译文过长") })
+    snapshot(dialog, "TranslationOverflow")
+    dialog.dismiss()
+    print("PASS · segmented OCR progress, cancellation without partial results and Unicode overflow selection")
+  }
+
   @MainActor private static func checkLongOCR() {
     let w = 1440, h = 9000
     let image = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
@@ -120,7 +187,14 @@ struct CaptureEditorTests {
     }
     NSGraphicsContext.restoreGraphicsState()
     let mask = CGPath(rect: CGRect(x: 200, y: 6680, width: 10, height: 140), transform: nil)
-    let lines = try! CaptureLine.read(image.makeImage()!, excluding: .init(paths: [mask], in: frame))
+    let redactions = CaptureRedactions(paths: [mask], in: frame)
+    checkLongOCRPanel(image.makeImage()!, excluding: redactions)
+    var segments = [Int]()
+    let lines = try! CaptureLine.read(image.makeImage()!, excluding: redactions) { part, total in
+      precondition(total == 4)
+      segments.append(part)
+    }
+    precondition(segments == [1, 2, 3, 4])
     precondition(lines.map { $0.text.lowercased() } == ["public notice", "center", "public notice", "bottom"])
     for (line, y) in zip(lines, [8800.0, 4500.0, 2250.0, 150.0]) {
       precondition(abs(line.box.midY * CGFloat(h) - y) < 40)
@@ -144,6 +218,17 @@ struct CaptureEditorTests {
     let original = NSImage(cgImage: image.makeImage()!, size: frame.size)
     restored.attach(to: original)
     canvas.installLong(original)
+    precondition(canvas.longPreview == nil, "Installation must not wait for the reduced bitmap")
+    canvas.clearSelection()
+    RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.06))
+    precondition(canvas.longPreview == nil, "Closing the editor must discard the pending thumbnail")
+    canvas.installLong(original)
+    let deadline = Date(timeIntervalSinceNow: 3)
+    while canvas.longPreview == nil && Date() < deadline {
+      RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01))
+    }
+    guard let preview = canvas.longPreview else { preconditionFailure("Missing long preview") }
+    precondition(preview.representations.first!.pixelsHigh == 840)
     var exported = false
     canvas.complete = { result in
       guard case .finish(let output, _) = result else { preconditionFailure() }
@@ -169,6 +254,9 @@ struct CaptureEditorTests {
     let line = CaptureLine(text: "Notice", box: CGRect(x: 0.2, y: 0.4, width: 0.09, height: 0.03))
     let value = String(repeating: "i", count: 30)
     precondition(CaptureCanvas.translationsFit([line], [value], pixels: frame.size))
+    let narrower = CaptureLine(text: "Again", box: CGRect(x: 0.2, y: 0.5, width: 0.01, height: 0.03))
+    precondition(!CaptureCanvas.translationsFit([line, narrower], [value, value], pixels: frame.size),
+                 "A repeated translation must still fit its own box")
     for zoom in [1.0, 0.1] {
       let canvas = CaptureCanvas(frame: frame)
       panel.contentView = canvas
@@ -521,6 +609,7 @@ struct CaptureEditorTests {
       translated.insertText(overflow, replacementRange: NSRange(location: 0, length: translated.string.utf16.count))
       apply.performClick(nil)
       precondition(CaptureOCRView.current(in: canvas) === dialog && dialog.translatedText == overflow)
+      precondition(translated.selectedRange() == NSRange(location: 0, length: overflow.utf16.count))
       precondition(dialog.subviews.compactMap { $0 as? NSTextField }.contains { $0.stringValue.contains("译文过长") })
       translated.insertText("公告", replacementRange: NSRange(location: 0, length: overflow.utf16.count))
       precondition(apply.isEnabled)
@@ -644,6 +733,10 @@ struct CaptureEditorTests {
     let dark = CaptureCanvas.translationBackground(probe,box:CGRect(x:0.22,y:0.4,width:0.08,height:0.15))
     let light = CaptureCanvas.translationBackground(probe,box:CGRect(x:0.65,y:0.4,width:0.08,height:0.15))
     precondition(dark.redComponent < 0.05 && light.redComponent > 0.95)
+    // The fallback is also used by the brightness calculation, which requires RGB.
+    let fallback = CaptureCanvas.translationBackground(probe, box: CGRect(x: 2, y: 0.2, width: 0.5, height: 0.5))
+    precondition(fallback.redComponent == 1 && fallback.greenComponent == 1 && fallback.blueComponent == 1)
+    print("PASS · out-of-image translation sampling uses an RGB fallback")
     func mouse(_ type: NSEvent.EventType, _ x: Int, _ y: Int) {
       let e = NSEvent.mouseEvent(
         with: type, location: CGPoint(x: x, y: y), modifierFlags: [], timestamp: 1,
@@ -1494,6 +1587,38 @@ struct CaptureEditorTests {
     restored.draw(stitched.render()!,in:CGRect(x:0,y:0,width:160,height:680))
     precondition(memcmp(restored.data!,page.data!,680*640)==0)
     print("PASS · scroll stitched, duplicate suppression and exact pixel comparison")
+    do {
+      let cancelled = ScrollSession()
+      var cancellations = 0
+      cancelled.done = { image in
+        precondition(image == nil)
+        cancellations += 1
+      }
+      cancelled.complete(stitched)
+      cancelled.cancel()
+      let escaped = ScrollSession()
+      var didExit = false
+      escaped.done = { _ in preconditionFailure("Escape must discard the pending render") }
+      escaped.onEscape = { didExit = true }
+      escaped.complete(stitched)
+      escaped.handleEscape()
+      precondition(didExit && escaped.done == nil)
+      let session = ScrollSession()
+      var ready: NSImage?
+      session.done = { ready = $0 }
+      session.complete(stitched)
+      precondition(ready == nil, "Composition must not run inline on the main thread")
+      let deadline = Date(timeIntervalSinceNow: 3)
+      while ready == nil && Date() < deadline {
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01))
+      }
+      precondition(cancellations == 1 && ready?.size == CGSize(width: 160, height: 680))
+      let check = bitmap(680)
+      check.draw(ready!.cgImage(forProposedRect: nil, context: nil, hints: nil)!,
+                 in: CGRect(x: 0, y: 0, width: 160, height: 680))
+      precondition(memcmp(check.data!, page.data!, 680 * 640) == 0)
+    }
+    print("PASS · background composition preserves pixels and discards cancelled sessions")
     // Sticky controls should only appear once, even after fast scrolling.
     func fixedFrame(_ offset: Int) -> CGImage {
       let view = bitmap(240)

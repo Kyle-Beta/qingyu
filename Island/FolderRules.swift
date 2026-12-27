@@ -137,23 +137,27 @@ final class SortFolder: @unchecked Sendable {
     private final class Changes {
       private let queue = kqueue()
       private var handles = [Int32]()
+      private var names = [UInt: String]()
       // A nil base denotes absolute directory paths. In this mode
       // changes to the directory's children must invalidate the cache too.
-      init?(_ base: String?, _ entries: [String: ino_t]) {
+      init?(_ base: String?, _ entries: [String: FileID]) {
         var limit = rlimit()
         guard queue >= 0, getrlimit(RLIMIT_NOFILE, &limit) == 0,
-              entries.count <= min(1024, limit.rlim_cur / 4) else { return nil }
+              entries.count <= min(base == nil ? 4096 : 1024, limit.rlim_cur / 4) else { return nil }
         var changes: [kevent] = []
         var mask = UInt32(NOTE_DELETE | NOTE_RENAME | NOTE_REVOKE | NOTE_LINK)
         if base == nil { mask |= UInt32(NOTE_WRITE | NOTE_ATTRIB) }
-        for (name, inode) in entries {
+        for (name, id) in entries {
           let path = base.map { $0 + "/" + name } ?? name
           let fd = open(path, O_EVTONLY | O_SYMLINK | O_CLOEXEC)
           guard fd >= 0 else { return nil }
           handles.append(fd)
           var info = stat()
-          guard fstat(fd, &info) == 0, info.st_ino == inode else { return nil }
-          if base == nil && info.st_mode & S_IFMT != S_IFDIR { return nil }
+          guard fstat(fd, &info) == 0, info.st_dev == id.device, info.st_ino == id.inode else { return nil }
+          if base == nil {
+            guard info.st_mode & S_IFMT == S_IFDIR else { return nil }
+            names[UInt(fd)] = path
+          }
           changes.append(kevent(ident: UInt(fd), filter: Int16(EVFILT_VNODE),
                                 flags: UInt16(EV_ADD | EV_CLEAR),
                                 fflags: mask,
@@ -166,36 +170,68 @@ final class SortFolder: @unchecked Sendable {
         var timeout = timespec()
         return kevent(queue, nil, 0, &event, 1, &timeout) == 0
       }
+      // Drain only the affected directories. A structural change, queue
+      // error or unbounded stream of writes requires a fresh snapshot.
+      func changedDirectories() -> Set<String>? {
+        var result = Set<String>()
+        var timeout = timespec()
+        var event = kevent()
+        for _ in 0..<256 {
+          let count = kevent(queue, nil, 0, &event, 1, &timeout)
+          if count == 0 { return result }
+          guard count == 1, event.flags & UInt16(EV_ERROR | EV_EOF) == 0,
+            event.fflags & UInt32(NOTE_DELETE | NOTE_RENAME | NOTE_REVOKE) == 0,
+            let path = names[event.ident] else { return nil }
+          result.insert(path)
+        }
+        return nil
+      }
       deinit {
         if queue >= 0 { close(queue) }
         for fd in handles { close(fd) }
       }
     }
 
-    // Many sibling folders can otherwise require thousands of stat calls
-    // per move. A vnode watch follows the object across ancestor renames,
-    // so also verify the paths of the shared parents on every lookup.
+    // A vnode watch follows an object across renames. Cover intermediate
+    // directories until only a few shared roots require fresh stat checks.
     private struct DirectoryWatch {
       let events: Changes
-      var parents = [String: FileID]()
+      let roots: [String: FileID]
 
       init?(_ folders: [String: Directory]) {
-        guard (32...1024).contains(folders.count) else { return nil }
-        for path in folders.keys {
-          let name = (path as NSString).lastPathComponent
-          guard path.hasPrefix("/"), name != ".", name != ".." else { return nil }
-          let parent = (path as NSString).deletingLastPathComponent
-          if parents[parent] == nil {
-            guard parents.count < folders.count / 4, let dir = Directory(parent) else { return nil }
-            parents[parent] = dir.identity
+        guard (32...4096).contains(folders.count) else { return nil }
+        var monitored = folders.mapValues(\.identity)
+        var level = Array(folders.keys)
+        while true {
+          var parents = [String: FileID]()
+          for path in level {
+            let name = (path as NSString).lastPathComponent
+            guard path.hasPrefix("/"), name != ".", name != ".." else { return nil }
+            let parent = (path as NSString).deletingLastPathComponent
+            if monitored[parent] == nil && parents[parent] == nil {
+              guard let dir = Directory(parent) else { return nil }
+              parents[parent] = dir.identity
+            }
           }
+          if parents.count <= 8 {
+            roots = parents
+            break
+          }
+          guard monitored.count + parents.count <= 4096 else { return nil }
+          monitored.merge(parents) { current, _ in current }
+          level = Array(parents.keys)
         }
-        guard let queue = Changes(nil, folders.mapValues({ $0.identity.inode })) else { return nil }
+        guard let queue = Changes(nil, monitored) else { return nil }
+        // Close the gap between opening an ancestor and registering its watch.
+        for (path, id) in monitored where folders[path] == nil {
+          guard Directory(path)?.identity == id else { return nil }
+        }
         events = queue
       }
 
-      func unchanged() -> Bool {
-        parents.allSatisfy { Directory($0.key)?.identity == $0.value } && events.unchanged()
+      func changed() -> Set<String>? {
+        guard roots.allSatisfy({ Directory($0.key)?.identity == $0.value }) else { return nil }
+        return events.changedDirectories()
       }
     }
 
@@ -220,15 +256,15 @@ final class SortFolder: @unchecked Sendable {
 
       // Moving a sibling also touches the directory. On a busy folder a
       // single listing avoids a separate filesystem lookup for every path.
-      mutating func current(_ path: String, canWatch: inout Bool) -> Bool {
+      mutating func current(_ path: String, canWatch: inout Bool, force: Bool = false) -> Bool {
         guard let now = Directory(path), now.identity == identity else { return false }
         if let events { return events.unchanged() }
-        if changed.tv_sec == now.changed.tv_sec && changed.tv_nsec == now.changed.tv_nsec { return true }
+        if !force, changed.tv_sec == now.changed.tv_sec, changed.tv_nsec == now.changed.tv_nsec { return true }
         if changedOnce && canWatch && missing.isEmpty && entries.count >= 32 {
           // Only watch one frequently changing directory. A failure or low
           // descriptor limit falls back to the same bounded directory check.
           canWatch = false
-          events = Changes(path, entries)
+          events = Changes(path, entries.mapValues { FileID(device: identity.device, inode: $0) })
         }
         // Check again after registration so no replacement can fall into
         // the gap between reading the directory and starting observation.
@@ -283,6 +319,7 @@ final class SortFolder: @unchecked Sendable {
 
     private func rebuild() {
       directoryWatch = nil
+      triedDirectoryWatch = false
       held.removeAll(keepingCapacity: true)
       watched.removeAll(keepingCapacity: true)
       canWatch = true
@@ -323,9 +360,16 @@ final class SortFolder: @unchecked Sendable {
 
     fileprivate func referencesTarget(_ stamp: Stamp) -> Bool {
       if let directoryWatch {
-        // An event is stronger evidence than a timestamp on volumes with
-        // coarse ctime. Rebuild once and use individual checks thereafter.
-        if !directoryWatch.unchanged() { rebuild() }
+        // Check changed entries even on volumes with coarse timestamps.
+        // Intermediate ancestors only need structural event monitoring.
+        if let changed = directoryWatch.changed() {
+          for path in changed where watched[path] != nil {
+            if watched[path]?.current(path, canWatch: &canWatch, force: true) != true {
+              rebuild()
+              break
+            }
+          }
+        } else { rebuild() }
       } else if !watched.isEmpty {
         if !triedDirectoryWatch && watched.count >= 32 {
           triedDirectoryWatch = true
@@ -333,9 +377,11 @@ final class SortFolder: @unchecked Sendable {
           if directoryWatch != nil { canWatch = false }
         }
         // Validate the original snapshots after registering the queue too.
-        for parent in Array(watched.keys) where watched[parent]?.current(parent, canWatch: &canWatch) != true {
-          rebuild()
-          break
+        for parent in Array(watched.keys) {
+          if watched[parent]?.current(parent, canWatch: &canWatch, force: directoryWatch != nil) != true {
+            rebuild()
+            break
+          }
         }
       }
       if held.contains(FileID(device: stamp.device, inode: stamp.inode)) { return true }

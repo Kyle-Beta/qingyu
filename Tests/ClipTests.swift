@@ -205,21 +205,132 @@ struct ClipTests {
       let body = String(repeating: "x", count: 3 * 1_048_576)
       let html = Data(("<html>&amp;" + body + "</html>").utf8)
       let rtf = Data((#"{\rtf1\ansi "# + body + "}").utf8)
-      let rich = NSPasteboardItem()
-      rich.setString("Large", forType: .string)
-      rich.setData(html, forType: .html)
-      rich.setData(rtf, forType: .rtf)
-      put([rich])
+      func putRich(source: String? = nil) {
+        let item = NSPasteboardItem()
+        item.setString("Large", forType: .string)
+        if let source { item.setString(source, forType: .init("org.nspasteboard.source")) }
+        item.setData(html, forType: .html)
+        item.setData(rtf, forType: .rtf)
+        put([item])
+      }
+      func settled() async throws {
+        for _ in 0..<500 where history.isScreening { try await Task.sleep(for: .milliseconds(10)) }
+        precondition(!history.isScreening)
+      }
+      putRich()
+      precondition(history.items.isEmpty && history.isScreening)
+      try await settled()
       precondition(history.items.first?.byteCount == html.count + rtf.count + 5)
+      let original = history.items[0]
+      precondition(history.stage(original, on: staging))
+      precondition(staging.data(forType: .html) == html && staging.data(forType: .rtf) == rtf)
+      history.togglePin(original.id)
+      putRich()
+      try await settled()
+      precondition(history.items.count == 1 && history.items[0].id == original.id && history.items[0].pinned)
+      history.togglePin(original.id)
       let hidden = NSPasteboardItem()
       hidden.setString("Hidden", forType: .string)
       let tail = "&percnt;73k-" + String(repeating: "A", count: 22)
       hidden.setData(Data(("<p>" + body + " " + tail + "</p>").utf8), forType: .html)
       put([hidden])
+      precondition(history.isScreening && history.items.count == 1)
+      try await settled()
+      precondition(history.items.map(\.title) == ["Large"])
       text("Next")
       precondition(history.items.map(\.title) == ["Next", "Large"])
       history.clear()
       print("PASS · large rich copies preserve both formats and reject an encoded key at the end")
+
+      // A producer can replace data on a live pasteboard without changing
+      // ownership. Even replacements of the same size must be screened.
+      let longText = String(body.prefix(300_000))
+      func pendingText() -> Int {
+        let generation = board.clearContents()
+        precondition(board.setString(longText, forType: .string))
+        history.poll()
+        precondition(history.isScreening)
+        return generation
+      }
+      let changed = pendingText()
+      precondition(board.setString("Current", forType: .string))
+      precondition(board.changeCount == changed)
+      try await settled()
+      precondition(history.items.map(\.title) == ["Current"])
+      history.clear()
+      let secret = "sk-" + String(repeating: "X", count: 24)
+      for type in [NSPasteboard.PasteboardType.html, .rtf, .URL, .string] {
+        let generation = pendingText()
+        let mutable = String(longText.dropLast(secret.utf8.count + 1)) + " " + secret
+        precondition(board.setString(mutable, forType: type))
+        precondition(board.changeCount == generation)
+        try await settled()
+        precondition(history.items.isEmpty)
+      }
+      for type in [NSPasteboard.PasteboardType.html, .rtf] {
+        let generation = board.clearContents()
+        precondition(board.setString("Preview", forType: .string))
+        precondition(board.setData(Data(longText.utf8), forType: type))
+        history.poll()
+        precondition(history.isScreening)
+        let mutable = String(longText.dropLast(secret.utf8.count + 1)) + " " + secret
+        precondition(board.setData(Data(mutable.utf8), forType: type))
+        precondition(board.changeCount == generation)
+        try await settled()
+        precondition(history.items.isEmpty)
+      }
+      print("PASS · same-generation text, URL and rich representations are rescreened before publication")
+
+      // A producer can append a privacy marker in the same transaction.
+      let markedGeneration = board.clearContents()
+      precondition(board.setString(String(body.prefix(180_000)), forType: .string))
+      history.poll()
+      precondition(history.isScreening)
+      precondition(board.setData(Data(), forType: .init("org.nspasteboard.ConcealedType")))
+      precondition(board.changeCount == markedGeneration)
+      try await settled()
+      precondition(history.items.isEmpty)
+      // The retry for an empty transaction must not lose the screening task.
+      let lateGeneration = board.clearContents()
+      history.poll()
+      precondition(board.setString("late", forType: .string))
+      precondition(board.setData(html, forType: .html))
+      precondition(board.changeCount == lateGeneration)
+      for _ in 0..<500 where history.items.isEmpty { try await Task.sleep(for: .milliseconds(10)) }
+      precondition(history.items.first?.byteCount == html.count + 4)
+      history.clear()
+      print("PASS · same-generation delayed rich copy and late privacy marker")
+
+      // Do not rely on the next polling tick to suppress a superseded copy.
+      putRich()
+      board.clearContents()
+      precondition(board.setString("unpolled", forType: .string))
+      try await settled()
+      precondition(history.items.isEmpty)
+      putRich()
+      history.clear()
+      putRich()
+      history.prepareForDisplay(recording: false, lifetime: 0)
+      putRich()
+      history.ignoreCurrent()
+      putRich(source: "example.work")
+      precondition(history.isScreening)
+      history.excludedApps = ["example.work"]
+      precondition(!history.isScreening)
+      putRich(source: "example.work")
+      precondition(!history.isScreening)
+      history.excludedApps = []
+      putRich()
+      text("newer")
+      precondition(!history.isScreening && history.items.map(\.title) == ["newer"])
+      // Finish a later async copy as a barrier, then verify old work did not publish.
+      text(String(repeating: "文", count: 70_000))
+      precondition(history.isScreening)
+      try await settled()
+      precondition(history.items.count == 2 && history.items.last?.title == "newer")
+      precondition(history.items[0].detail == "70000 个字符")
+      history.clear()
+      print("PASS · background screening discards superseded, cleared, paused and excluded copies")
     }
     let sample = "  你好\nnew line\t🙂  "
     let formatted = NSPasteboardItem()

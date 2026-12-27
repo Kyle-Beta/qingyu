@@ -574,7 +574,8 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
     needsDisplay = true
   }
   private var longCapture = false
-  private var longPreview: NSImage?
+  private(set) var longPreview: NSImage?
+  private var previewTask: Task<Void, Never>?
   private var inspector: NSScrollView?
   private var inspectButton: NSButton?
   @objc private func toggleInspection() {
@@ -616,6 +617,8 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
     inspectButton?.removeFromSuperview()
     inspectButton = nil
     longCapture = false
+    previewTask?.cancel()
+    previewTask = nil
     longPreview = nil
   }
   func installLong(_ image: NSImage) {
@@ -634,30 +637,39 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
     let w = image.size.width * factor
     let h = image.size.height * factor
     region = CGRect(x: bounds.midX - w / 2, y: bounds.midY - h / 2, width: w, height: h)
-    longPreview = reducedPreview(image, size: region.size)
+    preparePreview(image, size: region.size)
     refreshTips()
   }
 
   // Resample once in a bitmap context. Repeatedly drawing a very tall source
   // into the layer can block the main thread on color conversion and scaling.
   // Inspection, OCR, redactions and export always use the original replayImage.
-  private func reducedPreview(_ image: NSImage, size: CGSize) -> NSImage? {
-    guard size.width.isFinite, size.height.isFinite else { return nil }
+  private func preparePreview(_ image: NSImage, size: CGSize) {
+    guard size.width.isFinite, size.height.isFinite else { return }
     let scale = window?.backingScaleFactor ?? 2
     let width = Int(ceil(size.width * scale))
     let height = Int(ceil(size.height * scale))
     guard width > 0, height > 0,
       let source = image.cgImage(forProposedRect: nil, context: nil, hints: nil),
-      source.height >= height * 2, source.colorSpace?.model == .rgb,
-      let context = CGContext(
+      source.height >= height * 2, source.colorSpace?.model == .rgb else { return }
+    previewTask = Task { [weak self, weak image] in
+      let preview = await Self.scaledPreview(source, width: width, height: height)
+      guard !Task.isCancelled, let self, let image, self.replayImage === image else { return }
+      self.longPreview = preview.map { NSImage(cgImage: $0, size: size) }
+      self.previewTask = nil
+      self.needsDisplay = true
+    }
+  }
+
+  nonisolated private static func scaledPreview(_ source: CGImage, width: Int, height: Int) async -> CGImage? {
+    guard !Task.isCancelled, let context = CGContext(
         data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
         space: source.colorSpace ?? CGColorSpaceCreateDeviceRGB(),
         bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
     else { return nil }
     context.interpolationQuality = .high
     context.draw(source, in: CGRect(x: 0, y: 0, width: width, height: height))
-    guard let reduced = context.makeImage() else { return nil }
-    return NSImage(cgImage: reduced, size: size)
+    return context.makeImage()
   }
 
   private func recognizeSelection(translate: Bool) {
@@ -669,67 +681,125 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
       let pixels = crop.cgImage(forProposedRect: nil, context: nil, hints: nil)
     else { return }
     // The same frozen crop supplies both the OCR exclusions and the fill behind each line.
+    let palette = TranslationPalette()
     CaptureOCRView.present(in: self, selection: selection, pixels: pixels, excluding: .of(crop),
                            copyBoard: copyBoard, translate: translate) { [weak self] lines, values in
       guard let self, self.region == selection else { return }
       self.vertex = nil
       self.selected = nil
       self.tool = nil
-      self.applyTranslations(lines, values, image: pixels)
+      self.applyTranslations(lines, values, image: pixels, backgrounds: palette.colors)
       self.refreshTips()
     }
     let size = CGSize(width: pixels.width, height: pixels.height)
-    CaptureOCRView.current(in: self)?.canApply = { lines, values in
-      Self.translationsFit(lines, values, pixels: size)
+    CaptureOCRView.current(in: self)?.prepareApply = { lines in
+      palette.prepare(pixels, lines: lines)
+    }
+    CaptureOCRView.current(in: self)?.firstOverflow = { lines, values in
+      Self.firstOverflow(lines, values, pixels: size)
     }
   }
   // Measure at a fixed scale. A long capture may only be a few points wide
   // in the preview. Readability depends on exported pixels, not that zoom.
   // A different system-font size can use different glyph widths. Scale the
   // measured run as one unit so preview and export keep the same bounds.
-  private static func translationLayout(_ text: NSString, in size: CGSize)
+  private static let translationFont = NSFont.systemFont(ofSize: 16)
+  private static func translationLayout(_ measured: CGSize, in size: CGSize)
     -> (font: NSFont, height: CGFloat, scale: CGFloat)
   {
-    let font = NSFont.systemFont(ofSize: 16)
-    let measured = text.size(withAttributes: [.font: font])
+    let font = translationFont
     let scale = min(size.height * 0.8 / font.pointSize, size.width / max(1, measured.width),
                     size.height / max(1, measured.height))
     return (font, measured.height, scale)
   }
 
   static func translationsFit(_ lines: [CaptureLine], _ values: [String], pixels: CGSize) -> Bool {
-    guard lines.count == values.count else { return false }
-    return zip(lines, values).allSatisfy { line, value in
+    lines.count == values.count && firstOverflow(lines, values, pixels: pixels) == nil
+  }
+
+  private static func firstOverflow(_ lines: [CaptureLine], _ values: [String], pixels: CGSize) -> Int? {
+    // Repeated labels share glyph metrics, but each box has its own zoom.
+    // Keep these strings only for the duration of this validation.
+    var metrics: [NSString: CGSize] = [:]
+    for (index, pair) in zip(lines, values).enumerated() {
+      let (line, value) = pair
       let size = CGSize(width: line.box.width * pixels.width, height: line.box.height * pixels.height)
       // Tiny originals can keep their size, but never shrink any further.
       guard size.width > 0, size.height > 0, value.utf8.count <= 100_000,
-        CaptureOCRView.hasVisibleText(value) else { return false }
-      let layout = translationLayout(value as NSString, in: size)
-      return layout.scale * layout.font.pointSize >= min(10, size.height * 0.8)
+        CaptureOCRView.hasVisibleText(value) else { return index }
+      let text = value as NSString
+      let measured = metrics[text] ?? text.size(withAttributes: [.font: translationFont])
+      metrics[text] = measured
+      let layout = translationLayout(measured, in: size)
+      if layout.scale * layout.font.pointSize < min(10, size.height * 0.8) { return index }
+    }
+    return nil
+  }
+  // Both callbacks belong to one OCR dialog and its immutable crop. Closing
+  // the dialog releases the palette and cancels any remaining sampling.
+  @MainActor private final class TranslationPalette {
+    var colors: [NSColor]?
+    private var task: Task<Void, Never>?
+
+    func prepare(_ image: CGImage, lines: [CaptureLine]) {
+      guard task == nil else { return }
+      task = Task { [weak self] in
+        let colors = await Self.sample(image, lines: lines)
+        guard !Task.isCancelled else { return }
+        self?.colors = colors
+      }
+    }
+
+    deinit { task?.cancel() }
+
+    nonisolated private static func sample(_ image: CGImage, lines: [CaptureLine]) async -> [NSColor]? {
+      let sampler = BackgroundSampler()
+      var result = [NSColor]()
+      result.reserveCapacity(lines.count)
+      for line in lines {
+        guard !Task.isCancelled else { return nil }
+        result.append(sampler.color(image, box: line.box))
+      }
+      return result
     }
   }
-  // The median resists foreground glyphs and avoids sampling adjacent lines.
-  static func translationBackground(_ image: CGImage, box: CGRect) -> NSColor {
-    let width = CGFloat(image.width)
-    let height = CGFloat(image.height)
-    let area = CGRect(
-      x: box.minX * width, y: (1 - box.maxY) * height, width: box.width * width,
-      height: box.height * height
-    ).integral
-    guard let sample = image.cropping(to: area),
-      let context = CGContext(
-        data: nil, width: 31, height: 9, bitsPerComponent: 8, bytesPerRow: 124,
-        space: CGColorSpaceCreateDeviceRGB(),
-        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
-      let buffer = context.data?.assumingMemoryBound(to: UInt8.self)
-    else { return .white }
-    context.interpolationQuality = .none
-    context.draw(sample, in: CGRect(x: 0, y: 0, width: 31, height: 9))
-    func median(_ channel: Int) -> CGFloat {
-      let values = (0..<279).map { buffer[$0 * 4 + channel] }.sorted()
-      return CGFloat(values[139]) / 255
+
+  // Reuse a single bitmap per request. The median resists foreground glyphs;
+  // a histogram gives the same 140th sample without sorting every channel.
+  private struct BackgroundSampler {
+    let context = CGContext(
+      data: nil, width: 31, height: 9, bitsPerComponent: 8, bytesPerRow: 124,
+      space: CGColorSpaceCreateDeviceRGB(),
+      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+
+    func color(_ image: CGImage, box: CGRect) -> NSColor {
+      let width = CGFloat(image.width), height = CGFloat(image.height)
+      let area = CGRect(
+        x: box.minX * width, y: (1 - box.maxY) * height, width: box.width * width,
+        height: box.height * height
+      ).integral
+      guard let sample = image.cropping(to: area), let context,
+        let buffer = context.data?.assumingMemoryBound(to: UInt8.self)
+      else { return NSColor(srgbRed: 1, green: 1, blue: 1, alpha: 1) }
+      context.interpolationQuality = .none
+      context.setBlendMode(.copy)
+      context.draw(sample, in: CGRect(x: 0, y: 0, width: 31, height: 9))
+      func median(_ channel: Int) -> CGFloat {
+        var counts = [Int](repeating: 0, count: 256)
+        for i in 0..<279 { counts[Int(buffer[i * 4 + channel])] += 1 }
+        var cumulative = 0
+        for (value, count) in counts.enumerated() {
+          cumulative += count
+          if cumulative >= 140 { return CGFloat(value) / 255 }
+        }
+        return 1
+      }
+      return NSColor(srgbRed: median(0), green: median(1), blue: median(2), alpha: 1)
     }
-    return NSColor(srgbRed: median(0), green: median(1), blue: median(2), alpha: 1)
+  }
+
+  static func translationBackground(_ image: CGImage, box: CGRect) -> NSColor {
+    BackgroundSampler().color(image, box: box)
   }
   private func lineRect(_ line: CaptureLine) -> CGRect {
     let b = line.box
@@ -737,12 +807,16 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
       x: region.minX + b.minX * region.width, y: region.minY + b.minY * region.height,
       width: b.width * region.width, height: b.height * region.height)
   }
-  func applyTranslations(_ lines: [CaptureLine], _ values: [String], image: CGImage? = nil) {
+  func applyTranslations(_ lines: [CaptureLine], _ values: [String], image: CGImage? = nil,
+                         backgrounds: [NSColor]? = nil) {
     checkpoint()
-    for (line, value) in zip(lines, values) {
+    let backgrounds = backgrounds?.count == lines.count ? backgrounds : nil
+    let sampler = backgrounds == nil && image != nil ? BackgroundSampler() : nil
+    for (index, pair) in zip(lines, values).enumerated() {
+      let (line, value) = pair
       let rect = lineRect(line)
       let background =
-        image.flatMap { Self.translationBackground($0, box: line.box).usingColorSpace(.sRGB) }
+        backgrounds?[index] ?? image.flatMap { sampler?.color($0, box: line.box) }
         ?? NSColor(srgbRed: 1, green: 1, blue: 1, alpha: 1)
       let brightness =
         0.299 * background.redComponent + 0.587 * background.greenComponent + 0.114
@@ -1167,7 +1241,11 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
     }
     defer { drawStatus() }
     guard !region.isEmpty else { return }
-    (longPreview ?? replayImage)?.draw(in: region)
+    if previewTask != nil {
+      drawSymbol("hourglass", x: region.midX, y: region.midY, color: .secondaryLabelColor)
+    } else {
+      (longPreview ?? replayImage)?.draw(in: region)
+    }
     drawMarks()
     showHandles()
     drawSelection(region)
@@ -1333,7 +1411,8 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
         mark.translationFill.setFill()
         r.fill()
         let text = mark.text as NSString
-        let layout = Self.translationLayout(text, in: r.size)
+        let measured = text.size(withAttributes: [.font: Self.translationFont])
+        let layout = Self.translationLayout(measured, in: r.size)
         guard layout.scale > 0, let context = NSGraphicsContext.current?.cgContext else { continue }
         context.saveGState()
         context.clip(to: r)

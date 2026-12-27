@@ -95,7 +95,9 @@ final class Organizer: ObservableObject {
     source.setEventHandler { signal.yield(()) }
     source.setCancelHandler { withExtendedLifetime(folder) {} }
     source.activate()
+    var pendingWrites: Task<Void, Never>?
     defer {
+      pendingWrites?.cancel()
       source.cancel()
       signal.finish()
     }
@@ -103,8 +105,8 @@ final class Organizer: ObservableObject {
     try Task.checkCancellation()
     status = "监听中 · 仅处理此后新增的文件"
     for await _ in events {
+      pendingWrites?.cancel()
       var previous = [String: SortFolder.Move]()
-      var emptyChecks = [String: Int]()
       repeat {
         let (names, candidates) = try await Task.detached { [ignored, rules] in
           let names = try folder.names()
@@ -112,8 +114,9 @@ final class Organizer: ObservableObject {
         }.value
         try Task.checkCancellation()
         ignored.formIntersection(names)
-        let ready = candidates.filter { $0 == previous[$0.name] && $0.stamp.size > 0 }
-        previous = Dictionary(uniqueKeysWithValues: candidates.map { ($0.name, $0) })
+        let filled = candidates.filter { $0.stamp.size > 0 }
+        let ready = filled.filter { $0 == previous[$0.name] }
+        previous = Dictionary(uniqueKeysWithValues: filled.map { ($0.name, $0) })
         if !ready.isEmpty, !processing() {
           let result = await apply(Batch(folder: folder, moves: ready))
           try Task.checkCancellation()
@@ -124,14 +127,37 @@ final class Organizer: ObservableObject {
             if !result.moved.contains(move.name) { ignored.insert(move.name) }
           }
         }
-        // Writing into a new, initially empty file may not emit another directory event.
-        for move in candidates where move.stamp.size == 0 {
-          emptyChecks[move.name, default: 0] += 1
-          if emptyChecks[move.name, default: 0] >= 5 { previous[move.name] = nil }
+        if previous.isEmpty {
+          // Filling an existing file need not emit a directory event. Probe
+          // only new empty entries while idle, without keeping them open or
+          // rescanning the folder. A positive size restarts normal settling.
+          let empty = candidates.filter { $0.stamp.size == 0 }.map(\.name)
+          if !empty.isEmpty {
+            pendingWrites = Task(priority: .utility) { [settle] in
+              await Self.waitForContent(empty, folder: folder, settle: settle, signal: signal)
+            }
+          }
+          break
         }
-        if previous.isEmpty { break }
         try await Task.sleep(for: settle)
       } while !Task.isCancelled
+    }
+  }
+
+  private nonisolated static func waitForContent(
+    _ names: [String], folder: SortFolder, settle: Duration, signal: AsyncStream<Void>.Continuation
+  ) async {
+    var interval = settle
+    while !Task.isCancelled {
+      do { try await Task.sleep(for: interval) } catch { return }
+      for name in names {
+        guard !Task.isCancelled else { return }
+        if SortFolder.Stamp(folder.fd, name)?.size != 0 {
+          signal.yield(())
+          return
+        }
+      }
+      interval = min(interval * 2, settle * 4)
     }
   }
 

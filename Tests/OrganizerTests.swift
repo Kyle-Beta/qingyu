@@ -150,6 +150,17 @@ enum OrganizerTests {
     try await Task.sleep(for: .milliseconds(175))
     try Data([1, 2]).write(to: empty)
     try await waitFor("空文件填充后归档") { exists("文件/先创建后写入.pdf") }
+    // A writer can open an empty file well after the original five samples.
+    // No rename or additional directory event should be needed.
+    let delayed = file("延迟写入.pdf")
+    try Data().write(to: delayed)
+    try await Task.sleep(for: .milliseconds(950))
+    let stream = try FileHandle(forWritingTo: delayed)
+    try stream.write(contentsOf: Data([3, 4]))
+    try stream.close()
+    try await waitFor("延迟写入后归档") { exists("文件/延迟写入.pdf") }
+    precondition((try? Data(contentsOf: file("文件/延迟写入.pdf"))) == Data([3, 4]))
+    print("PASS · delayed in-place writes restart settling without another directory event")
     restored.processing = { true }
     try fm.moveItem(at: file("下载.pdf.crdownload"), to: file("下载.pdf"))
     try await Task.sleep(for: .milliseconds(400))

@@ -177,6 +177,34 @@ enum FolderRulesTests {
     }
     print("PASS · scattered shelf paths detect new links and parent replacement")
 
+    // Each shelf item has a different parent and grandparent. Check several
+    // simultaneous writes before replacing an intermediate watched directory.
+    let branches = try (0..<40).map { n in
+      let dir = root.appendingPathComponent("branch-\(n)/sub")
+      try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+      return dir
+    }
+    let paths = Set(branches.map { $0.appendingPathComponent("reference").path })
+    for replaceAncestor in [false, true] {
+      let index = SortFolder.Protection(paths)
+      precondition(!index.contains(candidate.stamp, at: "candidate"))
+      for (n, dir) in branches.enumerated() {
+        try Data([1]).write(to: dir.appendingPathComponent("noise-\(replaceAncestor)"))
+        if n % 5 == 4 { precondition(!index.contains(candidate.stamp, at: "candidate")) }
+      }
+      let dir = branches[3]
+      if replaceAncestor {
+        try fm.moveItem(at: dir.deletingLastPathComponent(), to: root.appendingPathComponent("old-branch"))
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+      }
+      let link = dir.appendingPathComponent("reference")
+      try fm.createSymbolicLink(at: link, withDestinationURL: file(candidate.name))
+      precondition(!folder.apply(candidate, undo: false, protection: index))
+      try fm.removeItem(at: link)
+      precondition(!index.contains(candidate.stamp, at: "candidate"))
+    }
+    print("PASS · busy nested shelf directories protect late links and ancestor replacements")
+
     // A stale preview must not modify either the old or the replacement folder.
     try write("原始.pdf")
     let stale = folder.plan(["原始.pdf"], rules: rules)
