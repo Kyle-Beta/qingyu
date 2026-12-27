@@ -468,12 +468,17 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
   var recent: [NSImage] = []
   private var replayIndex = -1
   private var replayImage: NSImage? { replayIndex >= 0 ? recent[replayIndex] : nil }
+  // The same in-memory raster can return via history or a pin, without the
+  // original long-capture UI. Never infer its provenance from size or a file.
+  private static let longRasters = NSHashTable<NSImage>(options: [.weakMemory, .objectPointerPersonality])
   private(set) var editingPin = false
   func editPin(_ image: NSImage, in rect: CGRect) {
+    clearSelection()
     editingPin = true
     recent = [image]
     replayIndex = 0
     region = rect
+    preparePreview(image, size: rect.size)
     refreshTips()
     needsDisplay = true
   }
@@ -631,6 +636,7 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
   }
   func installLong(_ image: NSImage) {
     clearSelection()
+    Self.longRasters.add(image)
     recent.insert(image, at: 0)
     replayIndex = 0
     longCapture = true
@@ -642,8 +648,9 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
     inspectButton = button
     let factor = min(
       1, (bounds.width - 60) / image.size.width, (bounds.height - 180) / image.size.height)
-    let w = image.size.width * factor
-    let h = image.size.height * factor
+    // Leave a hittable coordinate on both axes even on a 1× display.
+    let w = max(1, image.size.width * factor)
+    let h = max(1, image.size.height * factor)
     region = CGRect(x: bounds.midX - w / 2, y: bounds.midY - h / 2, width: w, height: h)
     preparePreview(image, size: region.size)
     refreshTips()
@@ -653,7 +660,7 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
   // into the layer can block the main thread on color conversion and scaling.
   // Inspection, OCR, redactions and export always use the original replayImage.
   private func preparePreview(_ image: NSImage, size: CGSize) {
-    guard size.width.isFinite, size.height.isFinite else { return }
+    guard Self.longRasters.contains(image), size.width.isFinite, size.height.isFinite else { return }
     let scale = window?.backingScaleFactor ?? 2
     let width = Int(ceil(size.width * scale))
     let height = Int(ceil(size.height * scale))
@@ -727,16 +734,32 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
     }
 
     func drawClipped(
-      _ source: CGImage, in frame: CGRect, blur: (rect: CGRect, blockSize: Int)?,
+      _ source: CGImage, size: CGSize, in frame: CGRect,
+      mosaic: (rect: CGRect, blockSize: Int, smooth: Bool)?,
       clip: Clip, onto surface: borrowing Mutex<CGContext>
-    ) throws -> Bool {
+    ) throws {
       try Task.checkCancellation()
       let image: CGImage, destination: CGRect
-      if let blur {
-        guard let filtered = CaptureCanvas.blur(source, in: frame, rect: blur.rect, blockSize: blur.blockSize)
-        else { return false }
-        image = filtered
-        destination = blur.rect
+      var interpolation = CGInterpolationQuality.default
+      if let mosaic {
+        destination = mosaic.rect
+        if mosaic.smooth,
+          let filtered = CaptureCanvas.blur(source, in: frame, rect: destination, blockSize: mosaic.blockSize) {
+          image = filtered
+        } else {
+          // Downsampling the original and enlarging the tiles can each
+          // stall a frame. Keep both off-main, including the CI fallback.
+          // Only immutable pixels cross actors. All AppKit objects used
+          // here are private to this synchronous offscreen operation.
+          image = try autoreleasepool {
+            let raster = NSImage(cgImage: source, size: size)
+            let tiny = CaptureCanvas.pixelated(raster, in: frame, rect: destination, blockSize: mosaic.blockSize)
+            guard let pixels = tiny.cgImage(forProposedRect: nil, context: nil, hints: nil)
+            else { throw CocoaError(.fileReadUnknown) }
+            return pixels
+          }
+          interpolation = mosaic.smooth ? .high : .none
+        }
       } else {
         // Erase by painting the unmodified capture under the path, with
         // source-over even for translucent pixels, exactly as in export.
@@ -754,11 +777,11 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
         bitmap.setFlatness(clip.flatness)
         bitmap.addPath(clip.path)
         bitmap.clip()
+        bitmap.interpolationQuality = interpolation
         bitmap.draw(image, in: destination)
         bitmap.restoreGState()
       }
       try Task.checkCancellation()
-      return true
     }
 
     func copy(_ source: CGImage) throws -> sending CGContext {
@@ -784,10 +807,10 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
 
   func ocrSelection() -> (pixels: CGImage, redactions: CaptureRedactions, prepare: CaptureOCRView.PreparePixels?)? {
     guard !region.isEmpty, drag == nil, field == nil else { return nil }
-    // installLong receives one CGImage-backed capture. Keep AppKit's normal
-    // rendering for arbitrary imports, live screen crops and cursor overlays.
-    guard longCapture, !marks.isEmpty, draft == nil, editingIndex == nil,
-      let image = replayImage, image.representations.count == 1,
+    // Only replay a known single capture. Keep AppKit's normal rendering
+    // for arbitrary imports, live screen crops and cursor overlays.
+    guard !marks.isEmpty, draft == nil, editingIndex == nil,
+      let image = replayImage, Self.longRasters.contains(image), image.representations.count == 1,
       let pixels = image.cgImage(forProposedRect: nil, context: nil, hints: nil),
       pixels.width == image.representations[0].pixelsWide, pixels.height == image.representations[0].pixelsHigh
     else {
@@ -795,7 +818,7 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
         let pixels = crop.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return nil }
       return (pixels, .of(crop), nil)
     }
-    let selection = region, snapshot = marks, revision = markRevision
+    let selection = region, snapshot = marks, revision = markRevision, size = image.size
     let inherited = CaptureRedactions.of(image)
     let masks = CaptureRedactions(paths: snapshot.compactMap(\.redactionPath), in: selection,
                                   inheriting: inherited)
@@ -824,24 +847,23 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
         let end = batch.dropFirst().firstIndex { $0.kind == .mosaic || $0.kind == .eraser } ?? batch.endIndex
         let mark = snapshot[start]
         var regular = start
-        if mark.kind == .eraser || (mark.kind == .mosaic && mark.smooth) {
+        if mark.kind == .eraser || mark.kind == .mosaic {
           let clip = mark.filterClip
           let rect = clip.bounds.intersection(selection)
           if !rect.isEmpty, !rect.isNull {
-            let rendered = try await LongBitmap.shared.drawClipped(
-              pixels, in: selection, blur: mark.kind == .eraser ? nil : (rect, mark.blockSize),
+            try await LongBitmap.shared.drawClipped(
+              pixels, size: size, in: selection,
+              mosaic: mark.kind == .eraser ? nil : (rect, mark.blockSize, mark.smooth),
               clip: Clip(path: clip.cgPath, flatness: clip.flatness), onto: surface)
             try validate()
-            if rendered { regular += 1 }
           }
+          regular += 1
         }
         if regular < end {
-          // If CI failed, use the same pixelation fallback as export without
-          // invoking CI again on the main thread.
           surface.withLock { bitmap in
             NSGraphicsContext.saveGraphicsState()
             NSGraphicsContext.current = NSGraphicsContext(cgContext: bitmap, flipped: false)
-            self.drawMarks(snapshot[regular..<end], allowBlur: false)
+            self.drawMarks(snapshot[regular..<end])
             NSGraphicsContext.restoreGraphicsState()
           }
         }
@@ -1088,6 +1110,23 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
   private var blockSize: Int {
     get { smooth ? blurSize : mosaicSize }
     set { if smooth { blurSize = newValue } else { mosaicSize = newValue } }
+  }
+  nonisolated private static func pixelated(
+    _ image: NSImage, in frame: CGRect?, rect: CGRect, blockSize: Int
+  ) -> NSImage {
+    let unit = CGFloat(blockSize) * 2
+    let tiny = NSImage(size: NSSize(width: ceil(rect.width / unit), height: ceil(rect.height / unit)))
+    var from = rect
+    if let frame {
+      let sx = image.size.width / frame.width, sy = image.size.height / frame.height
+      from = CGRect(
+        x: (rect.minX - frame.minX) * sx, y: (rect.minY - frame.minY) * sy,
+        width: rect.width * sx, height: rect.height * sy)
+    }
+    tiny.lockFocus()
+    image.draw(in: CGRect(origin: .zero, size: tiny.size), from: from, operation: .copy, fraction: 1)
+    tiny.unlockFocus()
+    return tiny
   }
   nonisolated private static let ciContext = CIContext(options: [.cacheIntermediates: false])
   nonisolated private static func blur(
@@ -1365,7 +1404,8 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
     ].map { CGPoint(x: $0.0, y: $0.1) }
   }
   private func handle(at p: CGPoint) -> Int? {
-    handles.firstIndex { hypot($0.x - p.x, $0.y - p.y) <= 8 }
+    guard replayImage == nil, !region.isEmpty else { return nil }
+    return handles.firstIndex { hypot($0.x - p.x, $0.y - p.y) <= 8 }
   }
   private var bar: CGRect {
     guard !region.isEmpty else { return .zero }
@@ -1445,6 +1485,8 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
     defer { drawStatus() }
     guard !region.isEmpty else { return }
     if previewTask != nil {
+      NSColor.underPageBackgroundColor.setFill()
+      region.fill()
       drawSymbol("hourglass", x: region.midX, y: region.midY, color: .secondaryLabelColor)
     } else {
       (longPreview ?? replayImage)?.draw(in: region)
@@ -1609,7 +1651,7 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
   }
 
   private func drawMarks(
-    _ snapshot: ArraySlice<Mark>, skipping editingIndex: Int? = nil, preview: NSImage? = nil, allowBlur: Bool = true
+    _ snapshot: ArraySlice<Mark>, skipping editingIndex: Int? = nil, preview: NSImage? = nil
   ) {
     NSGraphicsContext.saveGraphicsState()
     defer { NSGraphicsContext.restoreGraphicsState() }
@@ -1698,7 +1740,7 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
           }
           // The export fallback also protects the area while its preview
           // is loading, and permanently if CI cannot render this strength.
-        } else if mark.smooth && allowBlur {
+        } else if mark.smooth {
           let original = replayImage ?? source
           let frame = replayImage == nil ? bounds : region
           if let image = original.cgImage(forProposedRect: nil, context: nil, hints: nil),
@@ -1707,21 +1749,8 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
             continue
           }
         }
-        let unit = CGFloat(mark.blockSize) * 2
-        let tiny = NSImage(
-          size: NSSize(width: ceil(rect.width / unit), height: ceil(rect.height / unit)))
-        tiny.lockFocus()
-        var from = rect
-        if let replay {
-          let sx = replay.size.width / region.width
-          let sy = replay.size.height / region.height
-          from = CGRect(
-            x: (rect.minX - region.minX) * sx, y: (rect.minY - region.minY) * sy,
-            width: rect.width * sx, height: rect.height * sy)
-        }
-        (replay ?? source).draw(
-          in: CGRect(origin: .zero, size: tiny.size), from: from, operation: .copy, fraction: 1)
-        tiny.unlockFocus()
+        let tiny = Self.pixelated(replay ?? source, in: replay == nil ? nil : region,
+                                  rect: rect, blockSize: mark.blockSize)
         NSGraphicsContext.saveGraphicsState()
         NSGraphicsContext.current?.imageInterpolation = mark.smooth ? .high : .none
         tiny.draw(in: rect)
@@ -1769,6 +1798,7 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
     bitmap.size = replayImage?.size ?? region.size
     let image = NSImage(size: bitmap.size)
     image.addRepresentation(bitmap)
+    if let replayImage, Self.longRasters.contains(replayImage) { Self.longRasters.add(image) }
     CaptureRedactions(paths: marks.compactMap(\.redactionPath), in: region,
                       inheriting: .of(replayImage)).attach(to: image)
     return image
@@ -2258,7 +2288,7 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
     if vertex != nil { needsDisplay = true }
     if bar.contains(p) || palette.contains(p) {
       NSCursor.arrow.set()
-    } else if !region.isEmpty, let i = handle(at: p) {
+    } else if let i = handle(at: p) {
       (i == 1 || i == 5 ? NSCursor.resizeUpDown : i == 3 || i == 7 ? .resizeLeftRight : .crosshair)
         .set()
     } else if let field, field.frame.insetBy(dx: -7, dy: -9).contains(p), !field.frame.contains(p) {
@@ -2340,7 +2370,7 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
       return
     }
     if vertex == nil && startEditing(at: p) { return }
-    if replayImage == nil, !region.isEmpty, let i = handle(at: p) {
+    if let i = handle(at: p) {
       drag = .resize(i, region)
     } else if region.contains(p) {
       if let tool {
@@ -2389,6 +2419,11 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
     marks = marks.map(translate)
     history = history.map { $0.map(translate) }
     future = future.map { $0.map(translate) }
+  }
+  // The minimum guards new screen selections. A valid image can be
+  // much narrower than eight points when scaled to fit a long page.
+  private func validSelection(_ rect: CGRect) -> Bool {
+    !rect.isEmpty && (replayImage != nil || (rect.width >= 8 && rect.height >= 8))
   }
   override func mouseDragged(with event: NSEvent) {
     let point = convert(event.locationInWindow, from: nil)
@@ -2505,7 +2540,7 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
       windowPick = (start, region)
     }
     drag = nil
-    if region.width < 8 || region.height < 8 {
+    if !validSelection(region) {
       clearSelection()
       return
     }
@@ -3081,15 +3116,21 @@ extension CaptureCanvas {
     if key == "," || key == ".", !editingPin, !recent.isEmpty, drag == nil {
       let next = key == "," ? min(recent.count - 1, replayIndex + 1) : max(-1, replayIndex - 1)
       clearSelection()
-      endInspection()
       replayIndex = next
       if let image = replayImage {
         let scale = min(
           1, (bounds.width - 24) / image.size.width, (bounds.height - 96) / image.size.height)
-        let w = floor(image.size.width * scale)
-        let h = floor(image.size.height * scale)
-        region = CGRect(
-          x: floor((bounds.width - w) / 2), y: floor((bounds.height - h) / 2), width: w, height: h)
+        func fit(_ extent: CGFloat, in available: CGFloat) -> (CGFloat, CGFloat) {
+          // Rounding a very thin page and its origin down can exclude
+          // the center point from hit testing or hide the entire image.
+          let size = max(1, extent * scale)
+          if size < 8 { return ((available - size) / 2, size) }
+          return (floor((available - floor(size)) / 2), floor(size))
+        }
+        let (x, w) = fit(image.size.width, in: bounds.width)
+        let (y, h) = fit(image.size.height, in: bounds.height)
+        region = CGRect(x: x, y: y, width: w, height: h)
+        preparePreview(image, size: region.size)
         refreshTips()
       }
       return true
@@ -3149,7 +3190,7 @@ extension CaptureCanvas {
     } else {
       r = r.offsetBy(dx: dx, dy: dy)
     }
-    if r.width >= 8, r.height >= 8, bounds.contains(r) {
+    if validSelection(r), bounds.contains(r) {
       adjustSelection(to: r)
       refreshTips()
       needsDisplay = true

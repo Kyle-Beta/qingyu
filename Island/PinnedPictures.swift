@@ -118,6 +118,11 @@ final class PinnedPictures: NSObject {
     for panel in windows {
       let target = panel.editor ?? panel
       if hidden || panel.group != activeGroup {
+        // Ordering out a pin keeps its editor alive. Stop pending recognition
+        // before a hidden panel can start a translation in the background.
+        if let host = panel.editor?.contentView {
+          CaptureOCRView.current(in: host)?.suspendForHiddenPin()
+        }
         target.orderOut(nil)
       } else if !target.isVisible {
         target.orderFrontRegardless()
@@ -566,6 +571,15 @@ final class PinnedPictures: NSObject {
     panel.focusPicture()
     return true
   }
+
+  #if INTEGRATION
+  // Attach an offscreen editor without showing a full-screen pin in a test.
+  func attachPinFixture(_ image: NSImage, editor: EditorPanel) {
+    precondition(pin(image, sourceURL: nil, restoring: true))
+    windows.last?.editor = editor
+    updateAnnotationState()
+  }
+  #endif
 
   func closeAll() {
     for window in windows { window.close() }
@@ -1120,7 +1134,10 @@ final class PinnedPictures: NSObject {
     fileprivate var group = "Default"
     private var smooth = true
     private func endEditing() {
-      (editor?.contentView as? CaptureCanvas)?.closeColorPanel()
+      if let host = editor?.contentView {
+        CaptureOCRView.current(in: host)?.dismiss()
+        (host as? CaptureCanvas)?.closeColorPanel()
+      }
       editor?.orderOut(nil)
       editor = nil
       owner?.updateAnnotationState()

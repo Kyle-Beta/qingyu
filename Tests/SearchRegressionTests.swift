@@ -101,6 +101,90 @@ func checkLinkExpiry(board: NSPasteboard) async throws {
 }
 
 @MainActor
+private func checkVisionDeadlines() async throws {
+  // Hold the slow notification until after the worker finishes both segments.
+  // Even in this order, the final value must require local review.
+  let waitForNotice = DispatchSemaphore(value: 0)
+  let releaseNotice = DispatchSemaphore(value: 0)
+  let reviewed = try await CaptureVision.runForPanel(
+    timeout: .milliseconds(200), firstLimit: .seconds(4),
+    onSlow: {
+      waitForNotice.signal()
+      precondition(releaseNotice.wait(timeout: .now() + 4) == .success)
+    }
+  ) { _, begin in
+    try begin()
+    precondition(waitForNotice.wait(timeout: .now() + 4) == .success)
+    try begin()
+    return "Complete"
+  }
+  releaseNotice.signal()
+  precondition(reviewed.value == "Complete" && reviewed.slow)
+  print("PASS · cold Vision continues the same request and marks the whole result local-only")
+
+  // Cancellation while the model is still starting must release the caller.
+  let (notices, announced) = AsyncStream<Void>.makeStream()
+  let release = DispatchSemaphore(value: 0)
+  let pending = Task {
+    defer { announced.finish() }
+    return try await CaptureVision.runForPanel(
+      timeout: .milliseconds(200), firstLimit: .seconds(6),
+      onSlow: { announced.yield() }
+    ) { _, begin in
+      try begin()
+      precondition(release.wait(timeout: .now() + 4) == .success)
+      return "Late"
+    }
+  }
+  var iterator = notices.makeAsyncIterator()
+  guard let _ = await iterator.next() else { preconditionFailure("Missing cold start event") }
+  pending.cancel()
+  do {
+    _ = try await pending.value
+    preconditionFailure("Cold request ignored cancellation")
+  } catch is CancellationError {}
+  release.signal()
+
+  // No keepalive for subsequent strips, even after a quick first strip.
+  let unblock = DispatchSemaphore(value: 0)
+  do {
+    _ = try await CaptureVision.runForPanel(
+      timeout: .milliseconds(200), firstLimit: .seconds(6),
+      onSlow: { preconditionFailure("Extended the wrong strip") }
+    ) { _, begin in
+      try begin()
+      try begin()
+      precondition(unblock.wait(timeout: .now() + 4) == .success)
+      return "Partial"
+    }
+    preconditionFailure("Second segment exceeded its idle timeout")
+  } catch is CaptureVision.Timeout {}
+  unblock.signal()
+
+  // Zero limits force expiry before work, before publication, and before
+  // renewal. They must hold even when the timer queue has not yet run.
+  for phase in ["queue", "publish", "renew"] {
+    do {
+      _ = try await CaptureVision.runForPanel(
+        timeout: phase == "queue" ? .nanoseconds(0) : .seconds(1),
+        firstLimit: phase == "queue" ? .seconds(4) : .nanoseconds(0),
+        onSlow: { preconditionFailure("Expired work was extended") }
+      ) { _, begin in
+        precondition(phase != "queue", "Expired work started")
+        try begin()
+        if phase == "renew" {
+          try begin()
+          preconditionFailure("Expired segment was renewed")
+        }
+        return "Expired"
+      }
+      preconditionFailure("Expired work was accepted during \(phase)")
+    } catch is CaptureVision.Timeout {}
+  }
+  print("PASS · Vision cancellation, queue, hard expiry and later strips stay bounded")
+}
+
+@MainActor
 func checkSearchRegression(in screenshots: URL) async throws {
   let desktop = Desktop()
   let board = NSPasteboard.withUniqueName()
@@ -254,6 +338,7 @@ func checkSearchRegression(in screenshots: URL) async throws {
     precondition(empty === masked)
     print("PASS · discard late and cancelled results, retry failed search OCR, cache empty successes and invalidate changed redactions")
   }
+  try await checkVisionDeadlines()
   do {
     let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)

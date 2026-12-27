@@ -194,7 +194,7 @@ enum ClipPayload: Equatable, Codable {
       if index < bytes.count && bytes[index] == UInt8(ascii: ";") { index += 1 }
       return value
     }
-    // Named HTML references that expand to key or URL escape characters.
+    // Named references used by credentials, URL escapes and inline display rules.
     let tail = bytes[index...]
     func named(_ name: String, _ unit: Int) -> Int? {
       guard tail.starts(with: name.utf8) else { return nil }
@@ -203,11 +203,18 @@ enum ClipPayload: Equatable, Codable {
     }
     switch bytes[index] {
     case UInt8(ascii: "z"): return named("zwj;", 0x200d) ?? named("zwnj;", 0x200c)
-    case UInt8(ascii: "s"): return named("shy;", 0xad) ?? named("shy", 0xad)
+    case UInt8(ascii: "s"):
+      return named("shy;", 0xad) ?? named("shy", 0xad) ?? named("semi;", 59) ?? named("sol;", 47)
+    case UInt8(ascii: "c"): return named("colon;", 58)
+    case UInt8(ascii: "e"): return named("excl;", 33)
+    case UInt8(ascii: "b"): return named("bsol;", 92)
     case UInt8(ascii: "Z"): return named("ZeroWidthSpace;", 0x200b)
     case UInt8(ascii: "l"): return named("lrm;", 0x200e) ?? named("lowbar;", 95)
     case UInt8(ascii: "r"): return named("rlm;", 0x200f)
-    case UInt8(ascii: "a"): return named("af;", 0x2061)
+    case UInt8(ascii: "a"): return named("af;", 0x2061) ?? named("ast;", 42) ?? named("apos;", 39)
+    case UInt8(ascii: "m"): return named("midast;", 42)
+    case UInt8(ascii: "q"): return named("quot;", 34)
+    case UInt8(ascii: "Q"): return named("QUOT;", 34)
     case UInt8(ascii: "A"): return named("ApplyFunction;", 0x2061)
     case UInt8(ascii: "i"): return named("it;", 0x2062) ?? named("ic;", 0x2063)
     case UInt8(ascii: "I"): return named("InvisibleTimes;", 0x2062) ?? named("InvisibleComma;", 0x2063)
@@ -391,11 +398,17 @@ enum ClipPayload: Equatable, Codable {
     "href", "src", "action", "formaction", "cite", "poster", "data", "xlink:href",
   ]
 
-  // Read only simple inline display declarations. Do not render a document,
-  // follow URLs or copy large style attributes. Later declarations of equal
-  // priority win, including a visible display overriding an earlier "none".
+  // Both HTML and CSS exclude vertical tab from ASCII whitespace.
+  private static func whitespace(_ c: UInt8) -> Bool {
+    c == 32 || c == 9 || c == 10 || c == 12 || c == 13
+  }
+
+  // Read only simple inline declarations without rendering a document
+  // or following URLs. Later declarations of equal priority win, including
+  // a visible display overriding an earlier "none".
   private static func hidesInlineContent(_ style: UnsafeBufferPointer<UInt8>) -> Bool {
-    guard style.count >= 12, find(110, in: style) != nil || find(78, in: style) != nil else { return false }
+    guard style.count >= 12, find(110, in: style) != nil || find(78, in: style) != nil
+      || find(92, in: style) != nil else { return false }
     var i = 0
     func comment() -> Bool {
       guard i + 1 < style.count, style[i] == 47, style[i + 1] == 42 else { return false }
@@ -406,17 +419,47 @@ enum ClipPayload: Equatable, Codable {
     }
     func token() -> String {
       while i < style.count {
-        if style[i] == 32 || (9...13).contains(style[i]) { i += 1 }
+        if whitespace(style[i]) { i += 1 }
         else if !comment() { break }
       }
       guard i < style.count, style[i] != 59 else { return "" }
       let start = i
-      if style[i] == 58 || style[i] == 33 { i += 1 }
-      else {
-        while i < style.count && (style[i] == 45 || (97...122).contains(style[i] | 32)) { i += 1 }
+      if style[i] == 58 || style[i] == 33 {
+        i += 1
+        return style[start] == 58 ? ":" : "!"
       }
-      guard i > start, i - start <= 24 else { return "?" }
-      return String(decoding: style[start..<i], as: UTF8.self).lowercased()
+      while i < style.count && (style[i] == 45 || (97...122).contains(style[i] | 32)) { i += 1 }
+      guard i - start <= 24 else { return "?" }
+      var word = String(decoding: style[start..<i], as: UTF8.self).lowercased()
+      guard i < style.count && style[i] == 92 else { return word.isEmpty ? "?" : word }
+      // CSS identifiers can escape a letter directly or as up to six
+      // hexadecimal digits followed by one optional whitespace character.
+      while i < style.count {
+        var unit = Int(style[i])
+        if unit == 92, i + 1 < style.count {
+          i += 1
+          if digit(style[i]) == nil {
+            unit = Int(style[i])
+            i += 1
+          } else {
+            unit = 0
+            let end = min(style.count, i + 6)
+            while i < end, let nibble = digit(style[i]) {
+              unit = unit * 16 + Int(nibble)
+              i += 1
+            }
+            if i < style.count && whitespace(style[i]) {
+              if style[i] == 13 && i + 1 < style.count && style[i + 1] == 10 { i += 1 }
+              i += 1
+            }
+          }
+        } else if unit == 45 || (97...122).contains(unit | 32) {
+          i += 1
+        } else { break }
+        guard (unit == 45 || (97...122).contains(unit | 32)), word.utf8.count < 24 else { return "?" }
+        word.unicodeScalars.append(UnicodeScalar(unit | 32)!)
+      }
+      return word.isEmpty ? "?" : word
     }
     var hidden = false, important = false
     while i < style.count {
@@ -453,12 +496,14 @@ enum ClipPayload: Equatable, Codable {
   }
 
   private static func projectedHTMLHasKey(_ bytes: UnsafeBufferPointer<UInt8>, allowAdjacent: Bool) -> Bool {
-    func whitespace(_ c: UInt8) -> Bool { c == 32 || (9...13).contains(c) }
     var text = [UInt8]()
     // Preserve the original projection for screening hidden content too.
     // Lazily build the visible projection only for complete hidden subtrees.
     var visible = [UInt8]()
     var hiddenTag = "", depth = 0, startHidden = 0, resume = 0
+    // Repeated inline runs often share the same style. Keep only a range
+    // into this immutable source, never the contents of another copy.
+    var lastStyle: (range: Range<Int>, hidden: Bool)?
     var i = 0
     func name() -> String {
       let start = i
@@ -510,7 +555,17 @@ enum ClipPayload: Equatable, Codable {
         if let quote { i = find(quote, in: bytes, from: i) ?? bytes.count }
         else { while i < bytes.count && !whitespace(bytes[i]) && bytes[i] != 62 { i += 1 } }
         if !hidden && depth == 0 && attribute == "style" {
-          hidden = hidesInlineContent(UnsafeBufferPointer(rebasing: bytes[start..<i]))
+          // Entity expansion precedes CSS tokenization, exactly once.
+          let raw = UnsafeBufferPointer(rebasing: bytes[start..<i])
+          if let lastStyle, lastStyle.range.count == raw.count,
+            bytes[lastStyle.range].elementsEqual(raw) {
+            hidden = lastStyle.hidden
+          } else {
+            if let decoded = decode(raw, marker: 38) {
+              hidden = decoded.withUnsafeBufferPointer(hidesInlineContent)
+            } else { hidden = hidesInlineContent(raw) }
+            lastStyle = (start..<i, hidden)
+          }
         } else if i - start >= 23 && urlAttributes.contains(attribute) {
           let raw = UnsafeBufferPointer(rebasing: bytes[start..<i])
           // Only URL attributes strip tabs/newlines after entity expansion.
@@ -622,27 +677,187 @@ enum ClipPayload: Equatable, Codable {
 
   private enum FormatScreen { case keep, reject, ambiguous, isolatedIdeograph }
 
+  // Invalid code units elsewhere in a copy must not hide a valid run.
+  // Only materialize a repaired view when strict Foundation decoding fails.
+  private static func repairedWideText(_ bytes: UnsafeBufferPointer<UInt8>, little: Bool) -> String {
+    let units = stride(from: 0, to: bytes.count, by: 2).map { i -> UInt16 in
+      let a = UInt16(bytes[i]), b = UInt16(bytes[i + 1])
+      return little ? a | (b << 8) : (a << 8) | b
+    }
+    return String(decoding: units, as: UTF16.self)
+  }
+
+  // A NUL can end one word and more NULs can split the next credential.
+  // Join all fragments as before. In the second view, preserve a boundary
+  // before possible starts, even when a percent escape or entity is split.
+  // Use an ignorable scalar so an interior boundary won't truncate the key.
+  private static func boundaryKey(
+    _ bytes: UnsafeBufferPointer<UInt8>, format: String?, wide: Bool = false
+  ) -> Bool {
+    if format == nil, find(37, in: bytes) == nil,
+      find(45, in: bytes) == nil || find(107, in: bytes) == nil || find(115, in: bytes) == nil { return false }
+    let littleHTML = wide && ((bytes[0] == 60 && bytes[1] == 0)
+      || (bytes[0] == 0xff && bytes[1] == 0xfe))
+    // A wide word such as "mask-…" has padding both immediately before
+    // and inside the suffix. Check the entire token, not just the first
+    // few pairs. A transition to narrow payload bytes stays ambiguous.
+    func paddedWord(_ i: Int) -> Bool {
+      guard i >= 2, bytes[i - 2] == 0, i + 5 < bytes.count,
+        bytes[i + 2] == 0, bytes[i + 4] == 0 else { return false }
+      // All 23 characters, including a possibly escaped prefix, must
+      // stay wide. Permit only a single isolated double-byte ideograph.
+      let body = i + 6
+      guard body + 38 < bytes.count else { return false }
+      var isolated = false
+      for j in stride(from: body, through: body + 38, by: 2) where bytes[j] != 0 {
+        guard !isolated, (0x4e...0x9f).contains(bytes[j]), j + 2 < bytes.count,
+          bytes[j + 2] == 0 else { return false }
+        isolated = true
+      }
+      return true
+    }
+    var projected = [UInt8]()
+    var start = 0
+    for i in 1..<(bytes.count - 1) where bytes[i] == 0 {
+      if bytes[i - 1] <= 32 && bytes[i - 1] != 0 { continue }
+      switch bytes[i + 1] {
+      case 115, 37, 38, 60, 92: break  // s, percent or rich-text escapes
+      default: continue
+      }
+      if wide && paddedWord(i) { continue }
+      // In aligned little-endian markup, a low zero and a high 's'
+      // form a single ideograph (猀) before wide text. Preserve the
+      // original raw and folded checks; do not add a word break there.
+      if littleHTML && i.isMultiple(of: 2) && bytes[i + 1] == 115
+        && i + 5 < bytes.count && bytes[i + 3] == 0 && bytes[i + 5] == 0 { continue }
+      // A %33 or &#51; after "%7" completes %73. Only an encoded 's'
+      // or '%' can itself begin the credential, never these inner digits.
+      if bytes[i + 1] == 37, i + 3 < bytes.count,
+        let unit = hexByte(bytes[i + 2], bytes[i + 3]), unit != 115 && unit != 37 { continue }
+      if bytes[i + 1] == 38, i + 2 < bytes.count {
+        var end = i + 2
+        if let unit = htmlEntity(bytes, at: &end), unit != 115 && unit != 37 { continue }
+      }
+      if start == 0 { projected.reserveCapacity(bytes.count) }
+      for byte in bytes[start..<i] where byte != 0 { projected.append(byte) }
+      projected.append(0xc2)  // U+00AD
+      projected.append(0xad)
+      start = i + 1
+    }
+    guard start != 0 else { return false }
+    for byte in bytes[start...] where byte != 0 { projected.append(byte) }
+    return projected.withUnsafeBufferPointer { containsKey($0, format: format) }
+  }
+
+  // A narrow fragment can shift a run even when the BOM, tags and
+  // total count all look aligned. Only decode a view with a possible
+  // prefix. Require evidence of hidden content for an extra alignment.
+  private static func wideViews(
+    _ bytes: UnsafeBufferPointer<UInt8>, requireGap: Bool
+  ) -> (little: Bool, big: Bool) {
+    // A possible prefix starts with an ASCII 's', an entity or a URL
+    // escape. URL whitespace, tags, NULs and ignorable characters can
+    // separate the prefix. An all-ASCII run needs no shifted projection.
+    func afterS(_ unit: Int) -> Bool {
+      unit == 107 || unit == 60 || unit == 0 || unit == 9 || unit == 10 || unit == 13 || unit >= 128
+    }
+    var little = false, big = false, gap = !requireGap
+    var i = 0
+    while i < bytes.count - 2 {
+      let a = Int(bytes[i]), b = Int(bytes[i + 1])
+      i += 2
+      if a != 0 && b != 0 { gap = true; continue }
+      let unit = a | b
+      if unit == 0 || unit >= 128 { gap = true; continue }
+      guard unit == 37 || unit == 38 || unit == 115 else { continue }
+      // As in possiblePrefix, a literal letter immediately before "s"
+      // precludes a word boundary; encoded prefixes are checked separately.
+      if unit == 115 && i >= 4 {
+        let lo = Int(bytes[i - 4]), hi = Int(bytes[i - 3])
+        let previous = b == 0 ? lo | (hi << 8) : hi | (lo << 8)
+        if (97...122).contains(previous | 32) { continue }
+      }
+      if b == 0 && !little {
+        little = unit != 115 || afterS(Int(bytes[i]) | (Int(bytes[i + 1]) << 8))
+      } else if a == 0 && !big {
+        big = unit != 115 || afterS(Int(bytes[i + 1]) | (Int(bytes[i]) << 8))
+      }
+      if little && big && gap { break }
+    }
+    return (little && gap, big && gap)
+  }
+
+  // In raw HTML a NUL inside a style declaration invalidates the token.
+  // Joining bytes first could turn an ineffective override into a visible
+  // display rule. Only parse narrow markup; ordinary wide tags have a NUL
+  // next to '<' and are decoded separately below.
+  private static func narrowMarkupHasKey(_ bytes: UnsafeBufferPointer<UInt8>) -> Bool {
+    guard find(61, in: bytes) != nil else { return false }
+    for i in 0..<(bytes.count - 1) where bytes[i] == 60 && (97...122).contains(bytes[i + 1] | 32) {
+      return projectedHTMLHasKey(bytes, allowAdjacent: false)
+    }
+    return false
+  }
+
   private static func screenFormat(_ bytes: UnsafeBufferPointer<UInt8>, _ format: String) -> FormatScreen {
     guard bytes.count >= 23 else { return .keep }
     guard find(0, in: bytes) != nil else { return containsKey(bytes, format: format) ? .reject : .keep }
-    let folded = bytes.filter { $0 != 0 }.withUnsafeBufferPointer { containsKey($0, format: format) }
-    // Check raw bytes too. A NUL can delimit a narrow key even when
-    // another part of the same document had a folded match.
+    let html = format == NSPasteboard.PasteboardType.html.rawValue
+    // Without entities or URL escapes, HTML needs all three ASCII
+    // prefix bytes even when tags, UTF-16 or NULs separate them.
+    if html, find(37, in: bytes) == nil, find(38, in: bytes) == nil,
+      find(115, in: bytes) == nil || find(107, in: bytes) == nil || find(45, in: bytes) == nil {
+      return .keep
+    }
+    // Removing a NUL can erase a word boundary. Only look for lost
+    // boundaries if the joined HTML contains a candidate even without
+    // requiring a word boundary. Keep the original check on every hit.
+    let compact = bytes.filter { $0 != 0 }
+    let possible = !html || compact.withUnsafeBufferPointer {
+      containsKey($0, format: format, allowAdjacent: true)
+    }
+    let folded = possible && compact.withUnsafeBufferPointer { containsKey($0, format: format) }
+    // A NUL can delimit a narrow key even when another part of the same
+    // document had a folded match.
     if literalKey(bytes) || escapedKey(bytes, rich: true) { return .reject }
-    guard format == NSPasteboard.PasteboardType.html.rawValue, bytes.count >= 46,
-      bytes.count.isMultiple(of: 2) else { return folded ? .reject : .keep }
-    // Check the decoded text as well: U+200B becomes 0B 20 if folded.
+    if html && narrowMarkupHasKey(bytes) { return .reject }
+    let boundary = possible && !folded && boundaryKey(bytes, format: format, wide: html)
+    guard html else { return folded || boundary ? .reject : .keep }
+    // A word with ten ideographs can project to 20 ASCII bytes before
+    // the document reaches the minimum length of a wide credential.
+    if bytes.count < 46 {
+      if boundary { return .ambiguous }
+      return folded ? .reject : .keep
+    }
+    // Check decoded text too. U+200B becomes 0B 20 when folded. Check both
+    // alignments for leading/trailing bytes, but never grant a plain-text
+    // exception based on repaired input.
     var ambiguous = folded
-    for encoding in [String.Encoding.utf16LittleEndian, .utf16BigEndian] {
-      guard var text = String(bytes: bytes, encoding: encoding) else { continue }
-      if text.withUTF8({ utf8 in
-        if find(0, in: utf8) == nil { return containsKey(utf8, format: format) }
-        return utf8.filter { $0 != 0 }.withUnsafeBufferPointer { containsKey($0, format: format) }
-      }) { return .reject }
-      if ambiguous, text.drop(while: { $0.isWhitespace || $0 == "\u{feff}" }).first == "<" {
-        ambiguous = foldedHTMLHasKey(bytes, little: encoding == .utf16LittleEndian)
+    let odd = bytes.count % 2
+    for offset in 0...(folded ? 0 : 1) {
+      let tail = (bytes.count - offset) % 2
+      let chunk = UnsafeBufferPointer(rebasing: bytes[offset..<(bytes.count - tail)])
+      let views = wideViews(chunk, requireGap: offset == 1 && odd == 0)
+      for little in [true, false] where little ? views.little : views.big {
+        let strict = String(bytes: chunk, encoding: little ? .utf16LittleEndian : .utf16BigEndian)
+        var text = strict ?? repairedWideText(chunk, little: little)
+        if text.withUTF8({ containsKey($0, format: format) }) {
+          // Shifting by a byte can turn the low byte of 乳 into "s".
+          // A literal match alone is already covered by the folded view.
+          if offset == 0 || text.unicodeScalars.contains(where: {
+            $0.value == 0 || $0.properties.isDefaultIgnorableCodePoint
+          }) { return .reject }
+        }
+        if ambiguous, offset == 0, odd == 0, strict != nil,
+          text.drop(while: { $0.isWhitespace || $0 == "\u{feff}" }).first == "<" {
+          ambiguous = foldedHTMLHasKey(bytes, little: little)
+        }
       }
     }
+    // A synthetic break inside a word such as "task-中华..." can put
+    // its suffix at a token boundary. Never retain that HTML. Only the
+    // independent byte-matching plain copy may survive the new projection.
+    if boundary { return .ambiguous }
     guard folded else { return .keep }
     return ambiguous ? .ambiguous : .isolatedIdeograph
   }
@@ -651,11 +866,13 @@ enum ClipPayload: Equatable, Codable {
     _ bytes: UnsafeBufferPointer<UInt8>, format: String? = nil, allowAdjacent: Bool = false
   ) -> Bool {
     guard bytes.count >= 23 else { return false }
-    // Rich formats have already been unfolded by screenFormat. In plain text
-    // a NUL can also precede the key. Check both original and joined words.
-    if format == nil, find(0, in: bytes) != nil,
-      bytes.filter({ $0 != 0 }).withUnsafeBufferPointer({ containsKey($0, allowAdjacent: allowAdjacent) }) {
-      return true
+    if find(0, in: bytes) != nil {
+      if bytes.filter({ $0 != 0 }).withUnsafeBufferPointer({
+        containsKey($0, format: format, allowAdjacent: allowAdjacent)
+      }) || boundaryKey(bytes, format: format) { return true }
+      // A decoded wide document can contain an actual NUL as well.
+      // Read its style attributes before folding the text between tags.
+      if format == NSPasteboard.PasteboardType.html.rawValue && narrowMarkupHasKey(bytes) { return true }
     }
     let rtf = format == NSPasteboard.PasteboardType.rtf.rawValue
     if format != nil && !allowAdjacent {

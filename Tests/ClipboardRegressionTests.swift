@@ -228,8 +228,8 @@ enum ClipboardRegressionTests {
   private static func checkWideBackup(directory: URL, store: () -> ClipStore) throws {
     let start = "sk-" + String(repeating: "A", count: 10)
     let end = String(repeating: "Z", count: 12)
-    func legacy(_ text: String, _ html: String) -> ClipItem {
-      let data = "<p>\(html)</p>".data(using: .utf16BigEndian)!
+    func legacy(_ text: String, _ html: String, tail: Data = Data()) -> ClipItem {
+      let data = "<p>\(html)</p>".data(using: .utf16BigEndian)! + tail
       return ClipItem(kind: .text, title: text, detail: "Text", searchable: text, recency: 9,
         pinned: true, sourceName: "Example", sourceBundleID: "example.app",
         payload: .text(text, url: nil, formats: [NSPasteboard.PasteboardType.html.rawValue: data]),
@@ -240,7 +240,10 @@ enum ClipboardRegressionTests {
                 "並 " + single, "50% 引用 " + single, single + " mask-test"].map { legacy($0, $0) }
     let mixed = "sk-獫-" + String(repeating: "Q", count: 23)
     let original = safe + [legacy("Preview", start + end), legacy("Other", start + "中华" + end),
-                           legacy(mixed, mixed)]
+                           legacy(mixed, mixed), legacy("NUL", "x\0" + start + "\0" + end),
+                           legacy("Unpaired", start + "\u{200b}" + end, tail: Data([0xd8, 0])),
+                           legacy("Odd", start + "\u{200b}" + end, tail: Data([0])),
+                           legacy("Hidden", start + "<b style='display&#58;none'> . </b>" + end)]
     let group = ClipGroup(name: "Wide", members: Set(original.map(\.id)))
     try store().save(.init(items: original, groups: [group]), records: original.map(ClipRecord.init))
     let (records, groups) = try store().load(lifetime: 0)
