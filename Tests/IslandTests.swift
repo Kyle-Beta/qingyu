@@ -1533,6 +1533,11 @@ struct IslandTests {
     print("PASS · preview expiry closes the window before automatic selection of an unrelated card")
     let longText = String(repeating: "一段长文本和代码示例\n", count: 8000) + "末尾关键字"
     record(longText)
+    // This test needs two admitted records. Replacing the pasteboard while
+    // a large item is being screened deliberately cancels that item.
+    precondition(history.isScreening && history.items.isEmpty)
+    for _ in 0..<500 where history.isScreening { try await Task.sleep(for: .milliseconds(10)) }
+    precondition(!history.isScreening && history.items.count == 1 && history.items[0].searchable == longText)
     record("短句")
     state.query = "短句"
     precondition(state.searchingHistory)

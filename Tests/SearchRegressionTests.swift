@@ -107,6 +107,31 @@ func checkSearchRegression(in screenshots: URL) async throws {
   defer { board.releaseGlobally() }
   desktop.clips = ClipboardController(model: desktop.model, board: board)
   let search = UnifiedSearch()
+  do {
+    let image = NSImage(size: NSSize(width: 24, height: 16), flipped: false) { rect in
+      NSColor.white.setFill()
+      rect.fill()
+      return true
+    }
+    let failed = await search.recognize(image) { _, _ in throw CocoaError(.fileReadUnknown) }
+    precondition(failed == nil)
+    let retried = await search.recognize(image) { _, exclusions in
+      precondition(exclusions.isEmpty)
+      return [CaptureLine(text: "Retry succeeded", box: .zero)]
+    }
+    precondition(retried?.text == "Retry succeeded")
+    let reused = await search.recognize(image) { _, _ in fatalError("Expected cached OCR") }
+    precondition(reused === retried)
+    CaptureRedactions.excludeAll.attach(to: image)
+    let masked = await search.recognize(image) { _, exclusions in
+      precondition(!exclusions.isEmpty)
+      return []
+    }
+    precondition(masked?.text == "" && masked !== retried)
+    let empty = await search.recognize(image) { _, _ in fatalError("Empty OCR should be cached") }
+    precondition(empty === masked)
+    print("PASS · retry failed search OCR, cache empty successes and invalidate changed redactions")
+  }
   let commands = desktop.commands
   let capture = desktop.model.capture
   func read(_ name: String) async throws -> PaletteItem {

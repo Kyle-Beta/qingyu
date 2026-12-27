@@ -859,6 +859,8 @@ final class ClipHistory: ObservableObject {
   private var generation: Int
   private var recency: UInt64 = 0
   private var pendingRead: Task<Void, Never>?
+  private var pendingScreening: Task<Void, Never>?
+  var isScreening: Bool { pendingScreening != nil }
   private var previews: [UUID: Task<Void, Never>] = [:]
   private static let mib = 1_048_576
   private static let sourceType = NSPasteboard.PasteboardType("org.nspasteboard.source")
@@ -876,7 +878,7 @@ final class ClipHistory: ObservableObject {
   // collection must not extend the lifetime of previous copies.
   func prepareForDisplay(recording: Bool, lifetime: Int, now: Date = Date()) {
     expire(after: lifetime, now: now)
-    if recording { poll() }
+    if recording { poll() } else { cancelPendingRead() }
   }
 
   func expire(after seconds: Int, now: Date = Date(), unpinning id: UUID? = nil) {
@@ -895,9 +897,15 @@ final class ClipHistory: ObservableObject {
 
   func ignoreCurrent() { begin(board.changeCount) }
 
-  private func begin(_ current: Int) {
+  func cancelPendingRead() {
     pendingRead?.cancel()
     pendingRead = nil
+    pendingScreening?.cancel()
+    pendingScreening = nil
+  }
+
+  private func begin(_ current: Int) {
+    cancelPendingRead()
     generation = current
   }
 
@@ -925,34 +933,90 @@ final class ClipHistory: ObservableObject {
     }
   }
 
+  private func canRead(_ current: Int, source: NSRunningApplication?) -> Bool {
+    guard generation == current, board.changeCount == current else { return false }
+    if #available(macOS 15.4, *), board.accessBehavior == .alwaysDeny { return false }
+    if let app = source?.bundleIdentifier, excluded(app) { return false }
+    if board.name == .general, let app = NSWorkspace.shared.frontmostApplication?.bundleIdentifier,
+      excluded(app) { return false }
+    return true
+  }
+
+  private func allowed(_ entries: [NSPasteboardItem]) -> Bool {
+    guard entries.count <= 1_024, !entries.contains(where: Self.isExcluded) else { return false }
+    guard !excludedApps.isEmpty else { return true }
+    let types = board.types ?? []
+    return !entries.contains { Self.sourceIdentifier(for: $0, boardTypes: types).map(excluded) == true }
+  }
+
   /// False means the producer has not finished writing the current transaction.
   private func capture(
     _ current: Int, source frontmost: NSRunningApplication?,
     lastAttempt: Bool = false
   ) -> Bool {
-    guard board.changeCount == current else { return true }
-    if #available(macOS 15.4, *), board.accessBehavior == .alwaysDeny { return true }
-    if board.name == .general, let app = NSWorkspace.shared.frontmostApplication?.bundleIdentifier,
-      excluded(app)
-    {
-      return true
-    }
+    guard canRead(current, source: frontmost) else { return true }
     guard let entries = board.pasteboardItems, let first = entries.first else { return false }
-    guard entries.count <= 1_024, !entries.contains(where: Self.isExcluded) else { return true }
-    if !excludedApps.isEmpty {
-      let types = board.types ?? []
-      if entries.contains(where: { Self.sourceIdentifier(for: $0, boardTypes: types).map(excluded) == true }) {
-        return true
+    guard allowed(entries) else { return true }
+    var waiting = first.types.isEmpty
+    guard let snapshot = read(first, count: entries.count, waiting: &waiting, lastAttempt: lastAttempt)
+    else { return !waiting }
+    switch snapshot {
+    case .item(let item):
+      record(item, first: first, change: current, source: frontmost)
+    case .text(let copy) where copy.bytes > 128 * 1024:
+      // Never send pasteboard objects or providers to a worker. A retry can
+      // also enter this path, so keep its cancellation handle independent.
+      guard generation == current, board.changeCount == current else { return true }
+      pendingScreening = Task { [weak self] in
+        defer { if !Task.isCancelled { self?.pendingScreening = nil } }
+        var candidate = copy
+        // setString/setData may change the bytes without advancing changeCount.
+        // Require a second matching snapshot, including every rich representation.
+        // Bound retries when a provider keeps changing its data.
+        for _ in 0..<3 {
+          let prepared = await candidate.screenInBackground()
+          guard !Task.isCancelled, let latest = self?.liveText(current, source: frontmost) else { return }
+          guard await candidate.sameBytes(as: latest) else {
+            candidate = latest
+            continue
+          }
+          guard !Task.isCancelled, let prepared, let self, self.canRead(current, source: frontmost),
+            let live = self.board.pasteboardItems, let first = live.first, self.allowed(live),
+            first.types == latest.types
+          else { return }
+          self.record(latest.item(prepared), first: first, change: current, source: frontmost)
+          return
+        }
+      }
+    case .text(let copy):
+      if let prepared = copy.screen() {
+        record(copy.item(prepared), first: first, change: current, source: frontmost)
       }
     }
-    var waiting = first.types.isEmpty
-    guard var next = read(first, count: entries.count, waiting: &waiting, lastAttempt: lastAttempt)
-    else { return !waiting }
-    guard board.changeCount == current else { return true }
+    return true
+  }
+
+  private func liveText(_ current: Int, source: NSRunningApplication?) -> TextCopy? {
+    guard canRead(current, source: source), let live = board.pasteboardItems,
+      let first = live.first, allowed(live) else { return nil }
+    var waiting = false
+    guard case .text(let copy) = read(first, count: live.count, waiting: &waiting, lastAttempt: true),
+      !copy.types.contains(.URL) || copy.url != nil,
+      !copy.types.contains(.html) || copy.formats[NSPasteboard.PasteboardType.html.rawValue] != nil,
+      !copy.types.contains(.rtf) || copy.formats[NSPasteboard.PasteboardType.rtf.rawValue] != nil
+    else { return nil }
+    return copy
+  }
+
+  private func record(
+    _ item: ClipItem, first: NSPasteboardItem, change current: Int, source frontmost: NSRunningApplication?
+  ) {
+    var next = item
+    guard !Task.isCancelled, generation == current, board.changeCount == current else { return }
     if board.name == .general {
       let types = next.kind == .files ? board.types ?? [] : []
       let identifier = Self.sourceIdentifier(for: first, boardTypes: types)
-      guard board.changeCount == current else { return true }
+      guard board.changeCount == current else { return }
       Self.attachSource(identifier, fallback: frontmost, to: &next)
     }
     var updated = items
@@ -982,17 +1046,17 @@ final class ClipHistory: ObservableObject {
     while updated.count > capacity || bytes > 96 * Self.mib {
       guard let index = updated.lastIndex(where: { !$0.pinned }),
         updated[index].id != next.id
-      else { return true }
+      else { return }
       bytes -= updated.remove(at: index).byteCount
     }
+    guard !Task.isCancelled, generation == current, board.changeCount == current else { return }
     for id in Array(previews.keys) where !updated.contains(where: { $0.id == id }) {
       previews.removeValue(forKey: id)?.cancel()
     }
     items = updated
-    if keepPendingImage { return true }
+    if keepPendingImage { return }
     previews.removeValue(forKey: next.id)?.cancel()
     if next.isPreviewPending { loadThumbnail(next.payload, id: next.id) }
-    return true
   }
 
   func remove(_ id: UUID) { remove([id]) }
@@ -1232,10 +1296,67 @@ final class ClipHistory: ObservableObject {
     item.sourceIcon = NSImage(cgImage: bitmap, size: NSSize(width: 64, height: 64))
   }
 
+  private enum Snapshot {
+    case item(ClipItem)
+    case text(TextCopy)
+  }
+
+  private struct TextCopy: Sendable {
+    let value: String
+    let url: String?
+    let formats: [String: Data]
+    let bytes: Int
+    let types: [NSPasteboard.PasteboardType]
+    let date = Date()
+
+    struct Details: Sendable {
+      let kind: ClipKind
+      let title, detail, searchable: String
+      let suggestion: ClipSuggestion?
+    }
+
+    // Nonisolated async runs on the generic executor and inherits cancellation.
+    nonisolated func screenInBackground() async -> Details? {
+      guard !Task.isCancelled else { return nil }
+      return screen()
+    }
+
+    // String equality accepts canonical equivalents, but the bytes actually
+    // screened are the only ones eligible for publication and backup.
+    nonisolated func sameBytes(as other: Self) async -> Bool {
+      !Task.isCancelled && bytes == other.bytes && types == other.types
+        && value.utf8.elementsEqual(other.value.utf8)
+        && (url == nil) == (other.url == nil)
+        && (url ?? "").utf8.elementsEqual((other.url ?? "").utf8)
+        && formats == other.formats
+    }
+
+    func screen() -> Details? {
+      guard !ClipPayload.containsAPIKey(value, url: url, formats: formats) else { return nil }
+      let address = url ?? value
+      let link =
+        address.utf8.count <= 8192 ? URL(string: address, encodingInvalidCharacters: false) : nil
+      let isLink =
+        url != nil || ["http", "https", "ftp", "mailto"].contains(link?.scheme?.lowercased() ?? "")
+        || ClipPayload.hasAddressPrefix(address)
+      return Details(
+        kind: isLink ? .link : .text, title: String((isLink ? address : value).prefix(200)),
+        detail: isLink ? (link?.host ?? "链接") : "\(value.count) 个字符",
+        searchable: value == address ? value : value + "\n" + address,
+        suggestion: ClipSuggestion.classify(isLink ? address : value))
+    }
+
+    @MainActor func item(_ info: Details) -> ClipItem {
+      ClipItem(kind: info.kind, title: info.title, detail: info.detail,
+        searchable: info.searchable, date: date, payload: .text(value, url: url, formats: formats),
+        byteCount: bytes, suggestion: info.suggestion)
+    }
+  }
+
   private func read(
     _ entry: NSPasteboardItem, count: Int, waiting: inout Bool,
     lastAttempt: Bool
-  ) -> ClipItem? {
+  ) -> Snapshot? {
     if entry.types.contains(.fileURL) {
       guard
         let urls = board.readObjects(
@@ -1251,10 +1372,10 @@ final class ClipHistory: ObservableObject {
       let type = UTType(filenameExtension: first.pathExtension) ?? .item
       let icon = NSWorkspace.shared.icon(for: first.hasDirectoryPath ? .folder : type)
       let detail = count > 1 ? "\(count) 个项目" : first.deletingLastPathComponent().lastPathComponent
-      return ClipItem(
+      return .item(ClipItem(
         kind: .files, title: first.lastPathComponent, detail: detail,
         searchable: urls.map(\.lastPathComponent).joined(separator: "\n"), thumbnail: icon,
-        payload: .files(urls), byteCount: bytes)
+        payload: .files(urls), byteCount: bytes))
     }
     for (type, name) in [
       (NSPasteboard.PasteboardType.png, "PNG"), (.init("public.jpeg"), "JPEG"),
@@ -1277,9 +1398,9 @@ final class ClipHistory: ObservableObject {
       else { continue }
       let rotated = (props[kCGImagePropertyOrientation] as? Int ?? 1) >= 5
       let detail = rotated ? "\(h) × \(w) · \(name)" : "\(w) × \(h) · \(name)"
-      return ClipItem(
+      return .item(ClipItem(
         kind: .image, title: "图片", detail: detail, searchable: "图片 截图 \(detail)",
-        payload: .image(data, type: type.rawValue), byteCount: data.count)
+        payload: .image(data, type: type.rawValue), byteCount: data.count))
     }
     // If both image and text are advertised, a title arriving first should not
     // permanently turn a picture into a text card.
@@ -1296,19 +1417,7 @@ final class ClipHistory: ObservableObject {
         bytes += data.count
       }
     }
-    guard !ClipPayload.containsAPIKey(value, url: url, formats: formats) else { return nil }
-    let address = url ?? value
-    let link =
-      address.utf8.count <= 8192 ? URL(string: address, encodingInvalidCharacters: false) : nil
-    let isLink =
-      url != nil || ["http", "https", "ftp", "mailto"].contains(link?.scheme?.lowercased() ?? "")
-      || ClipPayload.hasAddressPrefix(address)
-    return ClipItem(
-      kind: isLink ? .link : .text, title: String((isLink ? address : value).prefix(200)),
-      detail: isLink ? (link?.host ?? "链接") : "\(value.count) 个字符",
-      searchable: value == address ? value : value + "\n" + address,
-      payload: .text(value, url: url, formats: formats), byteCount: bytes,
-      suggestion: ClipSuggestion.classify(isLink ? address : value))
+    return .text(TextCopy(value: value, url: url, formats: formats, bytes: bytes, types: entry.types))
   }
 
   // Copies made during authentication keep their live IDs, content and ordering.

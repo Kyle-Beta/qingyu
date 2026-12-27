@@ -405,6 +405,12 @@ struct ScrollMosaic {
     draw(in: c)
     return c.makeImage()
   }
+
+  // The snapshot owns immutable CGImages. No AppKit views cross executors.
+  func compose() async -> CGImage? {
+    guard !Task.isCancelled else { return nil }
+    return render()
+  }
 }
 
 private final class ScrollMask: NSView {
@@ -484,6 +490,7 @@ private final class ScrollThumbnail: NSView {
   private var nextStep: TimeInterval = 0
   private var direction: String { mosaic.upward ? "上" : "下" }
   private func updateButtons() {
+    zoomButton.isEnabled = !finishing && mosaic.width > 0
     for b in [autoUp, autoDown] {
       let up = b === autoUp
       let selected = up == mosaic.upward
@@ -824,15 +831,7 @@ private final class ScrollThumbnail: NSView {
       guard let self, self.panel.isKeyWindow else { return e }
       if e.keyCode == 53 {
         if e.isARepeat { return nil }
-        if self.expanded {
-          self.toggleZoom()
-        } else if let exit = self.onEscape {
-          self.done = nil
-          self.stop(nil)
-          exit()
-        } else {
-          self.cancel()
-        }
+        self.handleEscape()
         return nil
       }
       if e.keyCode == 36 || e.keyCode == 76 {
@@ -897,10 +896,11 @@ private final class ScrollThumbnail: NSView {
             self.layoutImage()
           }
           if self.finishing {
-            self.complete()
+            self.complete(self.mosaic)
             return
           }
         } catch {
+          guard !Task.isCancelled else { return }
           self?.pause()
           self?.updateStatusIcon(warning: true)
           switch error {
@@ -908,8 +908,8 @@ private final class ScrollThumbnail: NSView {
           case ScrollCaptureError.changed: self?.label.stringValue = "窗口尺寸已变化，请重新框选"
           default: self?.label.stringValue = "读取失败，请检查录屏权限"
           }
-          if self?.finishing == true {
-            self?.complete()
+          if let self, self.finishing {
+            self.complete(self.mosaic)
             return
           }
         }
@@ -1001,6 +1001,20 @@ private final class ScrollThumbnail: NSView {
     thumbnail.needsDisplay = true
     thumbnail.scroll(CGPoint(x: 0, y: mosaic.upward ? max(0, thumbnail.bounds.height - size.height) : 0))
   }
+  func handleEscape() {
+    // The expanded view can remain visible while the final render is in flight.
+    // Once finishing starts, Escape must cancel it, even in that view.
+    if expanded && !finishing {
+      toggleZoom()
+    } else if let exit = onEscape {
+      done = nil
+      stop(nil)
+      exit()
+    } else {
+      cancel()
+    }
+  }
+
   @objc private func toggleZoom() {
     guard mosaic.width > 0, !finishing else { return }
     if !expanded { normal = panel.frame }
@@ -1016,8 +1030,8 @@ private final class ScrollThumbnail: NSView {
   }
   @objc func finish() {
     guard mosaic.extended, !finishing else { return }
-    if expanded {
-      complete()
+    if expanded || task == nil {
+      complete(mosaic)
       return
     }
     finishing = true
@@ -1025,23 +1039,32 @@ private final class ScrollThumbnail: NSView {
     finishButton.isEnabled = false
     label.stringValue = "正在获取最后一帧…"
   }
-  private func complete() {
-    guard let cg = mosaic.render() else {
-      finishing = false
-      finishButton.isEnabled = true
-      label.stringValue = "合成长图失败，请重试"
-      return
+  func complete(_ snapshot: ScrollMosaic) {
+    finishing = true
+    pause()
+    finishButton.isEnabled = false
+    label.stringValue = "正在合成长图…"
+    task?.cancel()
+    task = Task { [weak self] in
+      let cg = await snapshot.compose()
+      guard let self, !Task.isCancelled else { return }
+      self.task = nil
+      guard let cg else {
+        self.finishing = false
+        self.updateButtons()
+        self.finishButton.isEnabled = true
+        self.label.stringValue = "合成长图失败，请重试"
+        return
+      }
+      let size = CGSize(width: CGFloat(cg.width) / self.scale, height: CGFloat(cg.height) / self.scale)
+      self.stop(NSImage(cgImage: cg, size: size))
     }
-    let rep = NSBitmapImageRep(cgImage: cg)
-    rep.size = CGSize(width: CGFloat(cg.width) / scale, height: CGFloat(cg.height) / scale)
-    let image = NSImage(size: rep.size)
-    image.addRepresentation(rep)
-    stop(image)
   }
   @objc func cancel() { stop(nil) }
   func stop(_ image: NSImage?) {
     pause()
     task?.cancel()
+    task = nil
     if let monitor {
       NSEvent.removeMonitor(monitor)
       self.monitor = nil

@@ -888,6 +888,7 @@ final class ClipboardController: NSObject, NSWindowDelegate {
   func flushBackup() -> Bool { backup?.flush() ?? true }
 
   @objc private func sleep() {
+    state.history.cancelPendingRead()
     dismiss()
     _ = flushBackup()
   }

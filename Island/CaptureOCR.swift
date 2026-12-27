@@ -6,9 +6,16 @@ import Vision
 struct CaptureLine: Sendable {
   let text: String
   let box: CGRect
+  private static let span = 2560
+  static func segmentCount(_ image: CGImage) -> Int {
+    let height = image.height
+    return height > 4096 && height > image.width ? (height + span - 1) / span : 1
+  }
+
   static func read(
     _ image: CGImage, excluding redactions: CaptureRedactions = .empty,
-    request: VNRecognizeTextRequest = VNRecognizeTextRequest()
+    request: VNRecognizeTextRequest = VNRecognizeTextRequest(),
+    onSegment: ((Int, Int) -> Void)? = nil
   ) throws -> [CaptureLine] {
     try Task.checkCancellation()
     request.recognitionLanguages = ["en-US", "zh-Hans"]
@@ -19,13 +26,15 @@ struct CaptureLine: Sendable {
     // Process overlapping strips serially so only one request is working at a time.
     // Use the same dimensions for every crop (including both ends) so Vision
     // can reuse its prepared model. Extend each side by at least 160 pixels.
-    let span = 2560, margin = 160
-    let count = height > 4096 && height > image.width ? (height + span - 1) / span : 1
+    let margin = 160
+    let count = segmentCount(image)
     let stripHeight = count == 1 ? height : span + 2 * margin
     var excluded = [CGRect]()
     var result = [CaptureLine]()
     var pending = [CaptureLine]()
     for index in 0..<count {
+      try Task.checkCancellation()
+      if count > 1 { onSegment?(index + 1, count) }
       let start = index * height / count
       let top = min(height - stripHeight, max(0, start - margin))
       let bottom = top + stripHeight
@@ -155,12 +164,16 @@ final class CaptureOCRView: NSView {
   private let close = NSButton()
   private let status = NSTextField(labelWithString: "正在识别…")
   private let spinner = NSProgressIndicator()
+  private let progress = NSProgressIndicator()
+  private let cancelRead = NSButton()
+  private var segments = 1
   private let note = NSTextField(labelWithString: "")
   private let translateButton = NSButton()
   private let applyButton = NSButton()
   private var copyBoard: NSPasteboard = .general
   private var apply: ApplyTranslation?
-  var canApply: (([CaptureLine], [String]) -> Bool)?
+  var firstOverflow: (([CaptureLine], [String]) -> Int?)?
+  var prepareApply: (([CaptureLine]) -> Void)?
   private var lines: [CaptureLine] = []
   private var translatedSource: String?
   private var service = CaptureOCRView.translationProvider()
@@ -186,6 +199,15 @@ final class CaptureOCRView: NSView {
     spinner.style = .spinning
     spinner.controlSize = .small
     spinner.isDisplayedWhenStopped = false
+    progress.style = .bar
+    progress.isIndeterminate = false
+    progress.controlSize = .small
+    progress.setAccessibilityLabel("已识别分段")
+    cancelRead.title = "取消识别"
+    cancelRead.bezelStyle = .rounded
+    cancelRead.toolTip = "取消识别并返回截图编辑 (Esc)"
+    cancelRead.target = self
+    cancelRead.action = #selector(dismiss)
     note.font = .systemFont(ofSize: 12)
     note.textColor = .secondaryLabelColor
     note.lineBreakMode = .byTruncatingTail
@@ -197,7 +219,7 @@ final class CaptureOCRView: NSView {
     applyButton.bezelColor = ButtonTheme.current.nsColor
     applyButton.target = self
     applyButton.action = #selector(applyResult)
-    for view in [original, translation, close, status, spinner, note, translateButton, applyButton] {
+    for view in [original, translation, close, status, spinner, progress, cancelRead, note, translateButton, applyButton] {
       addSubview(view)
     }
     let center = NotificationCenter.default
@@ -216,15 +238,32 @@ final class CaptureOCRView: NSView {
   required init?(coder: NSCoder) { fatalError() }
   deinit { job?.cancel() }
 
+  private func showSegment(_ part: Int, of total: Int) {
+    guard isReading, superview != nil, total == segments, part > Int(progress.doubleValue) else { return }
+    // Report only the position. Never display partial text until overlapping
+    // observations from all strips have been checked against the masks.
+    status.stringValue = "正在识别第 \(part) / \(total) 段"
+    progress.doubleValue = Double(part - 1)
+  }
+
   private func read(_ pixels: CGImage, excluding redactions: CaptureRedactions, translate: Bool) {
     // Pin an explicit translation to the provider chosen before OCR began.
     // A network/configuration notification can update the button while we wait.
     let requestedService = translate ? service : nil
     isReading = true
+    segments = CaptureLine.segmentCount(pixels)
+    if segments > 1 {
+      progress.maxValue = Double(segments)
+      showSegment(1, of: segments)
+    }
     refresh()
+    let report: @Sendable (Int, Int) -> Void = { [weak self] part, total in
+      guard part > 1 else { return }
+      Task { @MainActor in self?.showSegment(part, of: total) }
+    }
     let request = VNRecognizeTextRequest()
     let worker = Task.detached(priority: .userInitiated) {
-      try CaptureLine.read(pixels, excluding: redactions, request: request)
+      try CaptureLine.read(pixels, excluding: redactions, request: request, onSegment: report)
     }
     job = Task { [weak self] in
       let result = await withTaskCancellationHandler {
@@ -296,6 +335,7 @@ final class CaptureOCRView: NSView {
     if window?.firstResponder === translation.editor { window?.makeFirstResponder(original.editor) }
     let selection = original.editor.selectedRange()
     isTranslating = true
+    prepareApply?(lines)
     status.stringValue = "正在准备翻译…"
     refresh()
     job = Task { [weak self] in
@@ -365,8 +405,16 @@ final class CaptureOCRView: NSView {
 
   @objc private func applyResult() {
     guard let apply, let rows = applicableRows, !translation.editor.hasMarkedText() else { return }
-    guard canApply?(lines, rows) != false else {
-      refresh("译文过长，请缩短后再应用")
+    if let index = firstOverflow?(lines, rows), rows.indices.contains(index) {
+      // Use the original string's indices: emoji and CRLF aren't single UTF-16 units.
+      let text = translatedText
+      let parts = text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
+      let part = parts[index]
+      let range = NSRange(part.startIndex..<part.endIndex, in: text)
+      window?.makeFirstResponder(translation.editor)
+      translation.editor.setSelectedRange(range)
+      translation.editor.scrollRangeToVisible(range)
+      refresh("第 \(index + 1) 行译文过长，请缩短")
       return
     }
     apply(lines, rows)
@@ -394,7 +442,10 @@ final class CaptureOCRView: NSView {
       pane.copyButton.isEnabled = !pane.scroll.isHidden && !pane.editor.string.isEmpty
     }
     status.isHidden = !lines.isEmpty && !isTranslating
-    if busy { spinner.startAnimation(nil) } else { spinner.stopAnimation(nil) }
+    let segmented = isReading && segments > 1
+    cancelRead.isHidden = !segmented
+    translateButton.isHidden = segmented
+    if busy && !segmented { spinner.startAnimation(nil) } else { spinner.stopAnimation(nil) }
     translateButton.title = hasTranslation ? "重新翻译" : "AI 翻译"
     translateButton.isEnabled = !busy && service != nil
       && (recognizedText as NSString).rangeOfCharacter(from: CharacterSet.whitespacesAndNewlines.inverted).location != NSNotFound
@@ -406,6 +457,7 @@ final class CaptureOCRView: NSView {
     translateButton.bezelColor = applyButton.isHidden || !applyButton.isEnabled ? ButtonTheme.current.nsColor : nil
     let hint: String
     if let message { hint = message }
+    else if isReading { hint = "本机识别" }
     else if isTranslating { hint = "仅发送文字" }
     else if stale { hint = "原文已修改，请重新翻译" }
     else if !applyButton.isHidden && !applyButton.isEnabled { hint = "应用需保留 \(lines.count) 行译文" }
@@ -428,7 +480,8 @@ final class CaptureOCRView: NSView {
     isTranslating = false
     spinner.stopAnimation(nil)
     apply = nil
-    canApply = nil
+    firstOverflow = nil
+    prepareApply = nil
     lines = []
     translatedSource = nil
     original.load("")
@@ -662,11 +715,15 @@ final class CaptureOCRView: NSView {
     close.frame = NSRect(x: right - 36, y: top - 37, width: 26, height: 26)
     let center = (isTranslating ? translation : original).frame.midY - 20
     status.frame = NSRect(x: x + 14, y: center - 10, width: max(0, card.width - 28), height: 20)
-    spinner.isHidden = h < 110
+    progress.isHidden = !isReading || segments <= 1 || h < 110
+    let progressWidth = min(210, max(0, card.width - 56))
+    progress.frame = NSRect(x: card.midX - progressWidth / 2, y: center + 18, width: progressWidth, height: 10)
+    spinner.isHidden = h < 110 || !progress.isHidden
     spinner.frame = NSRect(x: card.midX - 8, y: center + 14, width: 16, height: 16)
     applyButton.frame = NSRect(x: right - 120, y: y + 8, width: 111, height: 32)
     let end = applyButton.isHidden ? right - 9 : applyButton.frame.minX - 2
     translateButton.frame = NSRect(x: end - 99, y: y + 8, width: 99, height: 32)
+    cancelRead.frame = translateButton.frame
     let noteWidth = separateNote ? card.width - 30 : translateButton.frame.minX - x - 20
     note.frame = NSRect(x: x + 15, y: y + (separateNote ? 44 : 15), width: max(0, noteWidth), height: 18)
     needsDisplay = true
