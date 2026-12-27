@@ -43,6 +43,8 @@ final class CommandPalette: NSObject, ObservableObject, NSWindowDelegate {
   private let unified = UnifiedSearch()
   private var searchTask: Task<Void, Never>?
   private var captureUpdates: AnyCancellable?
+  private var clipUpdates: AnyCancellable?
+  private var pinUpdates: AnyCancellable?
   @Published private(set) var searching = false
   @Published var scope: SearchScope = .all { didSet { if scope != oldValue { refresh() } } }
   @Published var query = "" { didSet { if query != oldValue { refresh() } } }
@@ -149,6 +151,19 @@ final class CommandPalette: NSObject, ObservableObject, NSWindowDelegate {
     w.hasShadow = true
     w.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
     window = w
+    // Expiry or a removal can also happen after the last search batch.
+    // Remove obsolete rows without restarting OCR or shifting the selection.
+    clipUpdates = desktop.clips.state.history.$items.dropFirst().sink { [weak self] items in
+      guard let self, self.input == nil, self.scope == .clips || self.scope == .all else { return }
+      let live = Set(items.map(\.searchRevision))
+      self.removeHits(in: .clips) { id in
+        guard let revision = UUID(uuidString: id) else { return true }
+        return !live.contains(revision)
+      }
+    }
+    pinUpdates = model.capture.pictures.invalidatedSearch.sink { [weak self] previous in
+      self?.removeHits(in: .pins) { $0 == previous.uuidString }
+    }
     captureUpdates = model.capture.$text.dropFirst().sink { [weak self] _ in
       guard let self, self.input == nil,
         self.scope == .captures || (self.scope == .all && !self.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
@@ -175,11 +190,28 @@ final class CommandPalette: NSObject, ObservableObject, NSWindowDelegate {
     return w
   }
 
+  private func removeHits(in scope: SearchScope, where removed: (String) -> Bool) {
+    let remaining = rows.filter { item in
+      guard case .local(let source, let id) = item.route, source == scope else { return true }
+      return !removed(id)
+    }
+    guard remaining.count != rows.count else { return }
+    let selected = rows.indices.contains(index) ? rows[index].id : nil
+    rows = remaining
+    if let selected {
+      index = rows.firstIndex { $0.id == selected } ?? -1
+      if index < 0 { feedback = "内容已移除，请重新搜索" }
+    }
+    resize()
+  }
+
   func windowDidResignKey(_ notification: Notification) {
     if !picking, let w = notification.object as? NSWindow, w === window { close() }
   }
   func close() {
     captureUpdates = nil
+    clipUpdates = nil
+    pinUpdates = nil
     task?.cancel()
     task = nil
     previewTask?.cancel()
@@ -470,7 +502,8 @@ final class CommandPalette: NSObject, ObservableObject, NSWindowDelegate {
     guard service != nil, case .local(let kind, let id) = item.route else { return false }
     if kind == .captures { return AIAvailability.shared.ready }
     if kind == .clips,
-      let card = desktop.clips.state.history.items.first(where: { $0.id.uuidString == id }),
+      let revision = UUID(uuidString: id),
+      let card = desktop.clips.state.history.items.first(where: { $0.searchRevision == revision }),
       case .text = card.payload
     {
       return true

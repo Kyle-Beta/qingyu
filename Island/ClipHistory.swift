@@ -17,7 +17,7 @@ enum ClipPayload: Equatable, Codable {
 
   // Classification only. Review and submit the exact original text, including
   // long addresses and invisible characters before or within the scheme.
-  static func hasAddressPrefix(_ text: String) -> Bool {
+  fileprivate static func schemePrefix(_ text: String) -> String {
     let first = text.utf8.drop(while: { $0 <= 32 }).startIndex
     var prefix = ""
     for scalar in text.unicodeScalars[first...] {
@@ -30,7 +30,11 @@ enum ClipPayload: Equatable, Codable {
       prefix.unicodeScalars.append(scalar)
       if prefix.utf8.count == 8 { break }
     }
-    let scheme = prefix.lowercased()
+    return prefix.lowercased()
+  }
+
+  static func hasAddressPrefix(_ text: String) -> Bool {
+    let scheme = schemePrefix(text)
     return ["https://", "http://", "ftp://", "mailto:"].contains { scheme.hasPrefix($0) }
   }
 
@@ -508,26 +512,70 @@ enum ClipPayload: Equatable, Codable {
     return false
   }
 
+  // Folding UTF-16 to bytes can turn 中 (U+4E2D) into "-N". Keep the
+  // mixed-encoding projection, except for an isolated ideograph *inside*
+  // an otherwise aligned wide token. A BOM or wide tags alone never exempt
+  // narrow prefixes, percent escapes, entities or unrelated runs.
+  private static func foldedHTMLHasKey(
+    _ bytes: UnsafeBufferPointer<UInt8>, format: String, little: Bool
+  ) -> Bool {
+    func unit(_ i: Int) -> Int {
+      let a = Int(bytes[i]), b = Int(bytes[i + 1])
+      return little ? a | (b << 8) : (a << 8) | b
+    }
+    func token(_ value: Int) -> Bool {
+      (65...90).contains(value) || (97...122).contains(value) || (48...57).contains(value)
+        || value == 95 || value == 45
+    }
+    var compact = [UInt8]()
+    compact.reserveCapacity(bytes.count / 2)
+    var body = 0
+    var replaced = false
+    for i in stride(from: 0, to: bytes.count, by: 2) {
+      let value = unit(i)
+      if value == 0 { return true }
+      if body >= 3, (0x4e00...0x9fff).contains(value), i + 5 < bytes.count,
+        token(unit(i + 2)), token(unit(i + 4)) {
+        compact.append(32)
+        replaced = true
+      } else {
+        if bytes[i] != 0 { compact.append(bytes[i]) }
+        if bytes[i + 1] != 0 { compact.append(bytes[i + 1]) }
+      }
+      if value == 45 && i >= 4 && unit(i - 4) == 115 && unit(i - 2) == 107 {
+        body = 1
+      } else if body > 0 && body < 21 && token(value) {
+        body += 1
+      } else { body = 0 }
+    }
+    return !replaced || compact.withUnsafeBufferPointer { containsKey($0, format: format) }
+  }
+
   private static func containsKey(_ bytes: UnsafeBufferPointer<UInt8>, format: String? = nil) -> Bool {
     guard bytes.count >= 23 else { return false }
-    if let format, find(0, in: bytes) != nil {
-      // Keep screening arbitrary NUL padding and mixed-width copies, even
-      // if their outer delimiters look like a valid UTF-16 document.
-      if bytes.filter({ $0 != 0 }).withUnsafeBufferPointer({ containsKey($0, format: format) }) {
-        return true
+    if find(0, in: bytes) != nil {
+      let folded = bytes.filter { $0 != 0 }.withUnsafeBufferPointer { containsKey($0, format: format) }
+      if let format {
+        // A leading NUL may be a delimiter, not just padding.
+        if !folded && (literalKey(bytes) || escapedKey(bytes, rich: true)) { return true }
+        guard format == NSPasteboard.PasteboardType.html.rawValue, bytes.count >= 46,
+          bytes.count.isMultiple(of: 2) else { return folded }
+        // Check the decoded text as well: U+200B becomes 0B 20 if folded.
+        var ambiguous = folded
+        for encoding in [String.Encoding.utf16LittleEndian, .utf16BigEndian] {
+          guard var text = String(bytes: bytes, encoding: encoding) else { continue }
+          if text.withUTF8({ utf8 in
+            if find(0, in: utf8) == nil { return containsKey(utf8, format: format) }
+            return utf8.filter { $0 != 0 }.withUnsafeBufferPointer { containsKey($0, format: format) }
+          }) { return true }
+          if ambiguous, text.drop(while: { $0.isWhitespace || $0 == "\u{feff}" }).first == "<" {
+            ambiguous = foldedHTMLHasKey(bytes, format: format, little: encoding == .utf16LittleEndian)
+          }
+        }
+        return ambiguous
       }
-      // Byte filtering alone would turn U+200B into 0B 20. HTML may lack
-      // a byte order mark, so inspect both orders without rendering it.
-      guard format == NSPasteboard.PasteboardType.html.rawValue, bytes.count >= 46,
-        bytes.count.isMultiple(of: 2) else { return false }
-      for encoding in [String.Encoding.utf16LittleEndian, .utf16BigEndian] {
-        guard var text = String(bytes: bytes, encoding: encoding) else { continue }
-        if text.withUTF8({ utf8 in
-          if find(0, in: utf8) == nil { return containsKey(utf8, format: format) }
-          return utf8.filter { $0 != 0 }.withUnsafeBufferPointer { containsKey($0, format: format) }
-        }) { return true }
-      }
-      return false
+      // A NUL can also precede the key. Check both original and joined words.
+      if folded { return true }
     }
     let rtf = format == NSPasteboard.PasteboardType.rtf.rawValue
     if format != nil {
@@ -544,10 +592,14 @@ enum ClipPayload: Equatable, Codable {
         if joinedRTF(bytes).withUnsafeBufferPointer({ containsKey($0) }) { return true }
       } else if projectedHTMLHasKey(bytes) { return true }
     }
+    return escapedKey(bytes, rich: format != nil)
+  }
+
+  private static func escapedKey(_ bytes: UnsafeBufferPointer<UInt8>, rich: Bool) -> Bool {
     // Also inspect raw attributes and up to two layers of percent encoding.
     var decoded: [UInt8]?
     let percent = UInt8(ascii: "%")
-    let markers = format != nil ? [UInt8(ascii: "&"), percent, percent] : [percent, percent]
+    let markers = rich ? [UInt8(ascii: "&"), percent, percent] : [percent, percent]
     for marker in markers {
       let next: [UInt8]?
       if let decoded {
@@ -1034,12 +1086,13 @@ final class ClipHistory: ObservableObject {
     guard canRead(current, source: frontmost) else { return true }
     guard let entries = board.pasteboardItems, let first = entries.first else { return false }
     guard allowed(entries) else { return true }
-    var waiting = first.types.isEmpty
+    let originalTypes = first.types
+    var waiting = originalTypes.isEmpty
     guard let snapshot = read(first, count: entries.count, waiting: &waiting, lastAttempt: lastAttempt)
     else { return !waiting }
     switch snapshot {
-    case .item(let item):
-      record(item, first: first, change: current, source: frontmost)
+    case .item(let item, let url):
+      record(item, types: originalTypes, count: entries.count, url: url, change: current, source: frontmost)
     case .text(let copy) where copy.bytes > 128 * 1024:
       // Never send pasteboard objects or providers to a worker. A retry can
       // also enter this path, so keep its cancellation handle independent.
@@ -1057,17 +1110,14 @@ final class ClipHistory: ObservableObject {
             candidate = latest
             continue
           }
-          guard !Task.isCancelled, let prepared, let self, self.canRead(current, source: frontmost),
-            let live = self.board.pasteboardItems, let first = live.first, self.allowed(live),
-            first.types == latest.types
-          else { return }
-          self.record(latest.item(prepared), first: first, change: current, source: frontmost)
+          guard !Task.isCancelled, let prepared, let self else { return }
+          self.record(latest.item(prepared), types: latest.types, change: current, source: frontmost)
           return
         }
       }
     case .text(let copy):
       if let prepared = copy.screen() {
-        record(copy.item(prepared), first: first, change: current, source: frontmost)
+        record(copy.item(prepared), types: originalTypes, count: entries.count, change: current, source: frontmost)
       }
     }
     return true
@@ -1086,16 +1136,29 @@ final class ClipHistory: ObservableObject {
   }
 
   private func record(
-    _ item: ClipItem, first: NSPasteboardItem, change current: Int, source frontmost: NSRunningApplication?
+    _ item: ClipItem, types: [NSPasteboard.PasteboardType], count: Int? = nil, url: String? = nil,
+    change current: Int, source frontmost: NSRunningApplication?
   ) {
+    guard !Task.isCancelled, canRead(current, source: frontmost),
+      let live = board.pasteboardItems, let first = live.first,
+      count == nil || live.count == count, first.types == types, allowed(live) else { return }
     var next = item
-    guard !Task.isCancelled, generation == current, board.changeCount == current else { return }
     if board.name == .general {
-      let types = next.kind == .files ? board.types ?? [] : []
-      let identifier = Self.sourceIdentifier(for: first, boardTypes: types)
-      guard board.changeCount == current else { return }
+      let sourceTypes = next.kind == .files ? board.types ?? [] : []
+      let identifier = Self.sourceIdentifier(for: first, boardTypes: sourceTypes)
       Self.attachSource(identifier, fallback: frontmost, to: &next)
     }
+    // Lazy providers can add an exclusion or change a generic URL to a
+    // file URL while serving pixels, without changing ownership or types.
+    if let url {
+      guard let currentURL = first.string(forType: .URL),
+        currentURL.utf8.elementsEqual(url.utf8) else { return }
+    } else if case .files(let urls) = item.payload {
+      guard let currentFiles = board.readObjects(
+        forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
+        currentFiles == urls else { return }
+    }
+    guard board.changeCount == current, generation == current else { return }
     var updated = items
     var keepPendingImage = false
     if let index = updated.firstIndex(where: { $0.matches(next) }) {
@@ -1376,7 +1439,7 @@ final class ClipHistory: ObservableObject {
   }
 
   private enum Snapshot {
-    case item(ClipItem)
+    case item(ClipItem, url: String?)
     case text(TextCopy)
   }
 
@@ -1436,15 +1499,42 @@ final class ClipHistory: ObservableObject {
     _ entry: NSPasteboardItem, count: Int, waiting: inout Bool,
     lastAttempt: Bool
   ) -> Snapshot? {
-    if entry.types.contains(.fileURL) {
-      guard
-        let urls = board.readObjects(
+    let images = [
+      (NSPasteboard.PasteboardType.png, "PNG"), (.init("public.jpeg"), "JPEG"),
+      (.init("public.heic"), "HEIC"), (.init("public.heif"), "HEIF"),
+      (.init("org.webmproject.webp"), "WebP"), (.init("com.compuserve.gif"), "GIF"),
+      (.init("public.avif"), "AVIF"), (.init("com.microsoft.bmp"), "BMP"),
+      (.tiff, "TIFF"),
+    ]
+    let hasFile = entry.types.contains(.fileURL)
+    let hasURL = !hasFile && entry.types.contains(.URL)
+    let url = hasURL ? entry.string(forType: .URL) : nil
+    let mixed = hasURL && images.contains { entry.types.contains($0.0) }
+    if mixed && url?.isEmpty != false {
+      waiting = true
+      return nil
+    }
+    // A generic public.url may carry a local file alongside its raster.
+    // Replaying just those pixels would lose the file's OCR exclusions.
+    if hasFile || (mixed && url.map({ ClipPayload.schemePrefix($0).hasPrefix("file:") }) == true) {
+      let urls: [URL]
+      if hasFile {
+        guard let files = board.readObjects(
           forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
-        let first = urls.first, urls.count == count
-      else {
-        waiting = true
-        return nil
+          files.count == count else {
+          waiting = true
+          return nil
+        }
+        urls = files
+      } else {
+        guard count == 1, let url, url.utf8.count < 8192,
+          let file = URL(string: url), file.isFileURL, file.path.hasPrefix("/"),
+          file.host == nil || file.host == "" || file.host?.lowercased() == "localhost", file.port == nil,
+          file.user == nil, file.password == nil, file.query == nil, file.fragment == nil,
+          !ClipPayload.containsAPIKey(url, url: nil) else { return nil }
+        urls = [file]
       }
+      guard let first = urls.first else { return nil }
       let bytes = urls.reduce(0) { $0 + $1.absoluteString.utf8.count }
       guard bytes <= Self.mib else { return nil }
       // Display a type icon while local image previews are being decoded.
@@ -1454,15 +1544,9 @@ final class ClipHistory: ObservableObject {
       return .item(ClipItem(
         kind: .files, title: first.lastPathComponent, detail: detail,
         searchable: urls.map(\.lastPathComponent).joined(separator: "\n"), thumbnail: icon,
-        payload: .files(urls), byteCount: bytes))
+        payload: .files(urls), byteCount: bytes), url: url)
     }
-    for (type, name) in [
-      (NSPasteboard.PasteboardType.png, "PNG"), (.init("public.jpeg"), "JPEG"),
-      (.init("public.heic"), "HEIC"), (.init("public.heif"), "HEIF"),
-      (.init("org.webmproject.webp"), "WebP"), (.init("com.compuserve.gif"), "GIF"),
-      (.init("public.avif"), "AVIF"), (.init("com.microsoft.bmp"), "BMP"),
-      (.tiff, "TIFF"),
-    ] where entry.types.contains(type) {
+    for (type, name) in images where entry.types.contains(type) {
       guard let data = entry.data(forType: type), !data.isEmpty else {
         waiting = true
         continue
@@ -1479,12 +1563,11 @@ final class ClipHistory: ObservableObject {
       let detail = rotated ? "\(h) × \(w) · \(name)" : "\(w) × \(h) · \(name)"
       return .item(ClipItem(
         kind: .image, title: "图片", detail: detail, searchable: "图片 截图 \(detail)",
-        payload: .image(data, type: type.rawValue), byteCount: data.count))
+        payload: .image(data, type: type.rawValue), byteCount: data.count), url: url)
     }
     // If both image and text are advertised, a title arriving first should not
     // permanently turn a picture into a text card.
     if waiting && !lastAttempt { return nil }
-    let url = entry.types.contains(.URL) ? entry.string(forType: .URL) : nil
     guard let value = entry.string(forType: .string) ?? url, !value.isEmpty,
       value.utf8.count <= 2 * Self.mib, (url?.utf8.count ?? 0) <= Self.mib
     else { return nil }

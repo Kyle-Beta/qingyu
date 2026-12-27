@@ -9,7 +9,14 @@ import Vision
 enum CaptureVision {
   struct Timeout: Error {}
   struct Busy: Error {}
-  // Even cancelled operations can retain captured images until the queue drains.
+  // OperationQueue keeps even cancelled operations until its workers drain.
+  // The waiting task owns this work. The queue borrows it only when it can
+  // start, so a queued timeout never pins an image behind stalled workers.
+  private final class Work: Sendable {
+    let run: @Sendable () -> Void
+    init(_ run: @escaping @Sendable () -> Void) { self.run = run }
+  }
+
   private static let slots = DispatchSemaphore(value: 4)
   static let idleLimit: DispatchTimeInterval = .seconds(12)
   private static let queue: OperationQueue = {
@@ -31,9 +38,9 @@ enum CaptureVision {
     _ read: @escaping @Sendable (VNRecognizeTextRequest, () throws -> Void) throws -> Value
   ) async throws -> Value {
     try Task.checkCancellation()
+    let operation = try reserveOperation()
     // A single operation owns this request. Only cancel() may run concurrently.
     nonisolated(unsafe) let request = VNRecognizeTextRequest()
-    let operation = try reserveOperation()
     operation.qualityOfService = priority
     // Only the final, mask-checked value can be published. An expired or cancelled
     // stream discards a late return without waiting for perform() to unwind.
@@ -43,7 +50,7 @@ enum CaptureVision {
     timer.schedule(deadline: .now() + timeout)
     timer.activate()
     defer { timer.cancel() }
-    operation.addExecutionBlock { [weak operation] in
+    let work = Work { [weak operation] in
       guard let operation, !operation.isCancelled else { return }
       do {
         let result = try read(request) {
@@ -57,6 +64,8 @@ enum CaptureVision {
         reply.finish(throwing: error)
       }
     }
+    defer { withExtendedLifetime(work) {} }
+    operation.addExecutionBlock { [weak work] in work?.run() }
     queue.addOperation(operation)
     do {
       var iterator = results.makeAsyncIterator()
@@ -238,6 +247,7 @@ final class CaptureOCRView: NSView {
   private let progress = NSProgressIndicator()
   private let readButton = NSButton()
   private var retryRead: (() -> Void)?
+  private var readID = UUID()
   private var segments = 1
   private let note = NSTextField(labelWithString: "")
   private let translateButton = NSButton()
@@ -324,6 +334,8 @@ final class CaptureOCRView: NSView {
     // Pin an explicit translation to the provider chosen before OCR began.
     // A network/configuration notification can update the button while we wait.
     let requestedService = translate ? service : nil
+    let id = UUID()
+    readID = id
     retryRead = nil
     status.stringValue = "正在识别…"
     progress.doubleValue = 0
@@ -336,7 +348,10 @@ final class CaptureOCRView: NSView {
     refresh()
     let report: @Sendable (Int, Int) -> Void = { [weak self] part, total in
       guard part > 1 else { return }
-      Task { @MainActor in self?.showSegment(part, of: total) }
+      Task { @MainActor in
+        guard let self, self.readID == id else { return }
+        self.showSegment(part, of: total)
+      }
     }
     job = Task { [weak self] in
       let result: Result<[CaptureLine], Error>
@@ -348,7 +363,7 @@ final class CaptureOCRView: NSView {
       } catch {
         result = .failure(error)
       }
-      guard !Task.isCancelled, let self, self.superview != nil else { return }
+      guard !Task.isCancelled, let self, self.readID == id, self.superview != nil else { return }
       self.isReading = false
       self.job = nil
       switch result {

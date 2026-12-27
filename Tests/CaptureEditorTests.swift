@@ -42,7 +42,52 @@ struct CaptureEditorTests {
     print("PASS · nested scroll views, visible web landmarks and corrected scroll target")
   }
 
+  @MainActor private static func checkPinnedFileIdentity() throws {
+    let fm = FileManager.default
+    let folder = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: folder) }
+    let link = folder.appendingPathComponent("alias.png")
+    let files = ["black.png", "red.png"].map { folder.appendingPathComponent($0) }
+    for (i, url) in files.enumerated() {
+      let ctx = CGContext(data: nil, width: 16, height: 16, bitsPerComponent: 8, bytesPerRow: 0,
+        space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+      ctx.setFillColor(red: CGFloat(i), green: 0, blue: 0, alpha: 1)
+      ctx.fill(CGRect(x: 0, y: 0, width: 16, height: 16))
+      try NSBitmapImageRep(cgImage: ctx.makeImage()!).representation(using: .png, properties: [:])!.write(to: url)
+    }
+    try CaptureRedactions.excludeAll.store(on: files[0])
+    try fm.createSymbolicLink(at: link, withDestinationURL: files[0])
+    let opened = try CaptureRedactions.OCRSource(link, managed: false)
+    try fm.removeItem(at: link)
+    try fm.createSymbolicLink(at: link, withDestinationURL: files[1])
+    let original = opened.displayImage()!
+    precondition((try? opened.masks()) == nil)
+    try fm.removeItem(at: link)
+    try fm.createSymbolicLink(at: link, withDestinationURL: files[0])
+    let masks = try opened.masks()
+    precondition(!masks.isEmpty)
+
+    // Release each descriptor before loading the next pin. Inspect pixels
+    // only after the descriptor numbers can be reused and paths are gone.
+    var images = [original]
+    for i in 1...6 {
+      try autoreleasepool {
+        let next = try CaptureRedactions.OCRSource(files[i % 2], managed: false)
+        images.append(next.displayImage()!)
+      }
+    }
+    for url in files { try fm.removeItem(at: url) }
+    for (i, image) in images.enumerated() {
+      let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil)!
+      let red = NSBitmapImageRep(cgImage: cg).colorAt(x: 0, y: 0)!.usingColorSpace(.sRGB)!.redComponent
+      precondition(abs(red - CGFloat(i % 2)) < 0.1)
+    }
+    print("PASS · pinned file symlink swaps and descriptor reuse")
+  }
+
   @MainActor private static func checkFilePin(_ image: NSImage) throws {
+    try checkPinnedFileIdentity()
     let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: folder) }

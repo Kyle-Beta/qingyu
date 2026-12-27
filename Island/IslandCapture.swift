@@ -257,7 +257,10 @@ final class IslandCapture: ObservableObject {
     return try await CaptureVision.run { request, begin in
       let redactions = try file.masks()
       let source = try file.source()
-      guard let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
+      // A single set of exclusions cannot identify which page of a
+      // multi-frame image was marked. Never guess by selecting frame zero.
+      guard redactions.isEmpty || CGImageSourceGetCount(source) == 1,
+        let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
       else { throw CocoaError(.fileReadCorruptFile) }
       let info = try OCRImageInfo(properties: properties, masked: !redactions.isEmpty)
       guard let image = CGImageSourceCreateImageAtIndex(source, 0, nil)

@@ -126,6 +126,16 @@ final class CaptureRedactions: Sendable {
       info = initial
     }
 
+    // Preserve AppKit's orientation and animation handling without reopening
+    // a path that could temporarily point elsewhere during decoding.
+    @MainActor func displayImage() -> NSImage? {
+      withExtendedLifetime(file) {
+        let reference = URL(fileURLWithPath: "/dev/fd/\(file.fileDescriptor)")
+        guard let image = NSImage(contentsOf: reference), image.isValid else { return nil }
+        return image
+      }
+    }
+
     func masks() throws -> CaptureRedactions {
       var bytes = [UInt8](repeating: 0, count: maxBytes)
       let count = fgetxattr(file.fileDescriptor, attribute, &bytes, bytes.count, 0, 0)
@@ -160,6 +170,17 @@ final class CaptureRedactions: Sendable {
     }
   }
 
+  // Stored rectangles describe upright images. A pin can still display a
+  // rotated or ambiguous image, but must not expose text in the wrong frame.
+  func forDisplay(_ source: CGImageSource?) -> CaptureRedactions {
+    guard !isEmpty else { return self }
+    guard let source, CGImageSourceGetCount(source) == 1,
+      let info = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+      (info[kCGImagePropertyOrientation] ?? 1) as? Int == 1
+    else { return .excludeAll }
+    return self
+  }
+
   static func load(from file: URL) throws -> CaptureRedactions {
     var bytes = [UInt8](repeating: 0, count: maxBytes)
     let count = getxattr(file.path, attribute, &bytes, bytes.count, 0, XATTR_NOFOLLOW)
@@ -171,6 +192,94 @@ final class CaptureRedactions: Sendable {
     // Once an exclusion attribute exists, malformed data must fail closed.
     guard count > 0 else { throw CocoaError(.fileReadCorruptFile) }
     return try decode(Data(bytes.prefix(count)))
+  }
+}
+
+// Keep the selected raster, its exclusion rectangles and any local file
+// reference tied to the same item across paste, commands and pins.
+@MainActor struct ImagePasteSnapshot {
+  struct Marked {
+    let data: Data
+    let type: NSPasteboard.PasteboardType
+    let masks: CaptureRedactions
+  }
+
+  struct Entry {
+    let item: NSPasteboardItem
+    let marked: Marked?
+    let file: URL?
+  }
+
+  let entries: [Entry]
+  private let revision: Int
+
+  // Only classify the scheme. Never remove characters from the actual path.
+  private static func hintsFile(_ raw: String) -> Bool {
+    var prefix = ""
+    for scalar in raw.unicodeScalars {
+      if scalar.properties.isDefaultIgnorableCodePoint || scalar == "\t" || scalar == "\r" || scalar == "\n" { continue }
+      if prefix.isEmpty && (scalar.properties.isWhitespace || scalar.value <= 32) { continue }
+      guard scalar.isASCII else { return false }
+      prefix.unicodeScalars.append(scalar)
+      if prefix.utf8.count == 5 { return prefix.lowercased() == "file:" }
+    }
+    return false
+  }
+
+  init?(_ board: NSPasteboard) {
+    revision = board.changeCount
+    guard let items = board.pasteboardItems, !items.isEmpty else { return nil }
+    var result: [Entry] = []
+    for item in items {
+      let types = item.types
+      if types.contains(CaptureRedactions.pasteboardType) {
+        // Never downgrade a marked item to a bare URL, text or another image.
+        let masks = CaptureRedactions.read(from: item)
+        var marked: Marked?
+        for type in [NSPasteboard.PasteboardType.png, .tiff] where types.contains(type) {
+          guard let data = item.data(forType: type), !data.isEmpty,
+            let source = CGImageSourceCreateWithData(data as CFData, nil),
+            CGImageSourceGetCount(source) > 0, CGImageSourceGetStatus(source) == .statusComplete
+          else { continue }
+          marked = Marked(data: data, type: type, masks: masks)
+          break
+        }
+        guard let marked else { return nil }
+        result.append(Entry(item: item, marked: marked, file: nil))
+      } else {
+        let type: NSPasteboard.PasteboardType = types.contains(.fileURL) ? .fileURL : .URL
+        var file: URL?
+        if types.contains(type) {
+          guard let raw = item.string(forType: type) else { return nil }
+          if type == .fileURL || Self.hintsFile(raw) {
+            guard let url = URL(string: raw), url.isFileURL, url.path.hasPrefix("/"),
+              url.host == nil || url.host == "" || url.host?.lowercased() == "localhost",
+              url.port == nil, url.user == nil, url.password == nil, url.query == nil, url.fragment == nil
+            else { return nil }
+            file = url
+          }
+        }
+        result.append(Entry(item: item, marked: nil, file: file))
+      }
+    }
+    if board.types?.contains(CaptureRedactions.pasteboardType) == true,
+      result.allSatisfy({ $0.marked == nil }) { return nil }
+    entries = result
+  }
+
+  var fileURLsOnly: Bool {
+    entries.allSatisfy { $0.file != nil && $0.item.types.contains(.fileURL) }
+  }
+
+  // Replacing a raster or URL in place need not change pasteboard ownership.
+  func unchanged(on board: NSPasteboard) -> Bool {
+    guard revision == board.changeCount, let current = Self(board),
+      current.entries.count == entries.count else { return false }
+    return zip(entries, current.entries).allSatisfy {
+      $0.file == $1.file && $0.marked?.type == $1.marked?.type
+        && $0.marked?.masks.savedBoxes == $1.marked?.masks.savedBoxes
+        && $0.marked?.data == $1.marked?.data
+    } && revision == board.changeCount
   }
 }
 

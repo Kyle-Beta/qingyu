@@ -101,6 +101,17 @@ func checkExportRegression(in scratch: URL) async throws {
   precondition(external.contains("balance"))
   let exportedMasks = try CaptureRedactions.load(from: exported)
   precondition(exportedMasks.isEmpty)
+  let pages = folder.appendingPathComponent("multi.tiff")
+  let tiff = CGImageDestinationCreateWithURL(pages as CFURL, "public.tiff" as CFString, 2, nil)!
+  CGImageDestinationAddImage(tiff, bitmap, nil)
+  CGImageDestinationAddImage(tiff, pixels, nil)
+  precondition(CGImageDestinationFinalize(tiff))
+  try masks.store(on: pages)
+  do {
+    _ = try await IslandCapture.recognize(pages, managed: true)
+    fatalError("The marked page in a multi-frame file is ambiguous")
+  } catch CocoaError.fileReadCorruptFile {}
+  print("PASS · marked multi-page TIFF never OCRs an ambiguous page")
   let malformed = Data("invalid".utf8)
   let rc = malformed.withUnsafeBytes {
     setxattr(renamed.path, "local.kyle.DropIsland.ocrExclusions.v1", $0.baseAddress, $0.count, 0, XATTR_NOFOLLOW)
