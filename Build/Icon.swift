@@ -19,12 +19,12 @@ for base in [16, 32, 128, 256, 512] {
                 color: CGColor(gray: 0, alpha: 0.24))
     c.setFillColor(CGColor(gray: 1, alpha: 1))
     c.addPath(CGPath(roundedRect: CGRect(x: 100, y: 100, width: 824, height: 824),
-                     cornerWidth: 185, cornerHeight: 185, transform: nil))
+                     cornerWidth: 144, cornerHeight: 144, transform: nil))
     c.fillPath()
     c.restoreGState()
     c.beginTransparencyLayer(auxiliaryInfo: nil)
-    IslandMark.draw(c, in: CGRect(x: 182, y: 336, width: 660, height: 352),
-                    color: CGColor(srgbRed: 0.15, green: 0.15, blue: 0.15, alpha: 1))
+    IslandMark.draw(c, in: CGRect(x: 197, y: 344, width: 630, height: 336),
+                    color: CGColor(srgbRed: 0.15, green: 0.15, blue: 0.15, alpha: 1), appIcon: true)
     c.endTransparencyLayer()
     let suffix = scale == 2 ? "@2x" : ""
     let url = directory.appendingPathComponent("icon_\(base)x\(base)\(suffix).png")

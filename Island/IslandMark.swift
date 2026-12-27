@@ -1,17 +1,18 @@
 import AppKit
 
 enum IslandMark {
-  // A single silhouette for the menu bar, toolbar and all ten ICNS sizes.
-  static func draw(_ c: CGContext, in rect: CGRect, color: CGColor) {
+  // Keep the landscape and sun proportional in both the menu-bar capsule
+  // and the slightly taller badge used for the application icon.
+  static func draw(_ c: CGContext, in rect: CGRect, color: CGColor, appIcon: Bool = false) {
     c.saveGState()
     defer { c.restoreGState() }
     c.translateBy(x: rect.minX, y: rect.minY)
     c.scaleBy(x: rect.width / 180, y: rect.height / 96)
     c.setFillColor(color)
-    c.addPath(
-      CGPath(
-        roundedRect: CGRect(x: 0, y: 0, width: 180, height: 96),
-        cornerWidth: 48, cornerHeight: 48, transform: nil))
+    let background = CGRect(x: 0, y: 0, width: 180, height: 96)
+      .insetBy(dx: 0, dy: appIcon ? -13 : 0)
+    let radius: CGFloat = appIcon ? 31 : 48
+    c.addPath(CGPath(roundedRect: background, cornerWidth: radius, cornerHeight: radius, transform: nil))
     c.fillPath()
     c.setBlendMode(.clear)
     c.fillEllipse(in: CGRect(x: 114, y: 52, width: 21, height: 21))
