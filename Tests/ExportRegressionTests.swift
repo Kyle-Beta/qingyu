@@ -93,6 +93,8 @@ func checkExportRegression(in scratch: URL) async throws {
   try FileManager.default.moveItem(at: backup, to: renamed)
   let checked = try await IslandCapture.recognize(renamed, managed: true).lowercased()
   precondition(checked.contains("public") && !checked.contains("balance"), checked)
+  let throughFile = try await IslandCapture.recognize(renamed).lowercased()
+  precondition(throughFile.contains("public") && !throughFile.contains("balance"))
   let exported = folder.appendingPathComponent("export.png")
   try await IslandCapture.write(cardBytes, to: exported, action: .save, redactions: masks)
   let external = try await IslandCapture.recognize(exported).lowercased()

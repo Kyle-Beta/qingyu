@@ -108,6 +108,49 @@ func checkSearchRegression(in screenshots: URL) async throws {
   desktop.clips = ClipboardController(model: desktop.model, board: board)
   let search = UnifiedSearch()
   do {
+    // Two blocked detector calls and two pending operations exhaust the bound.
+    // A fifth attempt must fail without retaining any more private images.
+    let blocked = DispatchSemaphore(value: 0)
+    for _ in 0..<4 {
+      do {
+        _ = try await CaptureVision.run(timeout: .milliseconds(60)) { _, _ in
+          _ = blocked.wait(timeout: .now() + 4)
+          return "late"
+        }
+        preconditionFailure("Timeout must discard late results")
+      } catch is CaptureVision.Timeout {}
+    }
+    do {
+      _ = try await CaptureVision.run(timeout: .seconds(1)) { _, _ in "unexpected" }
+      preconditionFailure("Detector backlog must be bounded")
+    } catch is CaptureVision.Busy {}
+    let host = NSView(frame: NSRect(x: 0, y: 0, width: 520, height: 520))
+    let pixels = CGContext(data: nil, width: 64, height: 64, bitsPerComponent: 8,
+      bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!.makeImage()!
+    CaptureOCRView.present(in: host, selection: host.bounds, pixels: pixels,
+                           excluding: .excludeAll, copyBoard: board)
+    let dialog = CaptureOCRView.current(in: host)!
+    for _ in 0..<200 where dialog.isReading { try await Task.sleep(for: .milliseconds(5)) }
+    let retry = dialog.subviews.compactMap { $0 as? NSButton }.first { $0.title == "重新识别" }
+    precondition(!dialog.isReading && dialog.recognizedText.isEmpty && retry?.isHidden == false)
+    blocked.signal()
+    blocked.signal()
+    // Completion releases the slots asynchronously on the operation queue.
+    var recovered = false
+    for _ in 0..<100 {
+      do { recovered = try await CaptureVision.run { _, _ in true }; break }
+      catch is CaptureVision.Busy { try await Task.sleep(for: .milliseconds(5)) }
+    }
+    precondition(recovered)
+    retry?.performClick(nil)
+    precondition(dialog.isReading && !dialog.isTranslating)
+    dialog.dismiss()
+    precondition(!dialog.isReading && dialog.superview == nil)
+    print("PASS · busy OCR exposes a local retry and returns to a cancellable reading state")
+    print("PASS · bound Vision backlog when cancelled operations cannot finish")
+  }
+  do {
     let image = NSImage(size: NSSize(width: 24, height: 16), flipped: false) { rect in
       NSColor.white.setFill()
       rect.fill()
@@ -115,6 +158,32 @@ func checkSearchRegression(in screenshots: URL) async throws {
     }
     let failed = await search.recognize(image) { _, _ in throw CocoaError(.fileReadUnknown) }
     precondition(failed == nil)
+    // Simulate Vision stuck in model compilation. Neither timeout nor cancellation
+    // should have to wait for perform() to return, or cache its late result.
+    let stalled = DispatchSemaphore(value: 0)
+    let expired = await search.recognize(image, timeout: .milliseconds(100)) { _, _ in
+      _ = stalled.wait(timeout: .now() + 4)
+      return [CaptureLine(text: "Expired", box: .zero)]
+    }
+    stalled.signal()
+    precondition(expired == nil)
+    let (events, started) = AsyncStream<Void>.makeStream()
+    let release = DispatchSemaphore(value: 0)
+    let pending = Task {
+      defer { started.finish() }
+      return await search.recognize(image) { _, _ in
+        started.yield()
+        started.finish()
+        precondition(release.wait(timeout: .now() + 4) == .success, "Cancellation blocked on Vision")
+        return [CaptureLine(text: "Cancelled", box: .zero)]
+      }
+    }
+    var iterator = events.makeAsyncIterator()
+    guard let _ = await iterator.next() else { preconditionFailure() }
+    pending.cancel()
+    let cancelled = await pending.value
+    release.signal()
+    precondition(cancelled == nil)
     let retried = await search.recognize(image) { _, exclusions in
       precondition(exclusions.isEmpty)
       return [CaptureLine(text: "Retry succeeded", box: .zero)]
@@ -130,7 +199,59 @@ func checkSearchRegression(in screenshots: URL) async throws {
     precondition(masked?.text == "" && masked !== retried)
     let empty = await search.recognize(image) { _, _ in fatalError("Empty OCR should be cached") }
     precondition(empty === masked)
-    print("PASS · retry failed search OCR, cache empty successes and invalidate changed redactions")
+    print("PASS · discard late and cancelled results, retry failed search OCR, cache empty successes and invalidate changed redactions")
+  }
+  do {
+    let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let file = folder.appendingPathComponent("shelf.png")
+    try FileManager.default.copyItem(at: screenshots.appendingPathComponent("welcome.png"), to: file)
+    let opened = try CaptureRedactions.OCRSource(file, managed: true)
+    let initial = try opened.masks()
+    precondition(initial.isEmpty)
+    try CaptureRedactions.excludeAll.store(on: file)
+    precondition((try? opened.masks()) == nil)
+    let marked = try CaptureRedactions.OCRSource(file, managed: true)
+    let masks = try marked.masks()
+    let source = try marked.source()
+    let original = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as! [CFString: Any]
+    let png = try IslandCapture.OCRImageInfo(properties: original, masked: true)
+    precondition(png.orientation == .up)
+    let pixels = CGImageSourceCreateImageAtIndex(source, 0, nil)!
+    precondition(!masks.isEmpty && pixels.width > 0)
+    let rotated = folder.appendingPathComponent("rotated.jpg")
+    let output = CGImageDestinationCreateWithURL(rotated as CFURL, "public.jpeg" as CFString, 1, nil)!
+    CGImageDestinationAddImage(output, pixels, [kCGImagePropertyOrientation: 6] as CFDictionary)
+    precondition(CGImageDestinationFinalize(output))
+    let jpeg = try CaptureRedactions.OCRSource(rotated, managed: true).source()
+    var properties = CGImageSourceCopyPropertiesAtIndex(jpeg, 0, nil) as! [CFString: Any]
+    let rotatedInfo = try IslandCapture.OCRImageInfo(properties: properties, masked: false)
+    precondition(rotatedInfo.orientation == .right && !rotatedInfo.tiled)
+    precondition((try? IslandCapture.OCRImageInfo(properties: properties, masked: true)) == nil)
+    properties[kCGImagePropertyPixelWidth] = 1000
+    properties[kCGImagePropertyPixelHeight] = 50_000
+    let sideways = try IslandCapture.OCRImageInfo(properties: properties, masked: false)
+    precondition(!sideways.tiled)
+    properties[kCGImagePropertyOrientation] = 1
+    let upright = try IslandCapture.OCRImageInfo(properties: properties, masked: true)
+    precondition(upright.tiled)
+    properties[kCGImagePropertyPixelHeight] = 50_001
+    do {
+      _ = try IslandCapture.OCRImageInfo(properties: properties, masked: false)
+      preconditionFailure("Oversized images must be refused before decoding")
+    } catch CocoaError.fileReadTooLarge {}
+    print("PASS · preserve EXIF orientation and bound OCR image size before decoding")
+    try FileManager.default.removeItem(at: file)
+    try FileManager.default.copyItem(at: screenshots.appendingPathComponent("rename.png"), to: file)
+    precondition((try? marked.masks()) == nil)
+    let link = folder.appendingPathComponent("alias.png")
+    try FileManager.default.createSymbolicLink(at: link, withDestinationURL: file)
+    precondition((try? CaptureRedactions.OCRSource(link, managed: true)) == nil)
+    try CaptureRedactions.excludeAll.store(on: file)
+    let linked = try CaptureRedactions.OCRSource(link, managed: false).masks()
+    precondition(!linked.isEmpty)
+    print("PASS · OCR rejects replaced files and managed symlinks, honors external target masks")
   }
   let commands = desktop.commands
   let capture = desktop.model.capture

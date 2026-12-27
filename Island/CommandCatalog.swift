@@ -3,7 +3,7 @@ import AppKit
 enum CommandInput {
   case text(String)
   case files([URL])
-  case image(Data, NSPasteboard.PasteboardType)
+  case image(Data, NSPasteboard.PasteboardType, masks: CaptureRedactions = .empty)
 
   init(_ payload: ClipPayload) {
     switch payload {
@@ -13,22 +13,24 @@ enum CommandInput {
     }
   }
 
-  static func read(_ board: NSPasteboard) -> Self? {
-    let revision = board.changeCount
-    guard let items = board.pasteboardItems, !items.isEmpty else { return nil }
+  @MainActor static func read(_ board: NSPasteboard) -> Self? {
+    guard let snapshot = Model.PasteSnapshot(board) else { return nil }
+    let items = snapshot.items
     let result: Self
-    if items.allSatisfy({ $0.types.contains(.fileURL) }),
+    if snapshot.fileURLsOnly,
       let urls = board.readObjects(
         forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
       urls.count == items.count
     {
       result = .files(urls)
-    } else if items.count == 1, let item = items.first, !item.types.contains(.fileURL) {
+    } else if items.count == 1, let item = items.first,
+      snapshot.masks[0] != nil || !item.types.contains(.fileURL) {
       if let type = item.availableType(from: Model.pasteImageFormats.map(\.0)),
         let data = item.data(forType: type)
       {
-        result = .image(data, type)
-      } else if let text = item.string(forType: .URL) ?? item.string(forType: .string),
+        guard snapshot.masks[0] == nil || type == .png || type == .tiff else { return nil }
+        result = .image(data, type, masks: snapshot.masks[0] ?? .empty)
+      } else if snapshot.masks[0] == nil, let text = item.string(forType: .URL) ?? item.string(forType: .string),
         !text.isEmpty
       {
         result = .text(text)
@@ -38,7 +40,15 @@ enum CommandInput {
     } else {
       return nil
     }
-    return revision == board.changeCount ? result : nil
+    return snapshot.unchanged(on: board) ? result : nil
+  }
+
+  @MainActor func stageImage(on board: NSPasteboard) -> Bool {
+    guard case .image(let data, let type, let masks) = self else { return false }
+    let item = NSPasteboardItem()
+    guard item.setData(data, forType: type), masks.write(to: item) else { return false }
+    board.clearContents()
+    return board.writeObjects([item])
   }
 
   var text: String? {
@@ -56,7 +66,7 @@ enum CommandInput {
     switch self {
     case .files(let urls):
       return (urls.first?.lastPathComponent ?? "") + (urls.count > 1 ? " 等 \(urls.count) 项" : "")
-    case .image(let data, _):
+    case .image(let data, _, _):
       return "剪贴板图片 · "
         + ByteCountFormatter.string(fromByteCount: Int64(data.count), countStyle: .file)
     case .text(let text): return String(text.prefix(140)).replacingOccurrences(of: "\n", with: " ")

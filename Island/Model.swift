@@ -551,11 +551,43 @@ final class Model: NSObject, ObservableObject, NSSharingServiceDelegate {
     (.init("public.avif"), "avif"), (.init("com.microsoft.bmp"), "bmp"),
   ]
 
+  // The marker belongs to a single raster, even when another item on the
+  // pasteboard is a Finder URL. Never silently downgrade it to a bare file.
+  @MainActor struct PasteSnapshot {
+    let items: [NSPasteboardItem]
+    let masks: [CaptureRedactions?]
+    private let revision: Int
+
+    init?(_ board: NSPasteboard) {
+      revision = board.changeCount
+      guard let items = board.pasteboardItems, !items.isEmpty else { return nil }
+      self.items = items
+      masks = items.map { item in
+        item.types.contains(CaptureRedactions.pasteboardType) ? CaptureRedactions.read(from: item) : nil
+      }
+      if board.types?.contains(CaptureRedactions.pasteboardType) == true,
+        masks.allSatisfy({ $0 == nil }) { return nil }
+    }
+
+    var fileURLsOnly: Bool {
+      masks.allSatisfy { $0 == nil } && items.allSatisfy { $0.types.contains(.fileURL) }
+    }
+
+    // Providers may append or replace a marker without changing ownership.
+    // Check again after materializing all data and before publishing any file.
+    func unchanged(on board: NSPasteboard) -> Bool {
+      guard revision == board.changeCount, let current = Self(board),
+        current.items.count == items.count else { return false }
+      return zip(masks, current.masks).allSatisfy { $0?.savedBoxes == $1?.savedBoxes }
+        && revision == board.changeCount
+    }
+  }
+
   private enum PastePart {
     case file(URL), image(URL), text(String)
   }
 
-  private func savePastedImage(_ data: Data, extension ext: String) throws -> URL {
+  private func savePastedImage(_ data: Data, extension ext: String, masks: CaptureRedactions?) throws -> URL {
     try FileManager.default.createDirectory(
       at: scratch, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
     let url = scratch.appendingPathComponent("粘贴图片-" + UUID().uuidString.prefix(8) + "." + ext)
@@ -564,6 +596,9 @@ final class Model: NSObject, ObservableObject, NSSharingServiceDelegate {
     guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
     let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
     do {
+      // Install exclusions before writing any pixels. A failed xattr write
+      // rolls back this file with the rest of the paste transaction.
+      try masks?.store(on: url)
       try handle.write(contentsOf: data)
       try handle.close()
       return url
@@ -574,24 +609,25 @@ final class Model: NSObject, ObservableObject, NSSharingServiceDelegate {
     }
   }
 
-  private func pastePart(_ item: NSPasteboardItem) throws -> PastePart {
+  private func pastePart(_ item: NSPasteboardItem, masks: CaptureRedactions?) throws -> PastePart {
     let types = item.types
-    if types.contains(.fileURL) {
+    if masks == nil, types.contains(.fileURL) {
       guard let raw = item.string(forType: .fileURL), let url = URL(string: raw), url.isFileURL
       else { throw IslandError("无法读取文件地址。") }
       return .file(url)
     }
     let link = types.contains(.URL) ? item.string(forType: .URL) : nil
-    if let link, let url = URL(string: link), url.isFileURL { return .file(url) }
+    if masks == nil, let link, let url = URL(string: link), url.isFileURL { return .file(url) }
 
-    var offersImage = false
+    var offersImage = masks != nil
     for (type, ext) in Self.pasteImageFormats where types.contains(type) {
+      if masks != nil && type != .png && type != .tiff { continue }
       offersImage = true
       guard let data = item.data(forType: type), !data.isEmpty,
         let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
         CGImageSourceGetCount(source) > 0, CGImageSourceGetStatus(source) == .statusComplete
       else { continue }
-      return .image(try savePastedImage(data, extension: ext))
+      return .image(try savePastedImage(data, extension: ext, masks: masks))
     }
     if offersImage { throw IslandError("图片数据不完整或格式无效。") }
     if let text = item.string(forType: .string), !text.isEmpty { return .text(text) }
@@ -601,24 +637,24 @@ final class Model: NSObject, ObservableObject, NSSharingServiceDelegate {
 
   @discardableResult func accept(_ pb: NSPasteboard) -> Bool {
     guard !busy else { return false }
-    let generation = pb.changeCount
-    guard let items = pb.pasteboardItems, !items.isEmpty else {
+    guard let snapshot = PasteSnapshot(pb) else {
       error = "请放入本地文件、图片、文字或网址"
       return false
     }
+    let items = snapshot.items
     var files: [URL] = []
     var created: [URL] = []
     var text = ""
     do {
       // Preserve AppKit's file URL objects for a normal Finder drop. A
       // partial read must not discard the non-file items in a mixed batch.
-      if items.allSatisfy({ $0.types.contains(.fileURL) }),
+      if snapshot.fileURLsOnly,
         let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
         urls.count == items.count {
         files = urls
       } else {
-        for item in items {
-          switch try autoreleasepool(invoking: { try pastePart(item) }) {
+        for (item, masks) in zip(items, snapshot.masks) {
+          switch try autoreleasepool(invoking: { try pastePart(item, masks: masks) }) {
           case .file(let url): files.append(url)
           case .image(let url):
             created.append(url)
@@ -629,7 +665,7 @@ final class Model: NSObject, ObservableObject, NSSharingServiceDelegate {
           }
         }
       }
-      guard pb.changeCount == generation else { throw IslandError("内容已变化，请重新复制。") }
+      guard snapshot.unchanged(on: pb) else { throw IslandError("内容已变化，请重新复制。") }
     } catch {
       for url in created { try? FileManager.default.removeItem(at: url) }
       self.error = (items.count > 1 ? "整批未添加。" : "") + error.localizedDescription

@@ -85,6 +85,7 @@ enum ClipboardRegressionTests {
     let rtf = #"{\rtf1\ansi{\field{\*\fldinst HYPERLINK "\#(sensitiveURL)"}{\fldrslt Preview}}}"#
     let entities = ["&lowbar;", "&UnderBar;", "&#0000000000095;", "&#x00000000005F;",
                     "&#95", "&percnt;5F", "&fjlig;", "&#9;", "&Tab;", "&#x0a;", "&#13;",
+                    "&ZeroWidthSpace;", "&zwj;", "&zwnj;", "&shy;", "&#8203;", "\u{feff}",
                     "&NewLine;", "\t", "\n", "\r\n"].map { separator in
       let hidden = "sk-" + String(repeating: "K", count: 10) + separator + String(repeating: "Z", count: 18)
       return #"<a href="\#(safeURL)?id=\#(hidden)">Preview</a>"#
@@ -145,6 +146,10 @@ enum ClipboardRegressionTests {
     copy(String(repeating: "%", count: 100_000) + encodedURL)
     precondition(history.items.isEmpty)
     let padding = String(repeating: "<b>sk-</b> ", count: 40_000)
+    copy("Preview", html: padding + "s\u{200B}k-" + token.suffix(24), rtf: "{\\rtf1 safe}")
+    precondition(history.isScreening && history.items.isEmpty)
+    for _ in 0..<500 where history.isScreening { try await Task.sleep(for: .milliseconds(10)) }
+    precondition(!history.isScreening && history.items.isEmpty)
     copy("Preview", html: padding + html, rtf: "{\\rtf1 safe}")
     precondition(history.isScreening && history.items.isEmpty)
     precondition(backup.flush())

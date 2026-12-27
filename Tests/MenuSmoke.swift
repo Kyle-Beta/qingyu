@@ -84,6 +84,33 @@ import SwiftUI
     b.performClick(nil)
     precondition(panel.isVisible && desktop.menuAnchor != nil)
     try await Task.sleep(for: .milliseconds(400))
+    let screen = desktop.lastScreen!
+    let frame = screen.frame
+    let pointer = NSPoint(x: frame.midX, y: frame.maxY - 5)
+    let placeholder = NSRect(x: frame.minX + 8, y: frame.minY - 11, width: 22, height: 22)
+    let fallback = Desktop.statusAnchor(placeholder, on: screen, pointer: pointer)
+    precondition(fallback.contains(pointer) && fallback.maxY == frame.maxY)
+    let straddling = placeholder.offsetBy(dx: 0, dy: frame.height)
+    precondition(Desktop.statusAnchor(straddling, on: screen, pointer: pointer) == fallback)
+    precondition(Desktop.statusAnchor(.zero, on: screen, pointer: pointer).contains(pointer))
+    // Simulate a neighboring item resizing after the original menu opened.
+    // Keep the live button and dispatch synchronously to exercise the reversal.
+    let current = desktop.menuAnchor!
+    let shifted = current.offsetBy(dx: current.midX > frame.midX ? -72 : 72, dy: 0)
+    precondition(!shifted.intersects(current))
+    desktop.menuAnchor = shifted
+    precondition(b.sendAction(b.action!, to: b.target))
+    if desktop.model.motion && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+      let layer = panel.contentView!.subviews.first!.layer!
+      precondition(layer.animation(forKey: "popup")?.isRemovedOnCompletion == false)
+    } else {
+      precondition(!panel.isVisible)
+    }
+    try await Task.sleep(for: .milliseconds(30))
+    precondition(b.sendAction(b.action!, to: b.target))
+    try await Task.sleep(for: .milliseconds(320))
+    precondition(panel.isVisible && desktop.menuAnchor != nil)
+    print("PASS · status placeholder, same-screen item relocation and rapid reversal")
     desktop.hide()
     let model = desktop.model
     let previous = model.profile

@@ -136,6 +136,51 @@ struct ClipTests {
         let detected = ClipPayload.containsAPIKey("OK", url: nil, formats: [format: Data(raw.utf8)])
         precondition(detected == expected)
       }
+      for gap in ["\u{200b}", "\u{feff}", "\u{034f}", "\u{e0100}", String(repeating: "\u{200c}", count: 20_000)] {
+        let split = "s\(gap)k\(gap)-\(suffix)\(gap)\(suffix)"
+        precondition(ClipPayload.containsAPIKey("note\(gap)" + split, url: nil))
+        precondition(ClipPayload.containsAPIKey("Preview", url: "https://example.invalid/" + split))
+        precondition(!ClipPayload.containsAPIKey("ma" + split, url: nil))
+        check(html, "<p>\(split)</p>", true)
+        check(rtf, split, true)
+      }
+      check(html, "<b>s&#x200B;k-\(suffix)&#8203;\(suffix)</b>", true)
+      check(html, "s&ZeroWidthSpace;k-\(suffix)\(suffix)", true)
+      for name in ["lrm", "rlm", "NoBreak", "NegativeMediumSpace", "NegativeThickSpace",
+                   "NegativeThinSpace", "NegativeVeryThinSpace", "af", "ApplyFunction", "it",
+                   "InvisibleTimes", "ic", "InvisibleComma"] {
+        check(html, "<a href='https://example.invalid/?id=\(hidden)&\(name);\(suffix)'>OK</a>", true)
+      }
+      check(html, "<p>s\0k-\(suffix)\0\(suffix)</p>", true)
+      check(html, "s\0k-\(suffix)\0\(suffix)", true)
+      for start in ["s\0k-", "%73k-", "&#115;k-"] {
+        let mixed = "<p>".data(using: .utf16)! + Data("\(start)\(suffix)\0\(suffix) ".utf8)
+          + "</p>".data(using: .utf16LittleEndian)!
+        precondition(ClipPayload.containsAPIKey("OK", url: nil, formats: [html: mixed]))
+      }
+      check(html, "<p>\(hidden)&shy\(suffix)</p>", true)
+      for encoding in [String.Encoding.utf16, .utf16LittleEndian, .utf16BigEndian] {
+        for gap in ["\u{200b}", "\u{e0100}", "文"] {
+          let markup = "<p>\(hidden)\(gap)\(suffix)</p>"
+          let found = ClipPayload.containsAPIKey("OK", url: nil, formats: [html: markup.data(using: encoding)!])
+          precondition(found == (gap != "文"))
+        }
+      }
+      check(rtf, #"{\rtf1 \#(hidden)\'e2\'80\'ad\#(suffix)}"#, true)
+      for split in [#"\'ad"#, #"\u-9408?\u-8960?"#] {
+        let raw = "{\\rtf1\\ansi \(hidden)\(split)\(suffix)}"
+        let rendered = NSAttributedString(rtf: Data(raw.utf8), documentAttributes: nil)!.string
+        precondition(ClipPayload.containsAPIKey(rendered, url: nil))
+        check(rtf, raw, true)
+      }
+      // Visible emoji and unpaired controls must keep the two runs separate.
+      for split in [#"\u-10179?\u-8704?"#, #"\u-9408?"#, #"\u-9408?x\u-8960?"#] {
+        check(rtf, "{\\rtf1\\ansi \(hidden)\(split)\(suffix)}", false)
+      }
+      check(html, "s&#x4E2D;k-\(suffix)\(suffix)", false)
+      check(rtf, #"{\rtf1 s\u8203?k-\#(suffix)\u-257?\#(suffix)}"#, true)
+      precondition(ClipPayload.containsAPIKey("s%E2%80%8Bk-\(suffix)\(suffix)", url: nil))
+      print("PASS · invisible characters inside credentials are screened without joining visible words")
       for inline in ["</span><span>", "<!-- comment -->", "<b></b>", "<i title='>'></i>"] {
         check(html, "<span>\(hidden)\(inline)\(suffix)</span>", true)
       }
@@ -443,6 +488,13 @@ struct ClipTests {
       space: CGColorSpaceCreateDeviceRGB(),
       bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
     let bitmap = NSBitmapImageRep(cgImage: context.makeImage()!)
+    // Some pasteboard bridges strip TransientType while preserving the OCR mask.
+    let masked = NSPasteboardItem()
+    masked.setData(bitmap.representation(using: .png, properties: [:])!, forType: .png)
+    masked.setData(Data([1]), forType: .init("local.kyle.DropIsland.ocrExclusions.v1"))
+    let beforeMasked = history.items.map(\.id)
+    put([masked])
+    precondition(history.items.map(\.id) == beforeMasked)
     var images: [ClipItem] = []
     var pixels: [Data] = []
     for (format, type) in [

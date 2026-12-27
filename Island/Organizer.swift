@@ -144,12 +144,19 @@ final class Organizer: ObservableObject {
     }
   }
 
+  // Keep the first five samples (including the directory event) at the
+  // normal cadence. Back off only for files still empty after that window.
+  nonisolated static func emptyDelay(after checks: Int, settle: Duration) -> Duration {
+    if checks < 4 { return settle }
+    return settle * (checks == 4 ? 2 : 4)
+  }
+
   private nonisolated static func waitForContent(
     _ names: [String], folder: SortFolder, settle: Duration, signal: AsyncStream<Void>.Continuation
   ) async {
-    var interval = settle
+    var checks = 0
     while !Task.isCancelled {
-      do { try await Task.sleep(for: interval) } catch { return }
+      do { try await Task.sleep(for: emptyDelay(after: checks, settle: settle)) } catch { return }
       for name in names {
         guard !Task.isCancelled else { return }
         if SortFolder.Stamp(folder.fd, name)?.size != 0 {
@@ -157,7 +164,7 @@ final class Organizer: ObservableObject {
           return
         }
       }
-      interval = min(interval * 2, settle * 4)
+      checks += 1
     }
   }
 

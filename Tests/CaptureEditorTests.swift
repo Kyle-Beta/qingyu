@@ -190,10 +190,10 @@ struct CaptureEditorTests {
     let redactions = CaptureRedactions(paths: [mask], in: frame)
     checkLongOCRPanel(image.makeImage()!, excluding: redactions)
     var segments = [Int]()
-    let lines = try! CaptureLine.read(image.makeImage()!, excluding: redactions) { part, total in
+    let lines = try! CaptureLine.read(image.makeImage()!, excluding: redactions, onSegment: { part, total in
       precondition(total == 4)
       segments.append(part)
-    }
+    })
     precondition(segments == [1, 2, 3, 4])
     precondition(lines.map { $0.text.lowercased() } == ["public notice", "center", "public notice", "bottom"])
     for (line, y) in zip(lines, [8800.0, 4500.0, 2250.0, 150.0]) {
@@ -697,6 +697,23 @@ struct CaptureEditorTests {
     _ = NSApplication.shared
     checkRedactions()
     checkLongOCR()
+    for separator in ["\n", "\r", "\r\n", "\u{b}", "\u{c}", "\u{85}", "\u{2028}", "\u{2029}"] {
+      let prefix = "🌊" + separator + "中文" + separator
+      let pasted = prefix + "超长👩‍💻"
+      let parts = CaptureOCRView.translationRows(pasted, count: 3)!
+      precondition(parts.map(String.init) == ["🌊", "中文", "超长👩‍💻"])
+      let row = parts[2]
+      precondition(NSRange(row.startIndex..<row.endIndex, in: row.base)
+        == NSRange(location: prefix.utf16.count, length: "超长👩‍💻".utf16.count))
+      precondition(CaptureOCRView.translationRows(pasted, count: 2) == nil)
+      precondition(CaptureOCRView.translationRows(pasted, count: 4) == nil)
+      precondition(CaptureOCRView.translationRows(prefix + "\u{200b} ", count: 3) == nil)
+      precondition(CaptureOCRView.translationRows(prefix, count: 3) == nil)
+    }
+    precondition(CaptureOCRView.translationRows(String(repeating: "a\n", count: 1_000_000), count: 1) == nil)
+    let veryLong = String(repeating: "长", count: 100_001)
+    precondition(CaptureOCRView.translationRows(veryLong, count: 1)?.first == veryLong[...])
+    print("PASS · translation edits preserve Unicode row ranges and reject extra or invisible rows")
     checkTranslationBounds()
     let bounds = CGRect(x: 0, y: 0, width: 1000, height: 560)
     let panel = TestPanel(
@@ -1587,6 +1604,13 @@ struct CaptureEditorTests {
     restored.draw(stitched.render()!,in:CGRect(x:0,y:0,width:160,height:680))
     precondition(memcmp(restored.data!,page.data!,680*640)==0)
     print("PASS · scroll stitched, duplicate suppression and exact pixel comparison")
+    var polls = 0
+    let partial = stitched.render {
+      polls += 1
+      return polls == 3
+    }
+    precondition(partial == nil && polls == 3, "Stop between strips and discard the partial bitmap")
+    print("PASS · cancelled composition stops drawing additional strips")
     do {
       let cancelled = ScrollSession()
       var cancellations = 0
