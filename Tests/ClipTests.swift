@@ -18,11 +18,234 @@ struct ClipTests {
     }
   }
 
+  private final class LazyFile: NSObject, NSPasteboardItemDataProvider {
+    let file: URL
+    let replacement: URL?
+    init(_ file: URL, replacingFirstWith replacement: URL?) {
+      self.file = file
+      self.replacement = replacement
+    }
+    func pasteboard(_ board: NSPasteboard?, item: NSPasteboardItem,
+                    provideDataForType type: NSPasteboard.PasteboardType) {
+      if let replacement {
+        precondition(board?.setString(replacement.absoluteString, forType: .fileURL) == true)
+      }
+      precondition(item.setString(file.absoluteString, forType: type))
+    }
+  }
+
+  private static func checkFileCopies(on board: NSPasteboard, in scratch: URL) async throws {
+    let first = scratch.appendingPathComponent("笔记 %00 #.txt")
+    let second = scratch.appendingPathComponent("e\u{301} %2F.txt")
+    let other = scratch.appendingPathComponent("另一份.txt")
+    let contents = [Data("first".utf8), Data("second".utf8)]
+    try contents[0].write(to: first)
+    try contents[1].write(to: second)
+    for replacement: URL? in [nil, other] {
+      let history = ClipHistory(board: board)
+      let promised = NSPasteboardItem()
+      let provider = LazyFile(second, replacingFirstWith: replacement)
+      precondition(promised.setDataProvider(provider, forTypes: [.fileURL]))
+      precondition(promised.setString("https://example.invalid/", forType: .URL))
+      board.clearContents()
+      precondition(board.writeObjects([first as NSURL, promised]))
+      let generation = board.changeCount
+      withExtendedLifetime(provider) { history.poll() }
+      precondition(board.changeCount == generation)
+      if let replacement {
+        precondition(board.string(forType: .fileURL) == replacement.absoluteString && history.items.isEmpty)
+      } else {
+        let item = history.items[0]
+        guard case .files(let files) = item.payload else { preconditionFailure() }
+        let bytes = try files.map { try Data(contentsOf: $0) }
+        precondition(files == [first, second] && bytes == contents)
+        precondition(ClipRecord(item).screened(at: ClipPosition(item))?.1.payload == item.payload)
+      }
+    }
+
+    // A publisher can provide the file type before it has a URL. Keep the
+    // transaction pending instead of recording an empty or partial file card.
+    let delayed = ClipHistory(board: board)
+    let generation = board.clearContents()
+    precondition(board.setString("", forType: .fileURL))
+    delayed.poll()
+    precondition(delayed.items.isEmpty)
+    precondition(board.setString(second.absoluteString, forType: .fileURL))
+    for _ in 0..<200 where delayed.items.isEmpty { try await Task.sleep(for: .milliseconds(10)) }
+    precondition(board.changeCount == generation && delayed.items.first?.payload == .files([second]))
+
+    let blocked = ClipHistory(board: board)
+    let base = other.absoluteString
+    let sensitive = scratch.appendingPathComponent("sk-" + String(repeating: "X", count: 24))
+    for raw in ["https://example.invalid/", "file:relative.txt", base + "?query", base + "#fragment",
+                base + "%00.txt", base + "%2Fname", sensitive.absoluteString] {
+      let invalid = NSPasteboardItem()
+      precondition(invalid.setString(raw, forType: .fileURL))
+      precondition(invalid.setString("Title", forType: .string))
+      board.clearContents()
+      precondition(board.writeObjects([other as NSURL, invalid]))
+      blocked.poll()
+      precondition(blocked.items.isEmpty)
+      let legacy = ClipItem(kind: .files, title: "Old", detail: "", searchable: "",
+        payload: .files([other, URL(string: raw)!]), byteCount: base.utf8.count + raw.utf8.count)
+      precondition(ClipRecord(legacy).screened(at: ClipPosition(legacy)) == nil)
+    }
+    // A Finder reference can contain just a file ID on the pasteboard.
+    // Screen the resolved filename without discarding a valid reference.
+    try contents[0].write(to: sensitive)
+    for file in [first, sensitive] {
+      guard let reference = (file as NSURL).fileReferenceURL() as NSURL? else { preconditionFailure() }
+      let history = ClipHistory(board: board)
+      board.clearContents()
+      precondition(board.writeObjects([reference]))
+      history.poll()
+      if file == sensitive {
+        precondition(history.items.isEmpty)
+      } else {
+        guard case .files(let files) = history.items.first?.payload else { preconditionFailure() }
+        let bytes = try files.map { try Data(contentsOf: $0) }
+        precondition(bytes == [contents[0]] && files.first?.lastPathComponent == first.lastPathComponent)
+      }
+    }
+    print("PASS · native and promised files preserve bytes and order, late URLs retry, changed or invalid batches stay private")
+  }
+
+  private static func checkFreshPreviews(on board: NSPasteboard, in scratch: URL, png: Data, jpeg: Data) async throws {
+    let fm = FileManager.default
+    func copy(_ files: [URL]) -> ClipHistory {
+      let history = ClipHistory(board: board)
+      board.clearContents()
+      precondition(board.writeObjects(files as [NSURL]))
+      history.poll()
+      precondition(history.items.first?.isPreviewPending == true)
+      return history
+    }
+    func check(_ history: ClipHistory, showing file: URL?, line: UInt = #line) async throws {
+      for _ in 0..<300 where history.items.first?.isPreviewPending == true {
+        try await Task.sleep(for: .milliseconds(10))
+      }
+      guard let card = history.items.first, !card.isPreviewPending else {
+        preconditionFailure("Initial image decode did not settle", line: line)
+      }
+      precondition(card.previewFile?.url == file && card.isImagePreview == (file != nil), line: line)
+    }
+
+    // poll enqueues the decode on the main actor. Change the file before
+    // yielding so the very first read would otherwise see only the new bytes.
+    let image = scratch.appendingPathComponent("first-read.png")
+    for options: Data.WritingOptions in [[], .atomic] {
+      try png.write(to: image)
+      let history = copy([image])
+      try png.write(to: image, options: options)
+      try await check(history, showing: nil)
+    }
+    let old = scratch.appendingPathComponent("old", isDirectory: true)
+    let incoming = scratch.appendingPathComponent("incoming", isDirectory: true)
+    for folder in [old, incoming] {
+      try fm.createDirectory(at: folder, withIntermediateDirectories: false)
+      try png.write(to: folder.appendingPathComponent("same.png"))
+    }
+    let same = old.appendingPathComponent("same.png")
+    let moved = copy([same])
+    try fm.moveItem(at: old, to: scratch.appendingPathComponent("prior"))
+    try fm.moveItem(at: incoming, to: old)
+    try Data().write(to: old.appendingPathComponent("sibling"))
+    try await check(moved, showing: nil)
+    try await check(copy([same]), showing: same)
+    print("PASS · initial previews reject in-place edits, file and directory replacements until a new copy")
+
+    // A late writer may complete an observed empty or partial file. A
+    // previously existing file moved to a missing path is not a new file.
+    let partial = scratch.appendingPathComponent("partial.png")
+    let partialJPEG = scratch.appendingPathComponent("partial.jpg")
+    let empty = scratch.appendingPathComponent("empty-replaced.png")
+    let replaced = scratch.appendingPathComponent("partial-replaced.png")
+    let absent = scratch.appendingPathComponent("missing.png")
+    let existing = scratch.appendingPathComponent("already-existed.png")
+    try png.write(to: existing)
+    for file in [partial, replaced] { try png.prefix(png.count / 2).write(to: file) }
+    try jpeg.dropLast(2).write(to: partialJPEG)
+    try Data().write(to: empty)
+    let growing = copy([partial])
+    let growingJPEG = copy([partialJPEG])
+    let stale = [copy([empty]), copy([replaced]), copy([absent])]
+    try await Task.sleep(for: .milliseconds(150))
+    precondition(growing.items.first?.isPreviewPending == true && growingJPEG.items.first?.isPreviewPending == true)
+    let trailer = Data(repeating: 0, count: 4096)
+    try (png + trailer).write(to: partial)
+    try (jpeg + trailer).write(to: partialJPEG)
+    for file in [empty, replaced] { try png.write(to: file, options: .atomic) }
+    try fm.moveItem(at: existing, to: absent)
+    try await check(growing, showing: partial)
+    try await check(growingJPEG, showing: partialJPEG)
+    for history in stale { try await check(history, showing: nil) }
+    precondition(growing.releaseThumbnails() == 1)
+    growing.rebuildThumbnail(growing.items[0].id)
+    try await check(growing, showing: partial)
+    print("PASS · delayed image completion requires the original file and a bound thumbnail can rebuild")
+
+    for scenario in ["new", "new-owner", "moved", "removed"] {
+      let folder = scratch.appendingPathComponent(scenario, isDirectory: true)
+      try fm.createDirectory(at: folder, withIntermediateDirectories: false)
+      let late = folder.appendingPathComponent("expected.png")
+      if scenario == "removed" { try png.write(to: late) }
+      let pending = copy([late])
+      if scenario == "removed" { try fm.removeItem(at: late) }
+      try await Task.sleep(for: .milliseconds(150))
+      if scenario == "moved" {
+        try fm.moveItem(at: folder, to: scratch.appendingPathComponent("moved-old"))
+        try fm.createDirectory(at: folder, withIntermediateDirectories: false)
+      }
+      if scenario == "new-owner" { board.clearContents() }
+      try png.write(to: late, options: .atomic)
+      try await check(pending, showing: scenario == "new" ? late : nil)
+    }
+    print("PASS · delayed creation requires an absent path, the original parent and a current copy")
+
+    let bad = try (1...16).map { i in
+      let file = scratch.appendingPathComponent("invalid-\(i).png")
+      try Data(repeating: 0, count: 1024).write(to: file)
+      return file
+    }
+    try await check(copy(Array(bad.prefix(15)) + [image]), showing: image)
+    try await check(copy(bad + [image]), showing: nil)
+    print("PASS · fresh copies still try up to sixteen image candidates")
+  }
+
   static func main() async throws {
     let board = NSPasteboard.withUniqueName()
     defer { board.releaseGlobally() }
     let staging = NSPasteboard.withUniqueName()
     defer { staging.releaseGlobally() }
+    do {
+      let watcher = ClipHistory(board: staging)
+      staging.clearContents()
+      precondition(staging.setData(Data([0xef, 0xbb, 0xbf]) + Data("含字节顺序标记".utf8), forType: .string))
+      watcher.poll()
+      precondition(watcher.canReplaceObservedCopy(staging.changeCount))
+      for mode in ["text", "representation", "concealed", "paused", "ignored", "excluded"] {
+        staging.clearContents()
+        precondition(staging.setString("原有内容 e\u{301}", forType: .string))
+        watcher.poll()
+        let receipt = staging.changeCount
+        precondition(watcher.canReplaceObservedCopy(receipt))
+        switch mode {
+        case "representation": precondition(staging.setString("html", forType: .html))
+        case "concealed": precondition(staging.setData(Data(), forType: .init("org.nspasteboard.ConcealedType")))
+        default:
+          if mode == "paused" { watcher.prepareForDisplay(recording: false, lifetime: 0) }
+          if mode == "ignored" { watcher.ignoreCurrent() }
+          if mode == "excluded" { watcher.excludedApps = ["example.private"] }
+          precondition(staging.setString("原有内容 é", forType: .string))
+        }
+        precondition(staging.changeCount == receipt)
+        // After pause or exclusion there is no authorized copy to compare.
+        let skipped = ["paused", "ignored", "excluded"].contains(mode)
+        precondition(watcher.canReplaceObservedCopy(receipt) == skipped)
+        precondition(watcher.canReplaceObservedCopy(receipt) == (mode != "concealed"))
+      }
+      print("PASS · delayed copy checks only recorded bytes, blocks late privacy markers and allows explicit reselection")
+    }
     board.setString("before launch", forType: .string)
     let history = ClipHistory(board: board)
     let finderTypes = [NSPasteboard.PasteboardType("com.apple.finder.noderef")]
@@ -723,6 +946,7 @@ struct ClipTests {
     let scratch = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: false)
     defer { try? FileManager.default.removeItem(at: scratch) }
+    try await checkFileCopies(on: staging, in: scratch)
     let urls = [
       scratch.appendingPathComponent("A.png"), scratch.appendingPathComponent("资料 待办.txt"),
     ]
@@ -922,6 +1146,8 @@ struct ClipTests {
     precondition(staging.changeCount == copyGeneration)
     precondition(staging.readObjects(forClasses: [NSURL.self]) as? [URL] == [latePNG])
     print("PASS · first Finder copy, delayed PNG, stable ID, unchanged pasteboard and cancellation")
+    try await checkFreshPreviews(on: staging, in: scratch, png: pixels[0],
+                                 jpeg: bitmap.representation(using: .jpeg, properties: [:])!)
 
     let canvas = CGContext(
       data: nil, width: 2000, height: 1000, bitsPerComponent: 8, bytesPerRow: 0,

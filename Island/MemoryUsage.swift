@@ -120,6 +120,7 @@ actor MemorySampler {
           [weak self] _, _ in Task { await self?.invalidate() }
         }
       }
+      guard !Task.isCancelled else { return nil }
       if needsReload { reload(NSWorkspace.shared.runningApplications) }
       return snapshot()
     }
@@ -136,6 +137,17 @@ actor MemorySampler {
       if Self.mainBundle(app.bundleURL) { candidates.append(app) }
     }
     needsReload = false
+  }
+
+  // Launch Services can take long enough for a process to exit or change PID.
+  // Check again between lookups so a cancelled read never starts another one.
+  private func current(_ app: NSRunningApplication, pid: pid_t) -> Bool {
+    guard !Task.isCancelled else { return false }
+    guard !app.isTerminated, app.processIdentifier == pid, app.activationPolicy != .prohibited else {
+      needsReload = true
+      return false
+    }
+    return true
   }
 
   func snapshot() -> MemorySnapshot? {
@@ -157,17 +169,20 @@ actor MemorySampler {
     }
     var nextIcons = [pid_t: Icon]()
     let rows: [MemorySnapshot.Application] = MemorySnapshot.top(sizes) { pid, bytes in
-      guard let app = targets[pid], !app.isTerminated, app.processIdentifier == pid,
-        app.activationPolicy != .prohibited else {
-        needsReload = true
-        return nil
-      }
-      guard let name = MemorySnapshot.displayName(app.localizedName) else {
+      guard let app = targets[pid], current(app, pid: pid) else { return nil }
+      let name = MemorySnapshot.displayName(app.localizedName)
+      guard current(app, pid: pid) else { return nil }
+      guard let name else {
         skipped += 1
         return nil
       }
-      let cached = icons[pid]
-      let icon = cached?.app === app ? cached?.image : app.icon
+      let icon: NSImage?
+      if let cached = icons[pid], cached.app === app {
+        icon = cached.image
+      } else {
+        icon = app.icon
+        guard current(app, pid: pid) else { return nil }
+      }
       if let icon { nextIcons[pid] = (app, icon) }
       return .init(id: pid, name: name, bytes: bytes, icon: icon)
     }

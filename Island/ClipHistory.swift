@@ -38,6 +38,14 @@ enum ClipPayload: Equatable, Codable {
     return ["https://", "http://", "ftp://", "mailto:"].contains { scheme.hasPrefix($0) }
   }
 
+  // The filename is searchable and the URL can enter an encrypted backup.
+  // Apply the same screening to public.file-url and public.url with a raster.
+  fileprivate static func screenedFile(_ raw: String) -> URL? {
+    // A Finder file reference may contain only an ID until it is resolved.
+    guard let url = PasteboardFiles.localURL(raw), !containsAPIKey(raw, url: url.path) else { return nil }
+    return url
+  }
+
   // Look at each representation without rendering untrusted HTML or loading links.
   static func containsAPIKey(_ value: String, url: String?, formats: [String: Data] = [:]) -> Bool {
     screenedFormats(value, url: url, formats: formats, allowPlainCopy: false) == nil
@@ -1045,7 +1053,7 @@ struct ClipItem: Identifiable {
   fileprivate(set) var filePreviewUnavailable = false
   var needsThumbnail: Bool { isPreviewPending }
   var hasImageCard: Bool { isImagePreview || isPreviewPending || kind == .image }
-  fileprivate var previewFile: ClipImages.FileSource?
+  fileprivate(set) var previewFile: ClipImages.FileSource?
   fileprivate(set) var sourceIcon: NSImage? = nil
   fileprivate(set) var sourceName: String?
   fileprivate(set) var sourceBundleID: String?
@@ -1066,6 +1074,12 @@ struct ClipItem: Identifiable {
       !Task.isCancelled
     else { return nil }
     return NSImage(cgImage: result.image, size: .zero)
+  }
+
+  // Copying the same paths again reuses the card ID. A menu must stay
+  // attached to the copy it displayed, including across thumbnail updates.
+  func isSameCopy(as other: Self) -> Bool {
+    id == other.id && searchRevision == other.searchRevision
   }
 
   fileprivate func matches(_ other: Self) -> Bool {
@@ -1110,21 +1124,31 @@ actor ClipImages {
   final class FileSource: Sendable {
     let url: URL
     private let device: dev_t
-    private let inode: ino_t
+    let inode: ino_t
+    let changed: timespec
     private let size: off_t
-    private let changed, modified: timespec
+    private let created, modified: timespec
 
     init(_ url: URL, _ info: stat) {
       self.url = url
       device = info.st_dev
       inode = info.st_ino
       size = info.st_size
+      created = info.st_birthtimespec
       changed = info.st_ctimespec
       modified = info.st_mtimespec
     }
 
+    fileprivate func sameNode(_ info: stat) -> Bool {
+      device == info.st_dev && inode == info.st_ino
+        && created.tv_sec == info.st_birthtimespec.tv_sec && created.tv_nsec == info.st_birthtimespec.tv_nsec
+    }
+
+    // Only an already observed, incomplete file can grow after the copy.
+    fileprivate func grew(_ info: stat) -> Bool { sameNode(info) && size < info.st_size }
+
     func matches(_ info: stat) -> Bool {
-      device == info.st_dev && inode == info.st_ino && size == info.st_size
+      sameNode(info) && size == info.st_size
         && changed.tv_sec == info.st_ctimespec.tv_sec && changed.tv_nsec == info.st_ctimespec.tv_nsec
         && modified.tv_sec == info.st_mtimespec.tv_sec && modified.tv_nsec == info.st_mtimespec.tv_nsec
     }
@@ -1136,6 +1160,7 @@ actor ClipImages {
     let format: String
     let isFullSize: Bool
     var file: FileSource?
+    var wasMissing = false
   }
 
   nonisolated static func candidate(_ url: URL) -> Bool {
@@ -1144,17 +1169,67 @@ actor ClipImages {
       && extensions.contains(url.pathExtension.lowercased())
   }
 
+  private struct Candidate {
+    let url: URL
+    let incomplete: FileSource?
+    var creation: PendingCreation?
+  }
+
+  // Finder may advertise a path before it exists. Only allow a newly born
+  // file after we actually observed ENOENT in the unchanged original parent.
+  // Moving an older file or replacing the directory cannot satisfy this.
+  private struct PendingCreation {
+    let parent: FileSource
+    let observed: UInt64
+
+    init?(_ path: String, since date: Date) {
+      let directory = (path as NSString).deletingLastPathComponent
+      var folder = stat(), check = stat()
+      guard fstatat(AT_FDCWD, directory, &folder, AT_SYMLINK_NOFOLLOW_ANY) == 0,
+        folder.st_mode & S_IFMT == S_IFDIR, folder.st_flags & UInt32(SF_DATALESS) == 0,
+        ClipImages.unchangedSinceCopy(directory, file: folder, date: date) else { return nil }
+      observed = clock_gettime_nsec_np(CLOCK_REALTIME)
+      guard fstatat(AT_FDCWD, path, &check, AT_SYMLINK_NOFOLLOW_ANY) != 0, errno == ENOENT else { return nil }
+      parent = FileSource(URL(filePath: directory, directoryHint: .isDirectory), folder)
+    }
+
+    func permits(_ file: stat) -> Bool {
+      let born = file.st_birthtimespec
+      let seconds = Int(observed / 1_000_000_000)
+      let nanos = Int(observed % 1_000_000_000)
+      var folder = stat()
+      return (born.tv_sec > seconds || (born.tv_sec == seconds && born.tv_nsec >= nanos))
+        && fstatat(AT_FDCWD, parent.url.path, &folder, AT_SYMLINK_NOFOLLOW_ANY) == 0
+        && parent.sameNode(folder)
+    }
+  }
+
+  // ImageIO can return a complete status and a thumbnail for just the
+  // first half of a PNG or JPEG. Check only for a missing terminator. A
+  // backwards search also accepts trailing data and multi-image files.
+  private static let pngEnd = Data([0, 0, 0, 0, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82])
+  private static let jpegEnd = Data([0xff, 0xd9])
+  private static func missingEnd(_ bytes: Data) -> Bool {
+    if bytes.starts(with: [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]) {
+      return bytes.range(of: pngEnd, options: .backwards) == nil
+    }
+    return bytes.starts(with: [0xff, 0xd8, 0xff]) && bytes.range(of: jpegEnd, options: .backwards) == nil
+  }
+
   func load(_ payload: ClipPayload, maxPixel: Int, original: FileSource? = nil,
-            copiedAt: Date? = nil) async -> Preview? {
+            copiedAt: Date? = nil, freshCopy: Bool = false) async -> Preview? {
     guard !Task.isCancelled else { return nil }
     switch payload {
     case .image(let bytes, _):
       return autoreleasepool { render(bytes, maxPixel: maxPixel) }
     case .files(let files):
-      // After cancellation before the first decode, no file identity exists.
-      // Only try the first image candidate, and reject files changed since copy.
+      // Even a new copy can be queued behind another decode. Check the
+      // copy time before trusting any candidate, including the first one.
+      // Rebuilds only use the bound file or the first unbound candidate.
+      let fresh = freshCopy && original == nil && copiedAt != nil
       let sources = original.map { [$0.url] } ?? files
-      var candidates = Array(sources.lazy.filter(Self.candidate).prefix(copiedAt == nil ? 16 : 1))
+      var candidates: [Candidate] = sources.lazy.filter(Self.candidate).prefix(fresh ? 16 : 1)
+        .map { Candidate(url: $0, incomplete: nil) }
       // An advertised file URL may precede a writable file's first complete bytes.
       // Sleep outside the file scope so other cards can decode in the meantime.
       for delay in [0, 80, 180, 360, 700] {
@@ -1163,25 +1238,29 @@ actor ClipImages {
           do { try await Task.sleep(for: .milliseconds(delay)) } catch { return nil }
         }
         guard let excluded = Self.remoteMounts() else { continue }
-        var waiting: [URL] = []
-        for url in candidates {
+        var waiting: [Candidate] = []
+        for candidate in candidates {
           guard !Task.isCancelled else { return nil }
           // Drain temporary file buffers and ImageIO objects before the next
           // candidate, including when a large selection has invalid images.
           let preview: Preview? = autoreleasepool {
-            switch Self.localData(url, excluding: excluded, original: original, copiedAt: copiedAt) {
+            switch Self.localData(candidate, excluding: excluded, original: original, copiedAt: copiedAt) {
             case .skip: break
-            case .waiting: waiting.append(url)
+            case .waiting: waiting.append(candidate)
+            case .missing(let observed):
+              waiting.append(Candidate(url: candidate.url, incomplete: nil, creation: observed))
             case .bytes(let data, let file):
-              if var result = render(data, maxPixel: maxPixel) {
+              let incomplete = data.isEmpty || (fresh && Self.missingEnd(data))
+              if !incomplete, var result = render(data, maxPixel: maxPixel) {
                 result.file = file
+                result.wasMissing = candidate.creation != nil
                 return result
               }
-              if !Task.isCancelled && (data.count < 512
+              if fresh && !Task.isCancelled && (incomplete || data.count < 512
                 || CGImageSourceCreateWithData(data as CFData, nil)
                   .map({ CGImageSourceGetStatus($0) == .statusIncomplete }) == true)
               {
-                waiting.append(url)
+                waiting.append(Candidate(url: candidate.url, incomplete: file, creation: candidate.creation))
               }
             }
             return nil
@@ -1189,7 +1268,7 @@ actor ClipImages {
           if let preview { return preview }
         }
         // Only a fresh Finder copy needs to wait for the writer to finish.
-        if original != nil || copiedAt != nil { return nil }
+        guard fresh else { return nil }
         candidates = waiting
       }
       return nil
@@ -1241,6 +1320,7 @@ actor ClipImages {
 
   private enum FileRead {
     case bytes(Data, FileSource)
+    case missing(PendingCreation)
     case waiting, skip
     static func failure(_ code: Int32) -> Self {
       switch code {
@@ -1250,37 +1330,109 @@ actor ClipImages {
     }
   }
 
-  private static func localData(_ url: URL, excluding mounts: [String], original: FileSource?,
-                                copiedAt: Date?) -> FileRead {
+  private static func withLocalPath<T>(_ url: URL, excluding mounts: [String],
+                                       _ action: (String) -> T?) -> T? {
+    guard url.isFileURL, ["", "localhost"].contains(url.host?.lowercased() ?? "") else { return nil }
     var path = url.path
     if path.hasPrefix("/tmp/") || path.hasPrefix("/var/") { path = "/private" + path }
     guard path.hasPrefix("/"), !path.contains("\0"), !path.contains("//"),
       !path.contains("/../"), !path.contains("/./"),
       !mounts.contains(where: path.lowercased().hasPrefix)
-    else { return .skip }
+    else { return nil }
     // Keep the no-download policy thread-local and synchronous. No suspension
     // may occur until the previous value has been restored.
     let policy = IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES
     let old = getiopolicy_np(policy, IOPOL_SCOPE_THREAD)
     guard old >= 0,
       setiopolicy_np(policy, IOPOL_SCOPE_THREAD, IOPOL_MATERIALIZE_DATALESS_FILES_OFF) == 0
-    else { return .skip }
+    else { return nil }
     defer { _ = setiopolicy_np(policy, IOPOL_SCOPE_THREAD, old) }
     let scoped = url.startAccessingSecurityScopedResource()
     defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+    return action(path)
+  }
+
+  // Before a first decode, there is no inode to match. Moving an existing
+  // directory over a copied path leaves the image's timestamps untouched.
+  // The moved directory and its parent both change, even after a subsequent
+  // sibling write makes the directory's ctime and mtime equal again.
+  private static func unchangedSinceCopy(_ path: String, file: stat, date: Date) -> Bool {
+    let deadline = date.timeIntervalSince1970
+    func newer(_ time: timespec) -> Bool {
+      Double(time.tv_sec) + Double(time.tv_nsec) / 1e9 > deadline
+    }
+    guard !newer(file.st_ctimespec) else { return false }
+    var directory = (path as NSString).deletingLastPathComponent
+    var changedChild = false
+    while !directory.isEmpty {
+      var info = stat()
+      guard !Task.isCancelled, fstatat(AT_FDCWD, directory, &info, AT_SYMLINK_NOFOLLOW_ANY) == 0,
+        info.st_mode & S_IFMT == S_IFDIR, info.st_flags & UInt32(SF_DATALESS) == 0 else { return false }
+      let changed = newer(info.st_ctimespec)
+      if changed && changedChild { return false }
+      if directory == "/" { return true }
+      changedChild = changed
+      directory = (directory as NSString).deletingLastPathComponent
+    }
+    return false
+  }
+
+  // Share one cached mount list per batch, not one per image. Keep the
+  // scope and the no-download policy active until the caller finishes opening
+  // and checking the file, including previously bound thumbnails.
+  struct LocalBatch {
+    private let excluded = ClipImages.remoteMounts()
+
+    func localFile<T>(_ url: URL, _ read: (String, stat) -> T?) -> T? {
+      guard !Task.isCancelled, let excluded else { return nil }
+      return ClipImages.withLocalPath(url, excluding: excluded) { path -> T? in
+        var file = stat()
+        guard fstatat(AT_FDCWD, path, &file, AT_SYMLINK_NOFOLLOW_ANY) == 0,
+          file.st_mode & S_IFMT == S_IFREG, file.st_flags & UInt32(SF_DATALESS) == 0 else { return nil }
+        return read(path, file)
+      } ?? nil
+    }
+
+    func check<T>(_ url: URL, since date: Date, matching original: FileSource?,
+                  _ read: (String, FileSource) -> T?) -> T? {
+      localFile(url) { path, file in
+        if let original {
+          guard original.url == url, original.matches(file) else { return nil }
+          return read(path, original)
+        }
+        guard ClipImages.unchangedSinceCopy(path, file: file, date: date) else { return nil }
+        return read(path, FileSource(url, file))
+      }
+    }
+  }
+
+  private static func localData(_ candidate: Candidate, excluding mounts: [String], original: FileSource?,
+                                copiedAt: Date?) -> FileRead {
+    withLocalPath(candidate.url, excluding: mounts) { path in
+      readFile(candidate, path: path, original: original, copiedAt: copiedAt)
+    } ?? .skip
+  }
+
+  private static func readFile(_ candidate: Candidate, path: String, original: FileSource?, copiedAt: Date?) -> FileRead {
     var metadata = stat()
-    guard fstatat(AT_FDCWD, path, &metadata, AT_SYMLINK_NOFOLLOW_ANY) == 0
-    else { return .failure(errno) }
+    guard fstatat(AT_FDCWD, path, &metadata, AT_SYMLINK_NOFOLLOW_ANY) == 0 else {
+      let code = errno
+      if code == ENOENT, original == nil, candidate.incomplete == nil, candidate.creation == nil,
+        let copiedAt, let observed = PendingCreation(path, since: copiedAt) { return .missing(observed) }
+      return .failure(code)
+    }
     guard metadata.st_mode & S_IFMT == S_IFREG, metadata.st_flags & UInt32(SF_DATALESS) == 0,
       metadata.st_size <= 64 * 1_048_576, !Task.isCancelled
     else { return .skip }
-    if let original, !original.matches(metadata) { return .skip }
-    if let copiedAt {
-      let changed = metadata.st_ctimespec
-      let time = Double(changed.tv_sec) + Double(changed.tv_nsec) / 1e9
-      if time > copiedAt.timeIntervalSince1970 { return .skip }
+    if let creation = candidate.creation, !creation.permits(metadata) { return .skip }
+    if let original {
+      guard original.matches(metadata) else { return .skip }
+    } else if let incomplete = candidate.incomplete {
+      if incomplete.matches(metadata) { return .waiting }
+      guard incomplete.grew(metadata) else { return .skip }
+    } else if candidate.creation == nil, let copiedAt, !unchangedSinceCopy(path, file: metadata, date: copiedAt) {
+      return .skip
     }
-    guard metadata.st_size > 0 else { return .waiting }
     let fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW_ANY)
     guard fd >= 0 else { return .failure(errno) }
     defer { close(fd) }
@@ -1290,8 +1442,9 @@ actor ClipImages {
       fstat(fd, &opened) == 0, opened.st_mode & S_IFMT == S_IFREG,
       opened.st_flags & UInt32(SF_DATALESS) == 0, !Task.isCancelled
     else { return .skip }
-    let source = original ?? FileSource(url, metadata)
+    let source = original ?? FileSource(candidate.url, metadata)
     guard source.matches(opened) else { return .waiting }
+    guard opened.st_size > 0 else { return .bytes(Data(), source) }
     let file = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
     guard let bytes = try? file.read(upToCount: Int(opened.st_size)),
       bytes.count == opened.st_size, fstat(fd, &opened) == 0, source.matches(opened),
@@ -1323,6 +1476,8 @@ final class ClipHistory: ObservableObject {
   }
   let board: NSPasteboard
   private var generation: Int
+  // Only a receipt for an already accepted copy, never a second payload.
+  private var observed: (revision: UUID, count: Int, types: [NSPasteboard.PasteboardType])?
   private var recency: UInt64 = 0
   private var pendingRead: Task<Void, Never>?
   private var pendingScreening: Task<Void, Never>?
@@ -1345,7 +1500,7 @@ final class ClipHistory: ObservableObject {
   // collection must not extend the lifetime of previous copies.
   func prepareForDisplay(recording: Bool, lifetime: Int, now: Date = Date()) {
     expire(after: lifetime, now: now)
-    if recording { poll() } else { cancelPendingRead() }
+    if recording { poll() } else { ignoreCurrent() }
   }
 
   func expire(after seconds: Int, now: Date = Date(), unpinning id: UUID? = nil) {
@@ -1372,6 +1527,7 @@ final class ClipHistory: ObservableObject {
   }
 
   private func begin(_ current: Int) {
+    observed = nil
     cancelPendingRead()
     generation = current
   }
@@ -1426,7 +1582,7 @@ final class ClipHistory: ObservableObject {
     guard allowed(entries) else { return true }
     let originalTypes = first.types
     var waiting = originalTypes.isEmpty
-    guard let snapshot = read(first, count: entries.count, waiting: &waiting, lastAttempt: lastAttempt)
+    guard let snapshot = read(entries, waiting: &waiting, lastAttempt: lastAttempt)
     else { return !waiting }
     switch snapshot {
     case .item(let item, let url):
@@ -1463,9 +1619,9 @@ final class ClipHistory: ObservableObject {
 
   private func liveText(_ current: Int, source: NSRunningApplication?) -> TextCopy? {
     guard canRead(current, source: source), let live = board.pasteboardItems,
-      let first = live.first, allowed(live) else { return nil }
+      allowed(live) else { return nil }
     var waiting = false
-    guard case .text(let copy) = read(first, count: live.count, waiting: &waiting, lastAttempt: true),
+    guard case .text(let copy) = read(live, waiting: &waiting, lastAttempt: true),
       !copy.types.contains(.URL) || copy.url != nil,
       !copy.types.contains(.html) || copy.formats[NSPasteboard.PasteboardType.html.rawValue] != nil,
       !copy.types.contains(.rtf) || copy.formats[NSPasteboard.PasteboardType.rtf.rawValue] != nil
@@ -1492,9 +1648,9 @@ final class ClipHistory: ObservableObject {
       guard let currentURL = first.string(forType: .URL),
         currentURL.utf8.elementsEqual(url.utf8) else { return }
     } else if case .files(let urls) = item.payload {
-      guard let currentFiles = board.readObjects(
-        forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
-        currentFiles == urls else { return }
+      // The original native URLs have already been screened. Require the
+      // same bytes in the same order without parsing every address again.
+      guard matchesRecordedFiles(urls) else { return }
     }
     guard board.changeCount == current, generation == current else { return }
     var updated = items
@@ -1531,6 +1687,7 @@ final class ClipHistory: ObservableObject {
     for id in Array(previews.keys) where !updated.contains(where: { $0.id == id }) {
       previews.removeValue(forKey: id)?.cancel()
     }
+    observed = (next.searchRevision, live.count, types)
     items = updated
     if keepPendingImage { return }
     previews.removeValue(forKey: next.id)?.cancel()
@@ -1630,6 +1787,55 @@ final class ClipHistory: ObservableObject {
     items = updated
   }
 
+  private func matchesRecordedFiles(_ urls: [URL]) -> Bool {
+    guard let live = board.readObjects(forClasses: [NSURL.self],
+      options: [.urlReadingFileURLsOnly: true]) as? [URL], live.count == urls.count else { return false }
+    return zip(live, urls).allSatisfy { $0.absoluteString.utf8.elementsEqual($1.absoluteString.utf8) }
+  }
+
+  // Owners can replace a representation without advancing changeCount. After
+  // an asynchronous file check compare only representations already recorded
+  // during this transaction. Do not inspect paused, excluded or unknown boards.
+  func canReplaceObservedCopy(_ expected: Int) -> Bool {
+    guard board.changeCount == expected else { return false }
+    guard expected == generation, let receipt = observed,
+      let copy = items.first(where: { $0.searchRevision == receipt.revision }) else { return true }
+    guard canRead(expected, source: nil), let live = board.pasteboardItems, allowed(live) else { return false }
+    guard live.count == receipt.count, let first = live.first, first.types == receipt.types else {
+      if observed?.revision == receipt.revision { observed = nil }
+      return false
+    }
+    let matches: Bool
+    switch copy.payload {
+    case .text(let text, let link, let formats):
+      // Use the same decoding as poll (including a possible UTF-8 BOM),
+      // then compare the bytes without Unicode normalization.
+      func same(_ value: String?, _ expected: String) -> Bool {
+        guard let value, value.utf16.count == expected.utf16.count else { return false }
+        return Data(value.utf8) == Data(expected.utf8)
+      }
+      let current = link == nil ? nil : first.string(forType: .URL)
+      let value = receipt.types.contains(.string) ? first.string(forType: .string) : current
+      matches = same(value, text) && (link.map { same(current, $0) } ?? true)
+        && formats.allSatisfy { first.data(forType: .init($0.key)) == $0.value }
+    case .image(let data, let type):
+      matches = first.data(forType: .init(type)) == data
+    case .files(let urls):
+      if receipt.types.contains(.fileURL) {
+        matches = matchesRecordedFiles(urls)
+      } else {
+        matches = first.string(forType: .URL).flatMap(PasteboardFiles.localURL) == urls.first
+      }
+    }
+    // A second, explicit action can supersede a changed copy. Do not adopt
+    // the replacement as a new history entry or undo an in-flight pause.
+    guard !Task.isCancelled, canRead(expected, source: nil), observed?.revision == receipt.revision,
+      let final = board.pasteboardItems, allowed(final), board.changeCount == expected else { return false }
+    let unchanged = matches && final.count == receipt.count && final.first?.types == receipt.types
+    if !unchanged { observed = nil }
+    return unchanged
+  }
+
   @discardableResult
   func write(_ item: ClipItem, plain: Bool = false) -> Bool {
     write([item], plain: plain)
@@ -1637,7 +1843,8 @@ final class ClipHistory: ObservableObject {
 
   @discardableResult
   func write(_ items: [ClipItem], plain: Bool = false) -> Bool {
-    guard let objects = Self.objects(for: items, plain: plain) else { return false }
+    let current = board.changeCount
+    guard let objects = Self.objects(for: items, plain: plain), board.changeCount == current else { return false }
     board.clearContents()
     defer { ignoreCurrent() }
     guard board.writeObjects(objects) else { return false }
@@ -1843,9 +2050,10 @@ final class ClipHistory: ObservableObject {
   }
 
   private func read(
-    _ entry: NSPasteboardItem, count: Int, waiting: inout Bool,
-    lastAttempt: Bool
+    _ entries: [NSPasteboardItem], waiting: inout Bool, lastAttempt: Bool
   ) -> Snapshot? {
+    guard let entry = entries.first else { return nil }
+    let count = entries.count
     let images = [
       (NSPasteboard.PasteboardType.png, "PNG"), (.init("public.jpeg"), "JPEG"),
       (.init("public.heic"), "HEIC"), (.init("public.heif"), "HEIF"),
@@ -1866,19 +2074,25 @@ final class ClipHistory: ObservableObject {
     if hasFile || (mixed && url.map({ ClipPayload.schemePrefix($0).hasPrefix("file:") }) == true) {
       let urls: [URL]
       if hasFile {
-        guard let files = board.readObjects(
-          forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
-          files.count == count else {
-          waiting = true
-          return nil
+        // AppKit may return a non-file URL even with urlReadingFileURLsOnly.
+        // Check every declared value before retaining the native URL objects.
+        var expected = [URL]()
+        var size = 0
+        for item in entries {
+          guard item.types.contains(.fileURL), let raw = item.string(forType: .fileURL),
+            !raw.isEmpty else {
+            waiting = true
+            return nil
+          }
+          size += raw.utf8.count
+          guard size <= Self.mib, let file = ClipPayload.screenedFile(raw) else { return nil }
+          expected.append(file)
         }
+        guard let files = PasteboardFiles.read(board, matching: expected) else { return nil }
         urls = files
       } else {
         guard count == 1, let url, url.utf8.count < 8192,
-          let file = URL(string: url), file.isFileURL, file.path.hasPrefix("/"),
-          file.host == nil || file.host == "" || file.host?.lowercased() == "localhost", file.port == nil,
-          file.user == nil, file.password == nil, file.query == nil, file.fragment == nil,
-          !ClipPayload.containsAPIKey(url, url: nil) else { return nil }
+          let file = ClipPayload.screenedFile(url) else { return nil }
         urls = [file]
       }
       guard let first = urls.first else { return nil }
@@ -2056,15 +2270,17 @@ final class ClipHistory: ObservableObject {
 
   private func loadThumbnail(_ card: ClipItem, freshCopy: Bool = false) {
     let id = card.id, payload = card.payload, original = card.previewFile
-    let copiedAt = freshCopy || original != nil ? nil : card.date
+    let copiedAt = original == nil ? card.date : nil
+    let change = generation
     previews[id] = Task(priority: .utility) { [weak self] in
-      let result = await ClipImages.shared.load(payload, maxPixel: 512, original: original, copiedAt: copiedAt)
+      let result = await ClipImages.shared.load(payload, maxPixel: 512, original: original,
+                                                copiedAt: copiedAt, freshCopy: freshCopy)
       guard !Task.isCancelled, let self else { return }
       self.previews[id] = nil
       guard let index = self.items.firstIndex(where: { $0.id == id }) else { return }
       var item = self.items[index]
       item.isPreviewPending = false
-      guard let result else {
+      guard let result, !result.wasMissing || (self.generation == change && self.board.changeCount == change) else {
         if !freshCopy, case .files(let urls) = payload, let first = urls.first {
           // Do not leave a failed rebuild in the image filter indefinitely,
           // or route a queued Space press to the command panel.
@@ -2133,6 +2349,11 @@ struct ClipRecord: Codable {
   // Backups use the same screening as live copies. A changed payload needs
   // a fresh revision so the next save replaces the old encrypted record.
   func screened(at position: ClipPosition) -> (ClipPosition, ClipRecord)? {
+    if case .files(let urls) = payload {
+      guard !urls.isEmpty, urls.count <= 1_024,
+        urls.allSatisfy({ ClipPayload.screenedFile($0.absoluteString) != nil }) else { return nil }
+      return (position, self)
+    }
     guard case .text(let value, let url, let formats) = payload else { return (position, self) }
     guard let safe = ClipPayload.screenedFormats(
       value, url: url, formats: formats, allowPlainCopy: kind == .text

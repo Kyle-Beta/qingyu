@@ -303,7 +303,7 @@ final class Model: NSObject, ObservableObject, NSSharingServiceDelegate {
       if fileSearch != nil {
         if entries.isEmpty { fileSearch = nil } else { updateMatches() }
       }
-      if capture.image != nil { capture.prune(shelfURLs) }
+      capture.prune()
     }
   }
   func moveEntry(_ id: UUID, by step: Int) {
@@ -571,7 +571,8 @@ final class Model: NSObject, ObservableObject, NSSharingServiceDelegate {
     try? FileManager.default.removeItem(at: scratch)
   }
 
-  func add(_ urls: [URL], refreshImages: Bool = true) {
+  func add(_ urls: [URL], refreshImages: Bool = true,
+           checkedImages: [URL: CommandImageSource.Identity] = [:]) {
     guard !busy else { return }
     closePreview()
     editing = false
@@ -581,12 +582,17 @@ final class Model: NSObject, ObservableObject, NSSharingServiceDelegate {
     resetArchive()
     var seen = Set(entries.map { $0.url.standardizedFileURL })
     var repeated = Set<URL>()
+    func imported(_ url: URL, id: UUID = UUID()) -> Entry {
+      let entry = Entry(url, id: id)
+      if entry.kind == .image { entry.imageSource = checkedImages[url.standardizedFileURL]?.source }
+      return entry
+    }
     let additions = urls.filter {
       let key = $0.standardizedFileURL
       if seen.insert(key).inserted { return true }
       repeated.insert(key)
       return false
-    }.map(Entry.init)
+    }.map { imported($0) }
     if repeated.isEmpty {
       entries.append(contentsOf: additions)
     } else {
@@ -594,10 +600,14 @@ final class Model: NSObject, ObservableObject, NSSharingServiceDelegate {
       // a removal must not silently authorize a different image at this path.
       var refreshed = Set<UUID>()
       entries = entries.map { entry in
-        guard repeated.contains(entry.url.standardizedFileURL),
-          entry.kind == .archive || (refreshImages && entry.kind == .image) else { return entry }
+        let key = entry.url.standardizedFileURL
+        guard repeated.contains(key) else { return entry }
+        if !refreshImages, entry.imageSource == nil, let checked = checkedImages[key], checked.matches(entry) {
+          entry.imageSource = checked.source
+        }
+        guard entry.kind == .archive || (refreshImages && entry.kind == .image) else { return entry }
         if entry.kind == .image { refreshed.insert(entry.id) }
-        return Entry(entry.url, id: entry.id)
+        return imported(entry.url, id: entry.id)
       } + additions
       if !refreshed.isEmpty {
         if let image = capture.image, repeated.contains(image.standardizedFileURL) { capture.resetOCR() }
@@ -710,9 +720,8 @@ final class Model: NSObject, ObservableObject, NSSharingServiceDelegate {
     do {
       // Preserve AppKit's file URL objects for a normal Finder drop. A
       // partial read must not discard the non-file items in a mixed batch.
-      if snapshot.fileURLsOnly,
-        let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
-        urls.count == items.count {
+      if snapshot.fileURLsOnly {
+        guard let urls = snapshot.readFiles(pb) else { throw IslandError("文件已变化，请重新复制。") }
         files = urls
       } else {
         for item in items {

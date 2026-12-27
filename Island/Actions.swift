@@ -40,6 +40,8 @@ enum Kind: String {
 
 final class Entry: Identifiable {
   let id: UUID
+  // A repeated import keeps the row selected but invalidates old search hits.
+  let searchRevision = UUID()
   let url: URL
   let kind: Kind
   let archiveSource: ArchiveTool.Source?

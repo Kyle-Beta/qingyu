@@ -2,8 +2,23 @@ import AppKit
 
 enum CommandInput {
   case text(String)
-  case files([URL])
+  case files([URL], origin: FileOrigin = .selection(Date()))
   case image(Data, NSPasteboard.PasteboardType, masks: CaptureRedactions = .empty)
+
+  enum FileOrigin {
+    case selection(Date)
+    case shelf([Entry])
+    case history(revision: UUID, copiedAt: Date, preview: ClipImages.FileSource?, unavailable: Bool)
+  }
+
+  init(_ item: ClipItem) {
+    if case .files(let urls) = item.payload {
+      self = .files(urls, origin: .history(revision: item.searchRevision, copiedAt: item.date,
+                                          preview: item.previewFile, unavailable: item.filePreviewUnavailable))
+    } else {
+      self.init(item.payload)
+    }
+  }
 
   init(_ payload: ClipPayload) {
     switch payload {
@@ -14,19 +29,17 @@ enum CommandInput {
   }
 
   @MainActor static func read(_ board: NSPasteboard) -> Self? {
+    let received = Date()
     guard let snapshot = Model.PasteSnapshot(board) else { return nil }
     let items = snapshot.entries
     let result: Self
-    if snapshot.fileURLsOnly,
-      let urls = board.readObjects(
-        forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
-      urls.count == items.count
-    {
-      result = .files(urls)
+    if snapshot.fileURLsOnly {
+      guard let urls = snapshot.readFiles(board) else { return nil }
+      result = .files(urls, origin: .selection(received))
     } else if items.count == 1, let entry = items.first {
       let item = entry.item
       if let file = entry.file {
-        result = .files([file])
+        result = .files([file], origin: .selection(received))
       } else if let marked = entry.marked {
         result = .image(marked.data, marked.type, masks: marked.masks)
       } else if let type = item.availableType(from: Model.pasteImageFormats.map(\.0)),
@@ -60,14 +73,14 @@ enum CommandInput {
   }
   var kinds: [Kind] {
     switch self {
-    case .files(let urls): return urls.map { Kind.of($0, isDirectory: $0.hasDirectoryPath) }
+    case .files(let urls, _): return urls.map { Kind.of($0, isDirectory: $0.hasDirectoryPath) }
     case .image: return [.image]
     case .text: return []
     }
   }
   var preview: String {
     switch self {
-    case .files(let urls):
+    case .files(let urls, _):
       return (urls.first?.lastPathComponent ?? "") + (urls.count > 1 ? " 等 \(urls.count) 项" : "")
     case .image(let data, _, _):
       return "剪贴板图片 · "

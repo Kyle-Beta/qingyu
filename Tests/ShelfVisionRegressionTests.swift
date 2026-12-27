@@ -41,27 +41,50 @@ func checkShelfVision(in scratch: URL) async throws {
   let masks = try CaptureRedactions.restore([hidden.box])
   try masks.store(on: url)
   let defaults = capture.recognitionOptions
-  guard case .seconds(12) = defaults.timeout, case .seconds(24) = defaults.firstLimit else {
+  guard case .seconds(let idle) = defaults.timeout, idle == 12,
+    case .seconds(let first) = defaults.firstLimit, first == 45 else {
     preconditionFailure("Unexpected shelf OCR budget")
   }
+  // An already expired segment must report a timeout even when the detector
+  // throws before the timer runs. Preserve ordinary errors inside the budget.
+  for expired in [true, false] {
+    capture.recognitionOptions = .init(firstLimit: expired ? .nanoseconds(0) : .seconds(4)) { _ in
+      throw CocoaError(.fileReadUnknown)
+    }
+    capture.receive(url, model: model)
+    try await wait { !capture.reading }
+    precondition(capture.recognitionState == (expired ? .timedOut : .failed))
+    precondition(capture.canRetry && capture.text.isEmpty)
+  }
+  print("PASS · shelf OCR distinguishes deadline expiry from an in-budget detector failure")
+
+  // Reproduce a 27-second model compilation on a scaled clock. The old
+  // 24-second cutoff expired before the first strip could finish.
+  let tick = 40
   let cold = ShelfDetector()
-  capture.recognitionOptions = .init(timeout: .milliseconds(250), firstLimit: .seconds(4)) { loaded in
+  capture.recognitionOptions = .init(
+    timeout: .milliseconds(idle * tick), firstLimit: .milliseconds(first * tick)
+  ) { loaded in
     precondition(loaded.savedBoxes == masks.savedBoxes)
     return cold.read([hidden, visible])
   }
   capture.receive(url, model: model)
+  try await wait { cold.starts == 1 }
+  let ready = ContinuousClock.now + .milliseconds(27 * tick)
   try await wait { capture.recognitionState == .waiting }
   model.memoryCleanup.start(model)
   try await wait { !model.memoryCleanup.running }
-  precondition(capture.reading && capture.text.isEmpty && !capture.canRetry)
+  try await ContinuousClock().sleep(until: ready)
+  precondition(capture.recognitionState == .waiting && capture.text.isEmpty && !capture.canRetry)
   cold.release()
   try await wait { !capture.reading }
   precondition(cold.starts == 1 && !capture.failed && capture.text == "visible")
-  print("PASS · cold shelf OCR continues one request through cleanup and preserves exclusion masks")
+  print("PASS · shelf OCR survives a scaled 27-second cold start and cleanup with one masked request")
 
   let expired = ShelfDetector()
-  capture.recognitionOptions.firstLimit = .milliseconds(550)
-  capture.recognitionOptions.detect = { _ in expired.read([visible]) }
+  capture.recognitionOptions = .init(timeout: .milliseconds(250), firstLimit: .milliseconds(550)) { _ in
+    expired.read([visible])
+  }
   capture.receive(url, model: model)
   try await wait { capture.recognitionState == .timedOut }
   precondition(capture.failed && capture.canRetry && capture.text.isEmpty && expired.starts == 1)
@@ -190,6 +213,52 @@ func checkShelfVision(in scratch: URL) async throws {
     }
   }
   print("PASS · shelf retries, early cancellation, renames, undo and implicit commands retain source and mask identity")
+
+  // Switching to another entry at the very same path must also retire the
+  // search revision and retry authorization, including during a blocked read.
+  enum GroupRead: CaseIterable { case complete, timedOut, cancelled, pending }
+  for state in GroupRead.allCases {
+    let item = Model(), detector = ShelfDetector()
+    item.scratch = model.scratch
+    let source = item.scratch.appendingPathComponent("group-\(state).png")
+    try png.write(to: source)
+    try CaptureRedactions.excludeAll.store(on: source)
+    let previous = item.groupName
+    item.add([source])
+    let previousID = item.selectedID
+    item.switchGroup("Other")
+    try png.write(to: source, options: .atomic)
+    let ocr = item.capture
+    ocr.recognitionOptions.detect = { _ in
+      switch state {
+      case .complete: return [visible]
+      case .timedOut: throw CaptureVision.Timeout()
+      case .cancelled, .pending: return detector.read([visible])
+      }
+    }
+    ocr.receive(source, model: item)
+    switch state {
+    case .complete: try await wait { ocr.text == visible.text }
+    case .timedOut: try await wait { ocr.canRetry && ocr.recognitionState == .timedOut }
+    case .cancelled, .pending:
+      try await wait { detector.starts == 1 }
+      if state == .cancelled {
+        ocr.cancelRecognition()
+        precondition(ocr.canRetry)
+      }
+    }
+    let revision = ocr.textID
+    item.switchGroup(previous)
+    precondition(item.selectedID == previousID && item.entries.first?.url == source)
+    precondition(ocr.image == nil && ocr.text.isEmpty && ocr.textID != revision)
+    precondition(!ocr.canRetry && ocr.recognitionState == .idle)
+    if detector.starts > 0 {
+      detector.release()
+      try await wait { detector.returned }
+      precondition(ocr.text.isEmpty && ocr.recognitionState == .idle)
+    }
+  }
+  print("PASS · switching shelf groups invalidates same-path OCR results, retries and pending reads")
 
   // All replacement targets predate receipt, so checking only the opened
   // image's ctime would silently adopt a different, unmarked screenshot.

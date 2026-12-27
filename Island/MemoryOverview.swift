@@ -3,20 +3,14 @@ import SwiftUI
 struct MemoryOverview: View {
   @ObservedObject var model: Model
   @State private var snapshot: MemorySnapshot?
-  @State private var windowVisible = false
 
-  private var sampling: Bool {
-    windowVisible && model.showingMemory && !model.memoryCleanup.running
-  }
+  private var sampling: Bool { model.showingMemory && !model.memoryCleanup.running }
 
   var body: some View {
     MemoryDetail(model: model, snapshot: snapshot)
-      .onMemoryWindowVisibilityChange { visible in
-        windowVisible = visible
+      .memoryWindowTask(enabled: sampling, priority: .utility, changed: { visible in
         if !visible { snapshot = nil }
-      }
-      .task(id: sampling, priority: .utility) {
-        guard sampling, !Task.isCancelled else { return }
+      }) {
         let sampler = MemorySampler()
         while !Task.isCancelled && sampling {
           guard let next = await sampler.sample(), !Task.isCancelled, sampling else { return }

@@ -296,6 +296,7 @@ struct IslandTests {
     try await checkMemorySampling()
     try await checkClipMemory(in: scratch)
     try await checkShelfVision(in: scratch)
+    try await checkCommandImages(in: scratch)
     do {
       let bounds = CGRect(x: 0, y: 0, width: 1440, height: 900)
       let region = RecordingRegionPicker.selection(from: CGPoint(x: 295, y: 160),
@@ -940,8 +941,9 @@ struct IslandTests {
     model.capture.receive(fixture, model: model)
     precondition(model.capture.image == fixture, "OCR import failed")
     precondition(model.organizer.protectedPaths().contains(fixture.standardizedFileURL.path))
-    for _ in 0..<600 {
-      if !model.capture.reading { break }
+    // Allow both the queue deadline and one full cold-start interval.
+    let ocrDeadline = ContinuousClock.now + .seconds(60)
+    while model.capture.reading && ContinuousClock.now < ocrDeadline {
       try await Task.sleep(for: .milliseconds(50))
     }
     precondition(!model.capture.reading && !model.capture.failed, "OCR failed or timed out")
@@ -1196,7 +1198,7 @@ struct IslandTests {
       let open = model.openCommands
       defer { model.openCommands = open }
       var files: [URL]?
-      model.openCommands = { if case .files(let urls) = $0 { files = urls } }
+      model.openCommands = { if case .files(let urls, _) = $0 { files = urls } }
       key(49, " ")
       precondition(files == note.files && clips.previewID == nil && state.query.isEmpty)
     }

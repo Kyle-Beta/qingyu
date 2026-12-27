@@ -364,7 +364,7 @@ struct IslandView: View {
       Spacer(minLength: 2)
       if CommandPalette.smart && (files || (model.editing && !model.draft.isEmpty)) {
         tool("sparkles", "推荐操作") {
-          model.openCommands(model.editing ? .text(model.draft) : .files(model.shelfURLs))
+          model.openCommands(model.editing ? .text(model.draft) : .files(model.shelfURLs, origin: .shelf(model.entries)))
         }
       }
       if files {
