@@ -91,20 +91,53 @@ struct RenameStep: Identifiable {
 extension Model {
   var canRenameFiles: Bool { canFindFile && fileSearch == nil && !renaming }
 
+  func applyRenames(_ steps: [RenameStep]) async -> (moved: [RenameStep], error: String?) {
+    // A rename changes ctime even when the bytes and exclusions stay intact.
+    // Bind unviewed images to their pre-rename source before moving them.
+    let paths = Set(steps.filter(\.changed).map(\.from))
+    let pending = (entries + parked.values.flatMap(\.entries)).filter {
+      $0.kind == .image && paths.contains($0.url) && $0.imageSource == nil
+    }
+    let received = pending.map { ($0.id, $0.url, $0.imageReceivedAt, $0.receivedInode) }
+    let managedRoot = scratch.standardizedFileURL.path
+    let (result, bindings) = await Task.detached {
+      var bindings = [UUID: CaptureRedactions.OCRSource.Identity]()
+      for (id, url, time, inode) in received {
+        // Renaming must not download an unmaterialized file for a thumbnail.
+        var info = stat()
+        guard lstat(url.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+          info.st_flags & UInt32(SF_DATALESS) == 0 else { continue }
+        let managed = url.deletingLastPathComponent().standardizedFileURL.path == managedRoot
+        do {
+          let file = try CaptureRedactions.OCRSource(url, managed: managed)
+          try file.validateReceived(at: time, inode: inode)
+          bindings[id] = try file.identity()
+        } catch { continue }
+      }
+      return (RenameStep.apply(steps), bindings)
+    }.value
+    for entry in pending where entry.imageSource == nil { entry.imageSource = bindings[entry.id] }
+    syncRenamed(result.moved)
+    return result
+  }
+
   func syncRenamed(_ steps: [RenameStep]) {
     guard !steps.isEmpty else { return }
     let changes = Dictionary(uniqueKeysWithValues: steps.map { ($0.from, $0.to) })
-    let updated = entries.map { old in
+    func renamedEntry(_ old: Entry) -> Entry {
       guard let url = changes[old.url] else { return old }
       // Preserve the association with the selected row, thumbnail and recovery copy.
-      return Entry(url, id: old.id)
+      let updated = Entry(url, id: old.id)
+      updated.imageSource = old.imageSource
+      updated.imageReceivedAt = old.imageReceivedAt
+      updated.receivedInode = old.receivedInode
+      return updated
     }
+    let updated = entries.map(renamedEntry)
     if let image = capture.image, let target = changes[image] { capture.renamed(to: target) }
     for key in Array(parked.keys) {
       guard var group = parked[key] else { continue }
-      group.entries = group.entries.map { entry in
-        changes[entry.url].map { Entry($0, id: entry.id) } ?? entry
-      }
+      group.entries = group.entries.map(renamedEntry)
       parked[key] = group
     }
     entries = updated
@@ -153,8 +186,7 @@ struct RenameEditor: View {
     model.renaming = true
     Task { @MainActor in
       defer { model.renaming = false; saving = false }
-      let result = await Task.detached { RenameStep.apply(batch) }.value
-      model.syncRenamed(result.moved)
+      let result = await model.applyRenames(batch)
       if undo {
         let restored = Set(result.moved.map(\.from))
         applied.removeAll { restored.contains($0.to) }

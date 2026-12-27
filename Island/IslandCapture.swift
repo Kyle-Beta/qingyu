@@ -11,10 +11,36 @@ final class IslandCapture: ObservableObject {
   // A fresh recognition (even at the same path) invalidates the previous search row.
   private(set) var textID = UUID()
   @Published private(set) var text = "" { didSet { textID = UUID() } }
-  @Published private(set) var reading = false
-  @Published private(set) var failed = false
+  enum RecognitionState {
+    case idle, reading, waiting, cancelled, timedOut, busy, failed, sourceChanged
+  }
+  @Published private(set) var recognitionState = RecognitionState.idle
+  var reading: Bool { recognitionState == .reading || recognitionState == .waiting }
+  var failed: Bool { [.timedOut, .busy, .failed, .sourceChanged].contains(recognitionState) }
+  var canRetry: Bool {
+    originalSource != nil && recognitionState != .sourceChanged && (failed || recognitionState == .cancelled)
+  }
+  var recognitionStatus: String {
+    switch recognitionState {
+    case .idle: text.isEmpty ? "未找到文字" : "已识别 \(text.count) 字"
+    case .reading: "正在识别…"
+    case .waiting: "本机识别较慢，正在等待…"
+    case .cancelled: canRetry ? "已取消识别" : "已取消，请重新添加图片"
+    case .timedOut: "识别超时"
+    case .busy: "本机识别繁忙"
+    case .failed: "识别失败"
+    case .sourceChanged: "无法确认原图，请重新添加"
+    }
+  }
   private var selection: Task<Void, Never>?
   private var recognition: Task<Void, Never>?
+  private var recognitionID: UUID?
+  private weak var sourceModel: Model?
+  private var sourceEntryID: UUID?
+  private var originalSource: CaptureRedactions.OCRSource.Identity?
+  private var sourceEntry: Entry? {
+    sourceModel?.entries.first { $0.id == sourceEntryID && $0.url == image }
+  }
   private let captureEditor = CaptureEditor()
   var recentImages:[NSImage] {captureEditor.recent}
   private var editor: SnipCapture?
@@ -192,40 +218,118 @@ final class IslandCapture: ObservableObject {
   }
 
   func receive(_ url: URL, model: Model, systemFile: Bool = false) {
-    guard !model.busy, model.outcome == nil,
-      systemFile || url.deletingLastPathComponent().standardizedFileURL.path == model.scratch.standardizedFileURL.path
-    else { return }
+    let receivedAt = clock_gettime_nsec_np(CLOCK_REALTIME)
+    let managed = url.deletingLastPathComponent().standardizedFileURL.path == model.scratch.standardizedFileURL.path
+    guard !model.busy, model.outcome == nil, systemFile || managed else { return }
     resetOCR()
-    model.add([url])
-    image = url
-    recognizeImage(at: url, managed: url.deletingLastPathComponent().standardizedFileURL.path
-      == model.scratch.standardizedFileURL.path)
+    model.add([url], refreshImages: false)
+    guard let entry = model.entries.first(where: { $0.url.standardizedFileURL == url.standardizedFileURL })
+    else { return }
+    sourceModel = model
+    sourceEntryID = entry.id
+    image = entry.url
+    originalSource = entry.imageSource
+    recognizeImage(at: entry.url, managed: managed || entry.imageSource?.managed == true,
+                   receivedAt: min(receivedAt, entry.imageReceivedAt), inode: entry.receivedInode)
   }
 
   func renamed(to url: URL) {
     guard image != nil else { return }
     image = url
     if reading {
-      recognition?.cancel()
-      recognizeImage(at: url, managed: managedImage)
+      // A rename before the first source check cannot safely transfer an
+      // unverified path to a fresh request.
+      guard let originalSource else {
+        stopRecognition()
+        recognitionState = .sourceChanged
+        return
+      }
+      recognizeImage(at: url, managed: originalSource.managed)
     }
   }
 
-  private var managedImage = false
-  private func recognizeImage(at url: URL, managed: Bool) {
-    managedImage = managed
-    reading = true
-    recognition = Task { [weak self] in
-      do {
-        let result = try await Self.recognize(url, managed: managed)
-        guard !Task.isCancelled else { return }
-        self?.text = result
-      } catch {
-        guard !Task.isCancelled else { return }
-        self?.failed = true
+  private func stopRecognition() {
+    recognitionID = nil
+    recognition?.cancel()
+    recognition = nil
+  }
+
+  func cancelRecognition() {
+    guard reading else { return }
+    stopRecognition()
+    recognitionState = .cancelled
+  }
+
+  func retryRecognition() {
+    guard canRetry, let image, let originalSource else { return }
+    // Reopen the current source and validate its masks again without re-adding
+    // the file or inferring a different managed status after a rename.
+    recognizeImage(at: image, managed: originalSource.managed)
+  }
+
+  #if INTEGRATION
+  var recognitionOptions = RecognitionOptions()
+  #else
+  private let recognitionOptions = RecognitionOptions()
+  #endif
+
+  private func recognizeImage(at url: URL, managed: Bool, receivedAt: UInt64? = nil, inode: UInt64? = nil) {
+    stopRecognition()
+    let id = UUID()
+    recognitionID = id
+    recognitionState = .reading
+    let expected = originalSource
+    let options = recognitionOptions
+    let onSlow: @Sendable () -> Void = { [weak self] in
+      Task { @MainActor in
+        guard let self, self.recognitionID == id, self.reading else { return }
+        self.recognitionState = .waiting
       }
-      self?.reading = false
     }
+    recognition = Task { [weak self] in
+      let result: Result<String, Error>
+      do {
+        let (file, identity) = try await Self.openSource(
+          url, managed: managed, receivedAt: expected == nil ? receivedAt : nil, inode: inode)
+        guard !Task.isCancelled, self?.recognitionID == id else { return }
+        // A preview may have completed during the open. Both readers must
+        // agree on the same entry before handing any pixels to Vision.
+        guard let entry = self?.sourceEntry, expected == nil || expected == identity,
+          entry.imageSource == nil || entry.imageSource == identity else {
+          throw CaptureRedactions.OCRSource.Changed()
+        }
+        entry.imageSource = identity
+        self?.originalSource = identity
+        result = .success(try await Self.recognize(file, matching: identity, options: options, onSlow: onSlow))
+      } catch { result = .failure(error) }
+      guard !Task.isCancelled, let self, self.recognitionID == id, self.image == url else { return }
+      self.recognitionID = nil
+      self.recognition = nil
+      switch result {
+      case .success(let text):
+        guard let entry = self.sourceEntry, entry.imageSource == self.originalSource else {
+          self.recognitionState = .sourceChanged
+          return
+        }
+        self.text = text
+        self.recognitionState = .idle
+      case .failure(is CaptureRedactions.OCRSource.Changed): self.recognitionState = .sourceChanged
+      case .failure(is CaptureVision.Timeout): self.recognitionState = .timedOut
+      case .failure(is CaptureVision.Busy): self.recognitionState = .busy
+      case .failure: self.recognitionState = self.originalSource == nil ? .sourceChanged : .failed
+      }
+    }
+  }
+
+  nonisolated private static func openSource(
+    _ url: URL, managed: Bool, receivedAt: UInt64?, inode: UInt64? = nil
+  ) async throws
+    -> (CaptureRedactions.OCRSource, CaptureRedactions.OCRSource.Identity)
+  {
+    try Task.checkCancellation()
+    let file = try CaptureRedactions.OCRSource(url, managed: managed)
+    if let receivedAt { try file.validateReceived(at: receivedAt, inode: inode) }
+    return (file, try file.identity())
   }
 
   struct OCRImageInfo {
@@ -251,11 +355,29 @@ final class IslandCapture: ObservableObject {
     }
   }
 
+  struct RecognitionOptions: Sendable {
+    var timeout = CaptureVision.idleLimit
+    var firstLimit = CaptureVision.shelfFirstLimit
+    #if INTEGRATION
+    // Replace only the detector. Keep the file descriptor, deadline, mask
+    // filtering and post-read source validation in the production path.
+    var detect: (@Sendable (CaptureRedactions) throws -> [CaptureLine])?
+    #endif
+  }
+
   nonisolated static func recognize(_ url: URL, managed: Bool = false) async throws -> String {
-    try Task.checkCancellation()
-    let file = try CaptureRedactions.OCRSource(url, managed: managed)
-    return try await CaptureVision.run { request, begin in
-      let redactions = try file.masks()
+    let (file, identity) = try await openSource(url, managed: managed, receivedAt: nil)
+    return try await recognize(file, matching: identity, options: .init(), onSlow: {})
+  }
+
+  nonisolated private static func recognize(
+    _ file: CaptureRedactions.OCRSource, matching identity: CaptureRedactions.OCRSource.Identity,
+    options: RecognitionOptions, onSlow: @escaping @Sendable () -> Void
+  ) async throws -> String {
+    return try await CaptureVision.runForShelf(
+      timeout: options.timeout, firstLimit: options.firstLimit, onSlow: onSlow
+    ) { request, begin in
+      let redactions = try file.masks(matching: identity)
       let source = try file.source()
       // A single set of exclusions cannot identify which page of a
       // multi-frame image was marked. Never guess by selecting frame zero.
@@ -274,16 +396,22 @@ final class IslandCapture: ObservableObject {
         request.recognitionLanguages = ["zh-Hans", "en-US", "zh-Hant"]
         request.usesLanguageCorrection = true
         try begin()
-        let handler = VNImageRequestHandler(cgImage: image, orientation: info.orientation, options: [:])
-        try handler.perform([request])
-        guard let observations = request.results else { throw CocoaError(.fileReadUnknown) }
-        lines = observations.compactMap {
-          redactions.overlaps($0.boundingBox) ? nil : $0.topCandidates(1).first?.string
+        func detect() throws -> [String] {
+          #if INTEGRATION
+          if let read = options.detect {
+            return try read(redactions).compactMap { redactions.overlaps($0.box) ? nil : $0.text }
+          }
+          #endif
+          let handler = VNImageRequestHandler(cgImage: image, orientation: info.orientation, options: [:])
+          try handler.perform([request])
+          guard let observations = request.results else { throw CocoaError(.fileReadUnknown) }
+          return observations.compactMap {
+            redactions.overlaps($0.boundingBox) ? nil : $0.topCandidates(1).first?.string
+          }
         }
+        lines = try detect()
       }
-      if try file.masks().savedBoxes != redactions.savedBoxes {
-        throw CocoaError(.fileReadUnknown)
-      }
+      _ = try file.masks(matching: identity)
       return lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
     }
   }
@@ -305,12 +433,13 @@ final class IslandCapture: ObservableObject {
   }
 
   func resetOCR() {
-    recognition?.cancel()
-    recognition = nil
+    stopRecognition()
+    sourceModel = nil
+    sourceEntryID = nil
+    originalSource = nil
     image = nil
     text = ""
-    failed = false
-    reading = false
+    recognitionState = .idle
   }
 
   func stop() {
@@ -351,12 +480,13 @@ struct CaptureActions: View {
       model.entries.contains(where: { $0.url == url && $0.id == model.selectedID }) {
       HStack(spacing: 8) {
         Image(systemName: "text.viewfinder").foregroundStyle(ButtonTheme.current.color)
-        Text(capture.reading ? "正在识别…" : capture.failed ? "识别失败" :
-          capture.text.isEmpty ? "未找到文字" : "已识别 \(capture.text.count) 字")
+        Text(capture.recognitionStatus)
           .lineLimit(1).minimumScaleFactor(0.85).foregroundStyle(Color(nsColor: .labelColor))
         Spacer(minLength: 2)
-        if capture.failed {
-          Button("重试") { capture.receive(url, model: model, systemFile: true) }
+        if capture.reading {
+          Button("取消识别") { capture.cancelRecognition() }
+        } else if capture.canRetry {
+          Button("重试") { capture.retryRecognition() }.help("重新在本机识别这张截图")
         }
         if !capture.text.isEmpty {
           Button(copied ? "已复制" : "复制文字") {

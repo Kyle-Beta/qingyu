@@ -1042,8 +1042,10 @@ struct ClipItem: Identifiable {
   fileprivate(set) var isImagePreview = false
   fileprivate(set) var isPreviewPending = false
   var canPreview: Bool { (isImagePreview && thumbnail != nil) || kind == .text || kind == .link }
+  fileprivate(set) var filePreviewUnavailable = false
+  var needsThumbnail: Bool { isPreviewPending }
   var hasImageCard: Bool { isImagePreview || isPreviewPending || kind == .image }
-  fileprivate var previewFile: URL?
+  fileprivate var previewFile: ClipImages.FileSource?
   fileprivate(set) var sourceIcon: NSImage? = nil
   fileprivate(set) var sourceName: String?
   fileprivate(set) var sourceBundleID: String?
@@ -1057,10 +1059,11 @@ struct ClipItem: Identifiable {
     // A small image is already decoded at its full resolution. Reopening the
     // file here can show a different image if the original was replaced.
     if thumbnailIsFullSize, let thumbnail { return thumbnail }
-    // The first file in a mixed selection may be a document. Keep the same
-    // image as the card even if other files have changed since copying.
-    let source = previewFile.map { ClipPayload.files([$0]) } ?? payload
-    guard let result = await ClipImages.shared.load(source, maxPixel: 1_600), !Task.isCancelled
+    // The displayed thumbnail remains a safe fallback when the source was
+    // replaced or a different image is now first in a mixed file selection.
+    if case .files = payload, previewFile == nil { return nil }
+    guard let result = await ClipImages.shared.load(payload, maxPixel: 1_600, original: previewFile),
+      !Task.isCancelled
     else { return nil }
     return NSImage(cgImage: result.image, size: .zero)
   }
@@ -1102,12 +1105,37 @@ actor ClipImages {
     "bmp", "avif", "jp2", "jxl", "dng", "ico",
   ]
 
+  // Bind both enlarged previews and post-cleanup rebuilds to the decoded
+  // file, not just its name. This marker stays in memory, outside ClipRecord.
+  final class FileSource: Sendable {
+    let url: URL
+    private let device: dev_t
+    private let inode: ino_t
+    private let size: off_t
+    private let changed, modified: timespec
+
+    init(_ url: URL, _ info: stat) {
+      self.url = url
+      device = info.st_dev
+      inode = info.st_ino
+      size = info.st_size
+      changed = info.st_ctimespec
+      modified = info.st_mtimespec
+    }
+
+    func matches(_ info: stat) -> Bool {
+      device == info.st_dev && inode == info.st_ino && size == info.st_size
+        && changed.tv_sec == info.st_ctimespec.tv_sec && changed.tv_nsec == info.st_ctimespec.tv_nsec
+        && modified.tv_sec == info.st_mtimespec.tv_sec && modified.tv_nsec == info.st_mtimespec.tv_nsec
+    }
+  }
+
   struct Preview {
     let image: CGImage
     let dimensions: String
     let format: String
     let isFullSize: Bool
-    var file: URL?
+    var file: FileSource?
   }
 
   nonisolated static func candidate(_ url: URL) -> Bool {
@@ -1116,13 +1144,17 @@ actor ClipImages {
       && extensions.contains(url.pathExtension.lowercased())
   }
 
-  func load(_ payload: ClipPayload, maxPixel: Int) async -> Preview? {
+  func load(_ payload: ClipPayload, maxPixel: Int, original: FileSource? = nil,
+            copiedAt: Date? = nil) async -> Preview? {
     guard !Task.isCancelled else { return nil }
     switch payload {
     case .image(let bytes, _):
       return autoreleasepool { render(bytes, maxPixel: maxPixel) }
     case .files(let files):
-      var candidates = Array(files.lazy.filter(Self.candidate).prefix(16))
+      // After cancellation before the first decode, no file identity exists.
+      // Only try the first image candidate, and reject files changed since copy.
+      let sources = original.map { [$0.url] } ?? files
+      var candidates = Array(sources.lazy.filter(Self.candidate).prefix(copiedAt == nil ? 16 : 1))
       // An advertised file URL may precede a writable file's first complete bytes.
       // Sleep outside the file scope so other cards can decode in the meantime.
       for delay in [0, 80, 180, 360, 700] {
@@ -1137,12 +1169,12 @@ actor ClipImages {
           // Drain temporary file buffers and ImageIO objects before the next
           // candidate, including when a large selection has invalid images.
           let preview: Preview? = autoreleasepool {
-            switch Self.localData(url, excluding: excluded) {
+            switch Self.localData(url, excluding: excluded, original: original, copiedAt: copiedAt) {
             case .skip: break
             case .waiting: waiting.append(url)
-            case .bytes(let data):
+            case .bytes(let data, let file):
               if var result = render(data, maxPixel: maxPixel) {
-                result.file = url
+                result.file = file
                 return result
               }
               if !Task.isCancelled && (data.count < 512
@@ -1156,6 +1188,8 @@ actor ClipImages {
           }
           if let preview { return preview }
         }
+        // Only a fresh Finder copy needs to wait for the writer to finish.
+        if original != nil || copiedAt != nil { return nil }
         candidates = waiting
       }
       return nil
@@ -1206,7 +1240,7 @@ actor ClipImages {
   }
 
   private enum FileRead {
-    case bytes(Data)
+    case bytes(Data, FileSource)
     case waiting, skip
     static func failure(_ code: Int32) -> Self {
       switch code {
@@ -1216,7 +1250,8 @@ actor ClipImages {
     }
   }
 
-  private static func localData(_ url: URL, excluding mounts: [String]) -> FileRead {
+  private static func localData(_ url: URL, excluding mounts: [String], original: FileSource?,
+                                copiedAt: Date?) -> FileRead {
     var path = url.path
     if path.hasPrefix("/tmp/") || path.hasPrefix("/var/") { path = "/private" + path }
     guard path.hasPrefix("/"), !path.contains("\0"), !path.contains("//"),
@@ -1239,6 +1274,12 @@ actor ClipImages {
     guard metadata.st_mode & S_IFMT == S_IFREG, metadata.st_flags & UInt32(SF_DATALESS) == 0,
       metadata.st_size <= 64 * 1_048_576, !Task.isCancelled
     else { return .skip }
+    if let original, !original.matches(metadata) { return .skip }
+    if let copiedAt {
+      let changed = metadata.st_ctimespec
+      let time = Double(changed.tv_sec) + Double(changed.tv_nsec) / 1e9
+      if time > copiedAt.timeIntervalSince1970 { return .skip }
+    }
     guard metadata.st_size > 0 else { return .waiting }
     let fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW_ANY)
     guard fd >= 0 else { return .failure(errno) }
@@ -1249,17 +1290,14 @@ actor ClipImages {
       fstat(fd, &opened) == 0, opened.st_mode & S_IFMT == S_IFREG,
       opened.st_flags & UInt32(SF_DATALESS) == 0, !Task.isCancelled
     else { return .skip }
-    guard metadata.st_dev == opened.st_dev, metadata.st_ino == opened.st_ino,
-      metadata.st_size == opened.st_size
-    else { return .waiting }
+    let source = original ?? FileSource(url, metadata)
+    guard source.matches(opened) else { return .waiting }
     let file = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
     guard let bytes = try? file.read(upToCount: Int(opened.st_size)),
-      bytes.count == opened.st_size, fstat(fd, &opened) == 0,
-      metadata.st_size == opened.st_size,
-      metadata.st_mtimespec.tv_sec == opened.st_mtimespec.tv_sec,
-      metadata.st_mtimespec.tv_nsec == opened.st_mtimespec.tv_nsec
+      bytes.count == opened.st_size, fstat(fd, &opened) == 0, source.matches(opened),
+      fstatat(AT_FDCWD, path, &metadata, AT_SYMLINK_NOFOLLOW_ANY) == 0, source.matches(metadata)
     else { return .waiting }
-    return .bytes(bytes)
+    return .bytes(bytes, source)
   }
 }
 
@@ -1290,6 +1328,7 @@ final class ClipHistory: ObservableObject {
   private var pendingScreening: Task<Void, Never>?
   var isScreening: Bool { pendingScreening != nil }
   private var previews: [UUID: Task<Void, Never>] = [:]
+  private var deferRestoredPreviews = false
   private static let mib = 1_048_576
   nonisolated private static let sourceType = NSPasteboard.PasteboardType("org.nspasteboard.source")
 
@@ -1495,7 +1534,7 @@ final class ClipHistory: ObservableObject {
     items = updated
     if keepPendingImage { return }
     previews.removeValue(forKey: next.id)?.cancel()
-    if next.isPreviewPending { loadThumbnail(next.payload, id: next.id) }
+    if next.isPreviewPending { loadThumbnail(next, freshCopy: true) }
   }
 
   func remove(_ id: UUID) { remove([id]) }
@@ -1564,7 +1603,7 @@ final class ClipHistory: ObservableObject {
     if !restored.isEmpty {
       items = updated
       for item in updated where restored.contains(item.id) && item.isPreviewPending {
-        loadThumbnail(item.payload, id: item.id)
+        loadThumbnail(item)
       }
     }
     return restored
@@ -1980,37 +2019,61 @@ final class ClipHistory: ObservableObject {
     let freshPins = items.compactMap { livePins[$0.id] }
     let savedPins = merged.filter { $0.pinned && !liveIDs.contains($0.id) }
     items = freshPins + savedPins + merged.filter { !$0.pinned }
-    for item in merged where item.isPreviewPending && !liveIDs.contains(item.id) {
-      loadThumbnail(item.payload, id: item.id)
+    // Authentication may finish after a cleanup. Do not eagerly refill the
+    // entire hidden history in that case. Cards request their own pixels.
+    if !deferRestoredPreviews {
+      for item in merged where item.isPreviewPending && !liveIDs.contains(item.id) {
+        loadThumbnail(item)
+      }
     }
     return (ids, deleted)
   }
 
-  func releaseThumbnails() {
+  @discardableResult
+  func releaseThumbnails() -> Int {
+    deferRestoredPreviews = true
+    // Deferred initial decodes retain isPreviewPending, including file cards
+    // that still show a generic icon. Do not allow a late result to refill us.
+    for task in previews.values { task.cancel() }
+    previews.removeAll()
+    var count = 0
     var next = items
-    for i in next.indices where next[i].isImagePreview {
+    for i in next.indices where next[i].isImagePreview && next[i].thumbnail != nil {
+      count += 1
       next[i].thumbnail = nil
       next[i].thumbnailIsFullSize = false
       next[i].isPreviewPending = true
     }
-    items = next
+    if count > 0 { items = next }
+    return count
   }
 
-  func rebuildThumbnails() {
-    for item in items where item.isImagePreview && item.thumbnail == nil && previews[item.id] == nil {
-      loadThumbnail(item.payload, id: item.id)
-    }
+  func rebuildThumbnail(_ id: UUID) {
+    guard previews[id] == nil, let item = items.first(where: { $0.id == id }),
+      item.needsThumbnail else { return }
+    loadThumbnail(item)
   }
 
-  private func loadThumbnail(_ payload: ClipPayload, id: UUID) {
+  private func loadThumbnail(_ card: ClipItem, freshCopy: Bool = false) {
+    let id = card.id, payload = card.payload, original = card.previewFile
+    let copiedAt = freshCopy || original != nil ? nil : card.date
     previews[id] = Task(priority: .utility) { [weak self] in
-      let result = await ClipImages.shared.load(payload, maxPixel: 512)
+      let result = await ClipImages.shared.load(payload, maxPixel: 512, original: original, copiedAt: copiedAt)
       guard !Task.isCancelled, let self else { return }
       self.previews[id] = nil
       guard let index = self.items.firstIndex(where: { $0.id == id }) else { return }
       var item = self.items[index]
       item.isPreviewPending = false
       guard let result else {
+        if !freshCopy, case .files(let urls) = payload, let first = urls.first {
+          // Do not leave a failed rebuild in the image filter indefinitely,
+          // or route a queued Space press to the command panel.
+          item.isImagePreview = false
+          item.filePreviewUnavailable = true
+          item.previewFile = nil
+          item.title = first.lastPathComponent
+          item.detail = "预览不可用，请重新复制"
+        }
         self.items[index] = item
         return
       }
@@ -2019,7 +2082,7 @@ final class ClipHistory: ObservableObject {
       item.isImagePreview = true
       if case .files(let urls) = payload {
         item.previewFile = result.file
-        item.title = result.file?.lastPathComponent ?? item.title
+        item.title = result.file?.url.lastPathComponent ?? item.title
         item.detail =
           urls.count > 1
           ? "\(urls.count) 个项目 · \(result.dimensions)"

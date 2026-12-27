@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -53,6 +54,7 @@ struct StorageSettings: View {
   }
 
   var body: some View {
+    MemorySettings(model: model)
     Section("本机恢复数据") {
       storageRow("暂存文件与草稿副本", "Shelf", model.restoreShelf)
       storageRow("剪贴板加密备份", "Clipboard", model.backupClips)
@@ -73,20 +75,6 @@ struct StorageSettings: View {
         return totals
       }.value
       if !Task.isCancelled { usage = values }
-    }
-    Section("预览缓存") {
-      let clips =
-        model.clipState?.history.items.filter { $0.isImagePreview }.compactMap(\.thumbnail) ?? []
-      let images = Array(model.previews.values) + clips
-      let estimated = images.reduce(Int64(0)) { $0 + Int64($1.size.width * $1.size.height * 4) }
-      LabeledContent(
-        "缩略图内存估算", value: ByteCountFormatter.string(fromByteCount: estimated, countStyle: .memory))
-      Button("清理缩略图缓存") {
-        model.previews.removeAll()
-        model.clipState?.history.releaseThumbnails()
-        refresh += 1
-      }.disabled(images.isEmpty)
-      Text("重新查看时按需生成，不删除历史、暂存文件或恢复副本。").foregroundStyle(.secondary)
     }
     Section("界面与操作配置") {
       Text("包含布局、场景、模块、分来源声音、拖拽和快捷键组合。不会更改快捷键开关、隐私设置、文件路径或历史记录。")
@@ -117,10 +105,104 @@ struct StorageSettings: View {
       Text(enabled ? "已开启" : "已关闭").foregroundStyle(.secondary)
       if let bytes = usage[key] {
         Text(
-          bytes < 0 ? "无法读取" : ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file))
+          bytes < 0 ? "无法读取" : bytes == 0 ? "0 KB"
+            : ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file))
       } else {
         ProgressView().controlSize(.small)
       }
+    }
+  }
+}
+
+private struct MemorySettings: View {
+  @ObservedObject var model: Model
+  @State private var windowVisible = false
+  @State private var measured: UInt64?
+  @State private var estimated: Int64 = 0
+  @State private var thumbnailMessage = ""
+
+  private var previewBytes: Int64 {
+    func bytes(_ image: NSImage) -> Int64 { Int64(image.size.width * image.size.height * 4) }
+    var size = model.previews.values.reduce(Int64(0)) { $0 + bytes($1) }
+    for item in model.clipState?.history.items ?? [] where item.isImagePreview {
+      if let thumbnail = item.thumbnail { size += bytes(thumbnail) }
+    }
+    return size
+  }
+
+  var body: some View {
+    let cleanup = model.memoryCleanup
+    Section {
+      HStack {
+        Label("轻屿占用", systemImage: "memorychip")
+        Text(measured.map(MemoryCleanup.size) ?? "—").monospacedDigit()
+        Button {
+          measured = SystemMemory.footprint()
+          estimated = previewBytes
+          thumbnailMessage = ""
+        } label: {
+          Image(systemName: "arrow.clockwise")
+        }.buttonStyle(.borderless).help("刷新内存占用").accessibilityLabel("刷新内存占用")
+          .disabled(cleanup.running)
+        Spacer()
+        Button("内存概览") { model.openMemoryOverview() }.disabled(!model.canOpenMemoryOverview)
+        if cleanup.running { ProgressView().controlSize(.small) }
+        Button(cleanup.running ? "正在清理…" : "清理内存") { cleanup.start(model) }
+          .buttonStyle(.borderedProminent).disabled(cleanup.running)
+      }
+      .onMemoryWindowVisibilityChange { visible in
+        windowVisible = visible
+        if !visible { thumbnailMessage = "" }
+      }
+      .task(id: windowVisible) {
+        guard windowVisible, !Task.isCancelled else { return }
+        measured = SystemMemory.footprint()
+        estimated = previewBytes
+        // Coalesce thumbnail batches without buffering copies of the images.
+        let clips = model.clipState?.history.$items.dropFirst().map { _ in () }.eraseToAnyPublisher()
+        let changes = model.$previews.dropFirst().map { _ in () }
+          .merge(with: clips ?? Empty().eraseToAnyPublisher())
+          .debounce(for: .milliseconds(150), scheduler: RunLoop.main)
+        for await _ in changes.values {
+          guard windowVisible, !Task.isCancelled else { return }
+          estimated = previewBytes
+        }
+      }
+      .onChange(of: cleanup.running) {
+        guard windowVisible else { return }
+        thumbnailMessage = ""
+        if !cleanup.running {
+          measured = cleanup.last?.after
+          estimated = previewBytes
+        }
+      }
+      if let report = cleanup.last {
+        VStack(alignment: .leading, spacing: 4) {
+          Text("上次清理  " + report.comparison + " · " + report.summary).monospacedDigit()
+          Text(report.cacheSummary).foregroundStyle(.secondary)
+        }
+      }
+      HStack {
+        Text("缩略图估算")
+        Text(estimated == 0 ? "0 KB" : ByteCountFormatter.string(fromByteCount: estimated, countStyle: .memory))
+          .foregroundStyle(.secondary)
+        Spacer()
+        Button("清理缩略图缓存") {
+          let count = model.releaseIdleThumbnails()
+          thumbnailMessage = count > 0 ? "已清理 \(count) 张缩略图。" : "当前没有闲置的缩略图。"
+          estimated = previewBytes
+          let release = model.thumbnailRelease
+          Task { @MainActor in
+            await release?.value
+            if windowVisible && !cleanup.running { measured = SystemMemory.footprint() }
+          }
+        }.disabled(estimated == 0 || cleanup.running)
+      }
+      if !thumbnailMessage.isEmpty { Text(thumbnailMessage).foregroundStyle(.secondary) }
+    } header: {
+      Text("内存")
+    } footer: {
+      Text("仅清理轻屿的空闲内存和可重建的缓存。保留正在使用的预览、草稿、历史和原文件。")
     }
   }
 }

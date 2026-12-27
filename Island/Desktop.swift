@@ -82,7 +82,9 @@ final class IslandPanel: NSPanel {
   override var canBecomeMain: Bool { false }
   var model: Model!
   override func cancelOperation(_ sender: Any?) {
-    if model.fileSearch != nil { model.fileSearch = nil } else { model.hide() }
+    if model.showingMemory { model.showingMemory = false }
+    else if model.fileSearch != nil { model.fileSearch = nil }
+    else { model.hide() }
   }
   func handleFileKey(_ event: NSEvent) -> Bool {
     guard event.type == .keyDown, model.canFindFile else { return false }
@@ -160,7 +162,7 @@ final class IslandPanel: NSPanel {
       }
     }
     if event.keyCode == 53 && !model.translating {
-      model.hide()
+      cancelOperation(nil)
       return true
     }
     if event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command {
@@ -301,6 +303,7 @@ final class Desktop: NSObject, NSApplicationDelegate {
   var foldAfterDrop = false
   var localInput: Any?
   let quickLook = IslandPreview()
+  let memoryNotice = BriefNotice()
   lazy var commands = CommandPalette(self)
   lazy var split = SplitController(self)
   lazy var preferences = IslandPreferences(model: model)
@@ -387,6 +390,7 @@ final class Desktop: NSObject, NSApplicationDelegate {
   }
 
   func applicationWillFinishLaunching(_ notification: Notification) {
+    let memorySession = MemorySessionMonitor.shared
     panel = IslandPanel(
       contentRect: NSRect(origin: .zero, size: model.cardSize),
       styleMask: [.borderless], backing: .buffered, defer: false)
@@ -416,6 +420,7 @@ final class Desktop: NSObject, NSApplicationDelegate {
     }.store(in: &subscriptions)
     model.hide = { [weak self] in self?.dismissPopup() }
     model.present = { [weak self] in self?.show() }
+    model.shelfBadgeVisible = { [weak self] in self?.capsule?.isVisible == true }
     model.openHistory = { [weak self] in
       guard let self, !self.model.isChoosing, !self.model.sharing else { return }
       self.clips.toggle()
@@ -567,6 +572,13 @@ final class Desktop: NSObject, NSApplicationDelegate {
     editingCapture.dropFirst().sink { [weak model] _ in
       model?.objectWillChange.send()
     }.store(in: &subscriptions)
+    // An existing notice must leave the screen before screenshot capture,
+    // recording setup or session suspension, even if the main panel was closed.
+    editingCapture.merge(with: model.screenRecorder.$phase.map { $0 != .idle },
+                         memorySession.$active.map { !$0 })
+      .filter { $0 }
+      .sink { [weak memoryNotice] _ in memoryNotice?.dismiss() }
+      .store(in: &subscriptions)
     model.capture.$selecting.dropFirst().receive(on: RunLoop.main).sink { [weak self] _ in
       self?.refreshBadge()
     }.store(in: &subscriptions)
@@ -616,7 +628,11 @@ final class Desktop: NSObject, NSApplicationDelegate {
     extras[.split]?.pressed = { [weak self] in self?.split.show(holding: .shortcut) }
     extras[.split]?.released = { [weak self] in self?.split.release() }
     extras[.pinCapture]?.pressed = { [weak self] in self?.pinScreenshot() }
-    extras[.live]?.pressed = { [weak self] in self?.show(); self?.model.showingLive = true }
+    extras[.live]?.pressed = { [weak self] in
+      self?.show()
+      self?.model.showingMemory = false
+      self?.model.showingLive = true
+    }
     extras[.pause]?.pressed = { [weak self] in self?.clips.state.toggleRecording() }
     extras[.draft]?.pressed = { [weak self] in
       guard let self, !self.model.busy, self.model.archiveScreen == nil, self.model.outcome == nil else { return }
@@ -916,6 +932,7 @@ final class Desktop: NSObject, NSApplicationDelegate {
       model.showingLive = true
     }
     if !peek { clips.dismiss() }
+    model.setShelfPanelVisible(true)
     let opening = !panel.isVisible
     lastScreen = display
     hoverSince = nil
@@ -1033,6 +1050,7 @@ final class Desktop: NSObject, NSApplicationDelegate {
     menuAnchor = nil
     setMenuExpanded(false)
     panel.orderOut(nil)
+    model.setShelfPanelVisible(false)
     cardLayer?.removeAnimation(forKey: "popup")
     if model.fileSearch != nil { model.fileSearch = nil }
     foldResultAt = nil
@@ -1053,6 +1071,15 @@ final class Desktop: NSObject, NSApplicationDelegate {
 
   func applicationDidBecomeActive(_ notification: Notification) {
     split.watchOption(model.profile.splitWithOption)
+  }
+
+  func applicationWillHide(_ notification: Notification) {
+    memoryNotice.dismiss()
+    model.setShelfPanelVisible(false)
+  }
+
+  func applicationDidUnhide(_ notification: Notification) {
+    if panel?.isVisible == true { model.setShelfPanelVisible(true) }
   }
 
   func applicationDidChangeScreenParameters(_ notification: Notification) {

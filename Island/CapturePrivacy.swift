@@ -112,6 +112,79 @@ final class CaptureRedactions: Sendable {
     private let info: stat
     private let managed: Bool
 
+    // Across retries a rename or restoring an exclusion can legitimately
+    // change ctime. Bind the original file, content version and mask geometry
+    // instead. Within each individual read masks() still checks ctime strictly.
+    struct Identity: Equatable, Sendable {
+      fileprivate let device: dev_t
+      fileprivate let inode: ino_t
+      fileprivate let created, createdNanos: Int
+      fileprivate let modified, modifiedNanos: Int
+      fileprivate let size: off_t
+      let managed: Bool
+      fileprivate let exclusions: [CGRect]
+    }
+
+    struct Changed: Error {}
+
+    private func identity(for masks: CaptureRedactions) -> Identity {
+      Identity(device: info.st_dev, inode: info.st_ino,
+               created: info.st_birthtimespec.tv_sec, createdNanos: info.st_birthtimespec.tv_nsec,
+               modified: info.st_mtimespec.tv_sec, modifiedNanos: info.st_mtimespec.tv_nsec,
+               size: info.st_size, managed: managed, exclusions: masks.savedBoxes)
+    }
+
+    func identity() throws -> Identity { identity(for: try masks()) }
+
+    func masks(matching expected: Identity?) throws -> CaptureRedactions {
+      let current = try masks()
+      if let expected, identity(for: current) != expected { throw Changed() }
+      return current
+    }
+
+    // The first open runs off the main actor. Don't silently adopt a file
+    // replaced or re-marked after the original request but before that open.
+    func validateReceived(at nanoseconds: UInt64, inode: UInt64?) throws {
+      let seconds = Int(nanoseconds / 1_000_000_000)
+      let nanos = Int(nanoseconds % 1_000_000_000)
+      func newer(_ time: timespec) -> Bool {
+        time.tv_sec > seconds || (time.tv_sec == seconds && time.tv_nsec > nanos)
+      }
+      var original = stat()
+      guard let inode, !newer(info.st_ctimespec), lstat(url.path, &original) == 0,
+        original.st_ino == inode, !newer(original.st_ctimespec) else { throw Changed() }
+      if original.st_mode & S_IFMT == S_IFREG {
+        guard original.st_dev == info.st_dev, original.st_ino == info.st_ino else { throw Changed() }
+        return
+      }
+      guard !managed, original.st_mode & S_IFMT == S_IFLNK else { throw Changed() }
+      // For an existing external link the received inode identifies the link,
+      // not its target. The link anchors its own ancestors (such as /tmp).
+      // Check each target branch up to that shared path. A recent change to
+      // any component is ambiguous, even if sibling writes also changed mtime.
+      var paths = [url.path]
+      var seen = Set<String>()
+      var anchor = (url.path as NSString).deletingLastPathComponent
+      while !anchor.isEmpty, anchor != "/", seen.insert(anchor).inserted {
+        anchor = (anchor as NSString).deletingLastPathComponent
+      }
+      var links = 0
+      while let path = paths.popLast() {
+        guard path != "/", !path.isEmpty, seen.insert(path).inserted else { continue }
+        let parent = (path as NSString).deletingLastPathComponent
+        paths.append(parent)
+        var item = stat()
+        guard lstat(path, &item) == 0, !newer(item.st_ctimespec) else { throw Changed() }
+        if item.st_mode & S_IFMT == S_IFLNK {
+          links += 1
+          guard links <= MAXSYMLINKS,
+            let target = try? FileManager.default.destinationOfSymbolicLink(atPath: path)
+          else { throw Changed() }
+          paths.append(target.hasPrefix("/") ? target : parent + "/" + target)
+        }
+      }
+    }
+
     init(_ url: URL, managed: Bool) throws {
       // External links point at user-selected files. Read the target's own
       // exclusions even when it was moved out of the private shelf directory.

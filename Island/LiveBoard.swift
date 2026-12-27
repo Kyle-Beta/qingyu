@@ -21,17 +21,21 @@ struct LiveBoard: View {
   @ObservedObject var model: Model
   @ObservedObject var live: IslandLive
   @State private var metrics = VitalSigns()
-  private func stat(_ title: String, _ value: String, _ icon: String) -> some View {
+  @State private var windowVisible = false
+  private func stat(_ title: String, _ value: String, _ icon: String, action: String? = nil) -> some View {
     VStack(alignment: .leading, spacing: 5) {
       HStack(spacing: 4) {
         Image(systemName: icon)
         Text(title)
-      }.font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
+        if let action {
+          Text(action).foregroundStyle(ButtonTheme.current.color)
+        }
+      }.font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary).lineLimit(1)
       Text(value).font(.system(size: 15, weight: .semibold)).monospacedDigit()
         .lineLimit(1).minimumScaleFactor(0.67)
     }
     .frame(maxWidth: .infinity, alignment: .leading)
-    .padding(.horizontal, 12)
+    .padding(.horizontal, action == nil ? 12 : 9)
     .accessibilityElement(children: .combine)
   }
 
@@ -41,7 +45,16 @@ struct LiveBoard: View {
         HStack(spacing: 0) {
           stat("CPU", metrics.cpu, "cpu")
           Divider().frame(height: 30)
-          stat("内存", metrics.memory, "memorychip").help("活跃、有线和压缩内存合计估算")
+          Button {
+            model.showingMemory = true
+          } label: {
+            stat("内存", metrics.memory, "memorychip", action: "详情")
+              .frame(height: 54).contentShape(Rectangle())
+          }
+          .buttonStyle(.plain).disabled(!model.canOpenMemoryOverview)
+          .help("查看全机内存、高占用应用和清理轻屿内存")
+          .accessibilityLabel("查看内存概览")
+          .accessibilityValue("全机内存估算 " + metrics.memory)
           Divider().frame(height: 30)
           stat("网速", metrics.network, "arrow.up.arrow.down")
             .frame(width: model.profile.size == .compact ? 131 : 146)
@@ -60,11 +73,15 @@ struct LiveBoard: View {
         PomodoroBar(clock: model.pomodoro, pageDuration: model.profile.pageDuration)
       }
       IslandJobsView(model: model, live: live)
-    }.task(id: model.profile.metrics) {
-      guard model.profile.metrics else { return }
+    }
+    .onMemoryWindowVisibilityChange { windowVisible = $0 }
+    .task(id: windowVisible && model.profile.metrics) {
+      guard windowVisible, model.profile.metrics, !Task.isCancelled else { return }
+      // A hidden interval must not be included in current CPU/network rates.
+      metrics = VitalSigns()
       metrics.sample()
       try? await Task.sleep(for: .milliseconds(350))
-      while !Task.isCancelled {
+      while !Task.isCancelled && windowVisible && model.profile.metrics {
         metrics.sample()
         try? await Task.sleep(for: .seconds(2))
       }

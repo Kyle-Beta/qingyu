@@ -92,7 +92,7 @@ enum CommandRoute: Hashable {
   case split(WindowLayout?)
   case local(SearchScope, String)
   case clips, capture, pin, pinClipboard, pictures, restore, manage, record, live, shelf, draft,
-    pick, rename, share, pause, timer, group, folder, ocr
+    pick, rename, share, pause, timer, group, folder, ocr, memoryOverview, cleanMemory
   case process(Action)
   case settings(SettingsPane)
   case scene(SceneMode)
@@ -151,6 +151,8 @@ struct PaletteItem: Identifiable {
       .init(.rename, "批量重命名", "pencil.line", "改名字 批量改名 rename"),
       .init(.shelf, "打开暂存区", "tray", "shelf"),
       .init(.live, "实时任务", "waveform.path.ecg", "live 进度"),
+      .init(.memoryOverview, "内存概览", "chart.bar", "全机内存 系统内存 高占用应用 应用列表 内存排行 memory ram"),
+      .init(.cleanMemory, "清理内存", "memorychip", "内存清理 释放内存 轻屿 缓存 memory ram"),
       .init(.pin, "截屏贴图", "pin", "截图贴图 pin"),
       .init(.pinClipboard, "贴出剪贴板内容", "rectangle.on.rectangle"),
       .init(.pictures, "隐藏或显示当前组贴图", "eye"),

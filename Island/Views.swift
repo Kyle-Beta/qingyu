@@ -96,7 +96,9 @@ struct IslandView: View {
   }
 
   @ViewBuilder private var page: some View {
-    if model.showingLive {
+    if model.showingLive && model.showingMemory {
+      MemoryOverview(model: model)
+    } else if model.showingLive {
       LiveBoard(model: model, live: model.live)
     } else if let action = model.operation {
       working(action)
@@ -268,7 +270,8 @@ struct IslandView: View {
   private func tile(_ item: Entry) -> some View {
     VStack(spacing: 5) {
       Image(nsImage: model.previews[item.id] ?? item.icon)
-        .resizable().scaledToFit().frame(height: 48).task { await model.preview(item) }
+        .resizable().scaledToFit().frame(height: 48)
+        .task(id: model.previewRequest) { await model.preview(item) }.id(ObjectIdentifier(item))
       Text(item.url.lastPathComponent).font(.caption).lineLimit(1).truncationMode(.middle)
     }.padding(8).frame(maxWidth: .infinity)
       .background(selectionColor(item), in: RoundedRectangle(cornerRadius: 8))
@@ -487,7 +490,8 @@ struct IslandView: View {
         Image(nsImage: model.previews[item.id] ?? item.icon).resizable().scaledToFit().frame(
           width: 32, height: 32
         )
-        .clipShape(RoundedRectangle(cornerRadius: 4)).task { await model.preview(item) }
+        .clipShape(RoundedRectangle(cornerRadius: 4))
+        .task(id: model.previewRequest) { await model.preview(item) }.id(ObjectIdentifier(item))
         VStack(alignment: .leading, spacing: 2) {
           Text(item.url.lastPathComponent).font(.system(size: 13, weight: .medium)).lineLimit(1)
             .truncationMode(.middle)
@@ -600,6 +604,22 @@ struct IslandView: View {
         }.buttonStyle(.plain)
         Button("完成") { model.finishClear() }.buttonStyle(.plain)
           .padding(.leading, 4).help("立即结束撤销期限")
+      } else if model.showingMemory && model.memoryCleanup.running {
+        ProgressView().controlSize(.mini)
+        Text("正在清理轻屿内存…")
+        Spacer()
+      } else if model.showingMemory && model.memoryCleanup.showingResult, let report = model.memoryCleanup.last {
+        Image(systemName: "checkmark.circle").foregroundStyle(ButtonTheme.current.color)
+        Text("轻屿 " + report.comparison).monospacedDigit().lineLimit(1).minimumScaleFactor(0.85)
+        Spacer(minLength: 0)
+        Text(report.summary).foregroundStyle(soft).monospacedDigit().lineLimit(1)
+        Button { model.memoryCleanup.dismissResult() } label: {
+          Image(systemName: "xmark").frame(width: 18, height: 18)
+        }.buttonStyle(.plain).help("关闭清理结果").accessibilityLabel("关闭清理结果")
+      } else if model.showingMemory {
+        Text("仅列出可读取的应用主进程，不含子进程")
+        Spacer()
+        Text("每 2 秒更新")
       } else if model.showingLive {
         ActivityFooter(live: model.live)
       } else if model.fileSearch != nil {

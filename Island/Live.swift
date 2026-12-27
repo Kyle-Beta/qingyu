@@ -25,17 +25,7 @@ struct VitalSigns {
       if total > 0 { cpu = "\(Int(100 * (total - delta[2]) / total))%" }
       ticks = next
     }
-    var vm = vm_statistics64()
-    count = mach_msg_type_number_t(MemoryLayout.size(ofValue: vm) / 4)
-    let status = withUnsafeMutablePointer(to: &vm) {
-      $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
-        host_statistics64(host, HOST_VM_INFO64, $0, &count)
-      }
-    }
-    if status == KERN_SUCCESS {
-      let pages = UInt64(vm.active_count) + UInt64(vm.wire_count) + UInt64(vm.compressor_page_count)
-      memory = String(format: "%.1f GB", Double(pages * UInt64(vm_kernel_page_size)) / 1e9)
-    }
+    memory = SystemMemory.sample().map { SystemMemory.gigabytes($0.used) } ?? "—"
     var first: UnsafeMutablePointer<ifaddrs>?
     if getifaddrs(&first) == 0, let first {
       defer { freeifaddrs(first) }

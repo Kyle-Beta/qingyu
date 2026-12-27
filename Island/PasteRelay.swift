@@ -6,7 +6,7 @@ import SwiftUI
 @MainActor
 final class PasteRelay {
   private var token = 0
-  private var notice: NSPanel?
+  private let notice = BriefNotice()
   static var allowed: Bool { CGPreflightPostEventAccess() }
 
   static func requestAccess() {
@@ -22,8 +22,7 @@ final class PasteRelay {
 
   func reset() {
     token += 1
-    notice?.orderOut(nil)
-    notice = nil
+    notice.dismiss()
   }
 
   func restore(_ recipient: NSRunningApplication?) {
@@ -40,7 +39,7 @@ final class PasteRelay {
     restore(recipient)
     guard paste, let recipient, !recipient.isTerminated, recipient != .current, Self.allowed
     else {
-      showNotice("已复制，按 ⌘V 粘贴")
+      notice.show("已复制，按 ⌘V 粘贴")
       return
     }
     attempt(recipient, session, change, 0)
@@ -62,7 +61,7 @@ final class PasteRelay {
         let down = CGEvent(keyboardEventSource: source, virtualKey: 9, keyDown: true),
         let up = CGEvent(keyboardEventSource: source, virtualKey: 9, keyDown: false)
       else {
-        self.showNotice("已复制，回到原应用后按 ⌘V 粘贴")
+        self.notice.show("已复制，回到原应用后按 ⌘V 粘贴")
         return
       }
       down.flags = .maskCommand
@@ -71,14 +70,27 @@ final class PasteRelay {
       up.postToPid(app.processIdentifier)
     }
   }
+}
 
-  private func showNotice(_ message: String) {
+/// Short, non-activating feedback for actions that should leave focus alone.
+@MainActor
+final class BriefNotice {
+  private var notice: NSPanel?
+  var isVisible: Bool { notice?.isVisible == true }
+
+  func dismiss() {
+    notice?.orderOut(nil)
+    notice = nil
+  }
+
+  func show(_ message: String, symbol: String = "checkmark.circle.fill", duration: TimeInterval = 1.4) {
+    dismiss()
     guard
       let screen = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) })
         ?? NSScreen.main
     else { return }
     let host = NSHostingView(
-      rootView: Label(message, systemImage: "checkmark.circle.fill")
+      rootView: Label(message, systemImage: symbol)
         .font(.system(size: 14, weight: .medium)).padding(.horizontal, 19).padding(.vertical, 12)
         .background(.regularMaterial, in: Capsule()).fixedSize())
     let size = host.fittingSize
@@ -97,7 +109,7 @@ final class PasteRelay {
     panel.contentView = host
     panel.orderFrontRegardless()
     notice = panel
-    DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) { [weak self, weak panel] in
+    DispatchQueue.main.asyncAfter(deadline: .now() + duration) { [weak self, weak panel] in
       panel?.orderOut(nil)
       if self?.notice === panel { self?.notice = nil }
     }
