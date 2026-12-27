@@ -61,12 +61,33 @@ enum ClipPayload: Equatable, Codable {
     func word(_ b: UInt8) -> Bool {
       (65...90).contains(b) || (97...122).contains(b) || (48...57).contains(b) || b == 95
     }
+    // Preserve the boundary before "s", but skip invisible scalars *inside*
+    // a candidate. Only decode at most 22 gaps per candidate, in place.
+    func skipHidden(_ i: inout Int) {
+      while i < bytes.count && bytes[i] >= 0xc2 {
+        var decoder = UTF8()
+        var remaining = bytes[i...].makeIterator()
+        guard case .scalarValue(let scalar) = decoder.decode(&remaining),
+          scalar.properties.isDefaultIgnorableCodePoint else { return }
+        i += scalar.utf8.count
+      }
+    }
     guard let first = find(UInt8(ascii: "s"), in: bytes), first <= bytes.count - 23 else { return false }
-    for i in first...(bytes.count - 23) where bytes[i] == UInt8(ascii: "s")
-      && bytes[i + 1] == UInt8(ascii: "k") && bytes[i + 2] == UInt8(ascii: "-")
-    {
+    candidate: for i in first...(bytes.count - 23) where bytes[i] == UInt8(ascii: "s") {
+      if bytes[i + 1] != UInt8(ascii: "k") && bytes[i + 1] < 0xc2 { continue }
       if i > 0 && word(bytes[i-1]) { continue }
-      if bytes[(i+3)..<(i+23)].allSatisfy({ word($0) || $0 == 45 }) { return true }
+      var j = i + 1
+      if bytes[j] >= 0xc2 { skipHidden(&j) }
+      guard j < bytes.count && bytes[j] == UInt8(ascii: "k") else { continue }
+      j += 1
+      if j < bytes.count && bytes[j] >= 0xc2 { skipHidden(&j) }
+      guard j < bytes.count && bytes[j] == UInt8(ascii: "-") else { continue }
+      for _ in 0..<20 {
+        j += 1
+        if j < bytes.count && bytes[j] >= 0xc2 { skipHidden(&j) }
+        guard j < bytes.count && (word(bytes[j]) || bytes[j] == 45) else { continue candidate }
+      }
+      return true
     }
     return false
   }
@@ -88,18 +109,18 @@ enum ClipPayload: Equatable, Codable {
   // HTML permits leading zeroes and a numeric reference without a semicolon.
   // Consume the whole digit run without overflowing or allocating a String.
   private static func number(_ bytes: UnsafeBufferPointer<UInt8>, at index: inout Int,
-                             radix: Int = 10) -> UInt8? {
+                             radix: Int = 10) -> Int? {
     let start = index
     var value = 0
     while index < bytes.count, let d = digit(bytes[index]), d < radix {
       value = value * radix + Int(d)
-      guard value <= 255 else { return nil }
+      guard value <= 0x10ffff else { return nil }
       index += 1
     }
-    return index > start ? UInt8(value) : nil
+    return index > start ? value : nil
   }
 
-  private static func htmlEntity(_ bytes: UnsafeBufferPointer<UInt8>, at index: inout Int) -> UInt8? {
+  private static func htmlEntity(_ bytes: UnsafeBufferPointer<UInt8>, at index: inout Int) -> Int? {
     if bytes[index] == UInt8(ascii: "#") {
       index += 1
       let hex = index < bytes.count && (bytes[index] == UInt8(ascii: "x") || bytes[index] == UInt8(ascii: "X"))
@@ -110,17 +131,28 @@ enum ClipPayload: Equatable, Codable {
     }
     // Named HTML references that expand to key or URL escape characters.
     let tail = bytes[index...]
+    func named(_ name: String, _ unit: Int) -> Int? {
+      guard tail.starts(with: name.utf8) else { return nil }
+      index += name.utf8.count
+      return unit
+    }
     switch bytes[index] {
-    case UInt8(ascii: "l") where tail.starts(with: "lowbar;".utf8):
-      index += 7; return UInt8(ascii: "_")
-    case UInt8(ascii: "U") where tail.starts(with: "UnderBar;".utf8):
-      index += 9; return UInt8(ascii: "_")
-    case UInt8(ascii: "p") where tail.starts(with: "percnt;".utf8):
-      index += 7; return UInt8(ascii: "%")
-    case UInt8(ascii: "T") where tail.starts(with: "Tab;".utf8):
-      index += 4; return 9
-    case UInt8(ascii: "N") where tail.starts(with: "NewLine;".utf8):
-      index += 8; return 10
+    case UInt8(ascii: "z"): return named("zwj;", 0x200d) ?? named("zwnj;", 0x200c)
+    case UInt8(ascii: "s"): return named("shy;", 0xad) ?? named("shy", 0xad)
+    case UInt8(ascii: "Z"): return named("ZeroWidthSpace;", 0x200b)
+    case UInt8(ascii: "l"): return named("lrm;", 0x200e) ?? named("lowbar;", 95)
+    case UInt8(ascii: "r"): return named("rlm;", 0x200f)
+    case UInt8(ascii: "a"): return named("af;", 0x2061)
+    case UInt8(ascii: "A"): return named("ApplyFunction;", 0x2061)
+    case UInt8(ascii: "i"): return named("it;", 0x2062) ?? named("ic;", 0x2063)
+    case UInt8(ascii: "I"): return named("InvisibleTimes;", 0x2062) ?? named("InvisibleComma;", 0x2063)
+    case UInt8(ascii: "N"):
+      if let simple = named("NewLine;", 10) ?? named("NoBreak;", 0x2060) { return simple }
+      return named("NegativeMediumSpace;", 0x200b) ?? named("NegativeThickSpace;", 0x200b)
+        ?? named("NegativeThinSpace;", 0x200b) ?? named("NegativeVeryThinSpace;", 0x200b)
+    case UInt8(ascii: "U"): return named("UnderBar;", 95)
+    case UInt8(ascii: "p"): return named("percnt;", 37)
+    case UInt8(ascii: "T"): return named("Tab;", 9)
     default: return nil
     }
   }
@@ -139,22 +171,29 @@ enum ClipPayload: Equatable, Codable {
       search = end
       let value: UInt8?
       var second: UInt8?
+      var hidden: UnicodeScalar?
       switch marker {
       case UInt8(ascii: "&"):
         if bytes[end] == UInt8(ascii: "f"), bytes[end...].starts(with: "fjlig;".utf8) {
           value = UInt8(ascii: "f")
           second = UInt8(ascii: "j")
           end += 6
-        } else { value = htmlEntity(bytes, at: &end) }
+        } else if let unit = htmlEntity(bytes, at: &end) {
+          if let scalar = UnicodeScalar(unit), scalar.properties.isDefaultIgnorableCodePoint {
+            hidden = scalar
+            value = nil
+          } else { value = UInt8(exactly: unit) }
+        } else { continue }
       default:
         guard end + 1 < bytes.count else { continue }
         value = hexByte(bytes[end], bytes[end + 1])
         end += 2
       }
-      guard let value else { continue }
+      guard value != nil || hidden != nil else { continue }
       if start == 0 { decoded.reserveCapacity(bytes.count) }
       if i > start { decoded.append(contentsOf: bytes[start..<i]) }
-      decoded.append(value)
+      if let hidden { decoded.append(contentsOf: hidden.utf8) }
+      if let value { decoded.append(value) }
       if let second { decoded.append(second) }
       start = end
       search = end
@@ -172,12 +211,19 @@ enum ClipPayload: Equatable, Codable {
     text.reserveCapacity(bytes.count)
     var i = 0, skip = 0, fallback = 1
     var groups = [Int]()
+    var highSurrogate: (unit: Int, end: Int)?
     // Ignorable destinations (e.g. comments) are absent from rendered words.
     // Still screen their decoded content independently for hyperlink fields.
     var destination: (depth: Int, start: Int)?
     var fields = [UInt8]()
     func emit(_ byte: UInt8) {
       if skip > 0 { skip -= 1 } else { text.append(byte) }
+    }
+    func completesUTF8() -> Bool {
+      let n = text.count
+      return n > 0 && (0xc2...0xdf).contains(text[n - 1])
+        || n > 1 && (0xe0...0xef).contains(text[n - 2])
+        || n > 2 && (0xf0...0xf4).contains(text[n - 3])
     }
     while i < bytes.count {
       let byte = bytes[i]
@@ -203,7 +249,11 @@ enum ClipPayload: Equatable, Codable {
           if symbol == 42, destination == nil, !groups.isEmpty, i >= 3, bytes[i - 3] == 123 {
             destination = (groups.count, text.count)
           } else if symbol == 39, i + 1 < bytes.count, let hex = hexByte(bytes[i], bytes[i + 1]) {
-            emit(hex)
+            // In ANSI RTF the soft hyphen is one character, including when
+            // it is the fallback for a preceding Unicode control.
+            if hex == 0xad, skip == 0, !completesUTF8() {
+              text.append(contentsOf: [0xc2, 0xad])
+            } else { emit(hex) }
             i += 2
           } else if symbol == 123 || symbol == 125 || symbol == 92 {
             emit(symbol)
@@ -229,7 +279,18 @@ enum ClipPayload: Equatable, Codable {
         if control.elementsEqual("uc".utf8) {
           fallback = negative ? 1 : value
         } else if control.elementsEqual("u".utf8) {
-          text.append(!negative && value < 128 ? UInt8(value) : 32)
+          // RTF encodes supplementary variation selectors as two signed
+          // UTF-16 controls. Keep a delimiter for any unpaired surrogate.
+          var unit = negative ? 65_536 - value : value
+          if let high = highSurrogate, high.end == text.count, text.last == 32,
+            (0xdc00...0xdfff).contains(unit) {
+            unit = 0x10000 + ((high.unit - 0xd800) << 10) + (unit - 0xdc00)
+            text.removeLast()
+          }
+          highSurrogate = (0xd800...0xdbff).contains(unit) ? (unit, text.count + 1) : nil
+          if let scalar = UnicodeScalar(unit), scalar.properties.isDefaultIgnorableCodePoint {
+            text.append(contentsOf: scalar.utf8)
+          } else { text.append(unit < 128 ? UInt8(unit) : 32) }
           skip = fallback
         } else if control.elementsEqual("par".utf8) || control.elementsEqual("line".utf8)
           || control.elementsEqual("tab".utf8) || control.elementsEqual("emspace".utf8)
@@ -433,7 +494,7 @@ enum ClipPayload: Equatable, Codable {
   // prefix byte. Keep possible formatting and URL whitespace splits.
   private static func possiblePrefix(_ bytes: UnsafeBufferPointer<UInt8>, rtf: Bool) -> Bool {
     func split(_ b: UInt8) -> Bool {
-      if b == 10 || b == 13 { return true }
+      if b == 10 || b == 13 || b >= 0xc2 { return true }
       return rtf ? (b == 92 || b == 123 || b == 125) : (b == 60 || b == 9)
     }
     for i in 0...(bytes.count - 23) where bytes[i] == 115 {
@@ -449,8 +510,24 @@ enum ClipPayload: Equatable, Codable {
 
   private static func containsKey(_ bytes: UnsafeBufferPointer<UInt8>, format: String? = nil) -> Bool {
     guard bytes.count >= 23 else { return false }
-    if format != nil && find(0, in: bytes) != nil {
-      return bytes.filter { $0 != 0 }.withUnsafeBufferPointer { containsKey($0, format: format) }
+    if let format, find(0, in: bytes) != nil {
+      // Keep screening arbitrary NUL padding and mixed-width copies, even
+      // if their outer delimiters look like a valid UTF-16 document.
+      if bytes.filter({ $0 != 0 }).withUnsafeBufferPointer({ containsKey($0, format: format) }) {
+        return true
+      }
+      // Byte filtering alone would turn U+200B into 0B 20. HTML may lack
+      // a byte order mark, so inspect both orders without rendering it.
+      guard format == NSPasteboard.PasteboardType.html.rawValue, bytes.count >= 46,
+        bytes.count.isMultiple(of: 2) else { return false }
+      for encoding in [String.Encoding.utf16LittleEndian, .utf16BigEndian] {
+        guard var text = String(bytes: bytes, encoding: encoding) else { continue }
+        if text.withUTF8({ utf8 in
+          if find(0, in: utf8) == nil { return containsKey(utf8, format: format) }
+          return utf8.filter { $0 != 0 }.withUnsafeBufferPointer { containsKey($0, format: format) }
+        }) { return true }
+      }
+      return false
     }
     let rtf = format == NSPasteboard.PasteboardType.rtf.rawValue
     if format != nil {
@@ -1245,6 +1322,8 @@ final class ClipHistory: ObservableObject {
       "concealed", "transient", "autogenerated", "auto-generated", "password", "agilebits",
       "bitwarden", "dashlane", "keepass", "strongbox", "lastpass", "protonpass", "proton.pass",
       "nordpass", "enpass", "keychainaccess",
+      // Replaying just the image would drop its CaptureRedactions metadata.
+      "local.kyle.dropisland.ocrexclusions.v1",
     ].contains(where: lower.contains)
   }
 

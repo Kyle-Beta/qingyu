@@ -1066,6 +1066,20 @@ final class Desktop: NSObject, NSApplicationDelegate {
     }
   }
 
+  static func statusAnchor(_ rect: NSRect, on screen: NSScreen, pointer: NSPoint) -> NSRect {
+    // AppKit can return a placeholder straddling the bottom of the screen while
+    // laying out a new item, or the frame of a mirrored item on another screen.
+    let frame = screen.frame
+    let barHeight = max(NSStatusBar.system.thickness, screen.safeAreaInsets.top)
+    if !rect.isEmpty, frame.contains(rect), frame.maxY - rect.maxY <= barHeight {
+      return rect
+    }
+    let width = rect.width > 0 ? rect.width : barHeight
+    let height = max(barHeight, frame.maxY - screen.visibleFrame.maxY)
+    let x = min(max(frame.minX, pointer.x - width / 2), frame.maxX - width)
+    return NSRect(x: x, y: frame.maxY - height, width: width, height: height)
+  }
+
   @objc func toggle() {
     if NSApp.currentEvent?.type == .rightMouseUp {
       status.menu = statusMenu()
@@ -1073,17 +1087,16 @@ final class Desktop: NSObject, NSApplicationDelegate {
       status.menu = nil
     } else if let button = status?.button, let window = button.window,
               let screen = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) ?? window.screen {
-      lastScreen = screen
+      // A neighboring status item can move our button by more than its width.
+      // The display identifies the open menu even when the two frames no longer overlap.
+      let dismiss = panel.isVisible && closing == nil && menuAnchor != nil && lastScreen == screen
       let rect = window.convertToScreen(button.convert(button.bounds, to: nil))
-      // macOS can mirror a status item on another display.
-      let anchor = rect.intersects(screen.frame) ? rect : NSRect(
-        x: NSEvent.mouseLocation.x - rect.width / 2, y: screen.frame.maxY - rect.height,
-        width: rect.width, height: rect.height)
-      if panel.isVisible && closing == nil && menuAnchor?.intersects(anchor) == true {
+      lastScreen = screen
+      menuAnchor = Self.statusAnchor(rect, on: screen, pointer: NSEvent.mouseLocation)
+      if dismiss {
         dismissPopup()
         return
       }
-      menuAnchor = anchor
       if !panel.isVisible && model.archiveScreen == nil && !model.capture.selecting {
         model.showingLive = true
       }

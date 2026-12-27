@@ -41,25 +41,23 @@ import AppKit
 
   func recognize(
     _ image: NSImage,
-    using read: @escaping @Sendable (CGImage, CaptureRedactions) throws -> [CaptureLine] = {
-      try CaptureLine.read($0, excluding: $1)
-    }
+    timeout: DispatchTimeInterval = CaptureVision.idleLimit,
+    using read: (@Sendable (CGImage, CaptureRedactions) throws -> [CaptureLine])? = nil
   ) async -> Recognition? {
     guard !Task.isCancelled else { return nil }
     if let cached = cachedRecognition(image) { return cached }
     guard let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return nil }
     let redactions = CaptureRedactions.of(image)
-    let work = Task.detached(priority: .utility) {
-      try Task.checkCancellation()
-      return try read(cg, redactions).map(\.text).joined(separator: "\n")
+    let outcome = try? await CaptureVision.run(priority: .utility, timeout: timeout) { request, begin in
+      let lines = try read?(cg, redactions)
+        ?? CaptureLine.read(cg, excluding: redactions, request: request, beginSegment: begin)
+      return lines.map(\.text).joined(separator: "\n")
     }
-    let outcome = await withTaskCancellationHandler(
-      operation: { await work.result }, onCancel: { work.cancel() })
     guard !Task.isCancelled, CaptureRedactions.of(image) === redactions else { return nil }
     if let cached = cachedRecognition(image) { return cached }
     // An empty successful read is cacheable. A failed tile must be retried
     // on the next search, without caching partial or unmasked text.
-    guard case .success(let value) = outcome else { return nil }
+    guard let value = outcome else { return nil }
     let result = Recognition(value, redactions: redactions)
     texts.setObject(result, forKey: image)
     return result

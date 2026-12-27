@@ -3,6 +3,74 @@ import Combine
 import NaturalLanguage
 import Vision
 
+// Vision can block in the system's model compiler, even after cancellation.
+// Keep synchronous work off Swift's cooperative pool. Limit outstanding requests
+// so rapid searches and retries cannot build up threads behind the same detector.
+enum CaptureVision {
+  struct Timeout: Error {}
+  struct Busy: Error {}
+  // Even cancelled operations can retain captured images until the queue drains.
+  private static let slots = DispatchSemaphore(value: 4)
+  static let idleLimit: DispatchTimeInterval = .seconds(12)
+  private static let queue: OperationQueue = {
+    let queue = OperationQueue()
+    queue.maxConcurrentOperationCount = 2
+    return queue
+  }()
+
+  private static func reserveOperation() throws -> BlockOperation {
+    guard slots.wait(timeout: .now()) == .success else { throw Busy() }
+    let operation = BlockOperation()
+    operation.completionBlock = { slots.signal() }
+    return operation
+  }
+
+  static func run<Value: Sendable>(
+    priority: QualityOfService = .userInitiated,
+    timeout: DispatchTimeInterval = idleLimit,
+    _ read: @escaping @Sendable (VNRecognizeTextRequest, () throws -> Void) throws -> Value
+  ) async throws -> Value {
+    try Task.checkCancellation()
+    // A single operation owns this request. Only cancel() may run concurrently.
+    nonisolated(unsafe) let request = VNRecognizeTextRequest()
+    let operation = try reserveOperation()
+    operation.qualityOfService = priority
+    // Only the final, mask-checked value can be published. An expired or cancelled
+    // stream discards a late return without waiting for perform() to unwind.
+    let (results, reply) = AsyncThrowingStream<Value, Error>.makeStream()
+    let timer = DispatchSource.makeTimerSource(queue: .global(qos: .userInitiated))
+    timer.setEventHandler { reply.finish(throwing: Timeout()) }
+    timer.schedule(deadline: .now() + timeout)
+    timer.activate()
+    defer { timer.cancel() }
+    operation.addExecutionBlock { [weak operation] in
+      guard let operation, !operation.isCancelled else { return }
+      do {
+        let result = try read(request) {
+          guard !operation.isCancelled else { throw CancellationError() }
+          // Bound idle time per strip, not total OCR time on tall images.
+          timer.schedule(deadline: .now() + timeout)
+        }
+        reply.yield(result)
+        reply.finish()
+      } catch {
+        reply.finish(throwing: error)
+      }
+    }
+    queue.addOperation(operation)
+    do {
+      var iterator = results.makeAsyncIterator()
+      guard let result = try await iterator.next() else { throw CancellationError() }
+      try Task.checkCancellation()
+      return result
+    } catch {
+      operation.cancel()
+      DispatchQueue.global(qos: .userInitiated).async { request.cancel() }
+      throw error
+    }
+  }
+}
+
 struct CaptureLine: Sendable {
   let text: String
   let box: CGRect
@@ -15,6 +83,7 @@ struct CaptureLine: Sendable {
   static func read(
     _ image: CGImage, excluding redactions: CaptureRedactions = .empty,
     request: VNRecognizeTextRequest = VNRecognizeTextRequest(),
+    beginSegment: () throws -> Void = {},
     onSegment: ((Int, Int) -> Void)? = nil
   ) throws -> [CaptureLine] {
     try Task.checkCancellation()
@@ -34,6 +103,7 @@ struct CaptureLine: Sendable {
     var pending = [CaptureLine]()
     for index in 0..<count {
       try Task.checkCancellation()
+      try beginSegment()
       if count > 1 { onSegment?(index + 1, count) }
       let start = index * height / count
       let top = min(height - stripHeight, max(0, start - margin))
@@ -46,7 +116,8 @@ struct CaptureLine: Sendable {
         }
         try VNImageRequestHandler(cgImage: strip).perform([request])
         try Task.checkCancellation()
-        return try (request.results ?? []).compactMap { obs in
+        guard let observations = request.results else { throw CocoaError(.fileReadUnknown) }
+        return try observations.compactMap { obs in
           try Task.checkCancellation()
           // CGImage crops from the top. Vision and saved masks refer to the bottom.
           var box = obs.boundingBox
@@ -165,7 +236,8 @@ final class CaptureOCRView: NSView {
   private let status = NSTextField(labelWithString: "正在识别…")
   private let spinner = NSProgressIndicator()
   private let progress = NSProgressIndicator()
-  private let cancelRead = NSButton()
+  private let readButton = NSButton()
+  private var retryRead: (() -> Void)?
   private var segments = 1
   private let note = NSTextField(labelWithString: "")
   private let translateButton = NSButton()
@@ -203,11 +275,9 @@ final class CaptureOCRView: NSView {
     progress.isIndeterminate = false
     progress.controlSize = .small
     progress.setAccessibilityLabel("已识别分段")
-    cancelRead.title = "取消识别"
-    cancelRead.bezelStyle = .rounded
-    cancelRead.toolTip = "取消识别并返回截图编辑 (Esc)"
-    cancelRead.target = self
-    cancelRead.action = #selector(dismiss)
+    readButton.bezelStyle = .rounded
+    readButton.target = self
+    readButton.action = #selector(readAction)
     note.font = .systemFont(ofSize: 12)
     note.textColor = .secondaryLabelColor
     note.lineBreakMode = .byTruncatingTail
@@ -219,7 +289,7 @@ final class CaptureOCRView: NSView {
     applyButton.bezelColor = ButtonTheme.current.nsColor
     applyButton.target = self
     applyButton.action = #selector(applyResult)
-    for view in [original, translation, close, status, spinner, progress, cancelRead, note, translateButton, applyButton] {
+    for view in [original, translation, close, status, spinner, progress, readButton, note, translateButton, applyButton] {
       addSubview(view)
     }
     let center = NotificationCenter.default
@@ -246,10 +316,17 @@ final class CaptureOCRView: NSView {
     progress.doubleValue = Double(part - 1)
   }
 
+  @objc private func readAction() {
+    if let retryRead { retryRead() } else { dismiss() }
+  }
+
   private func read(_ pixels: CGImage, excluding redactions: CaptureRedactions, translate: Bool) {
     // Pin an explicit translation to the provider chosen before OCR began.
     // A network/configuration notification can update the button while we wait.
     let requestedService = translate ? service : nil
+    retryRead = nil
+    status.stringValue = "正在识别…"
+    progress.doubleValue = 0
     isReading = true
     segments = CaptureLine.segmentCount(pixels)
     if segments > 1 {
@@ -261,16 +338,15 @@ final class CaptureOCRView: NSView {
       guard part > 1 else { return }
       Task { @MainActor in self?.showSegment(part, of: total) }
     }
-    let request = VNRecognizeTextRequest()
-    let worker = Task.detached(priority: .userInitiated) {
-      try CaptureLine.read(pixels, excluding: redactions, request: request, onSegment: report)
-    }
     job = Task { [weak self] in
-      let result = await withTaskCancellationHandler {
-        await worker.result
-      } onCancel: {
-        worker.cancel()
-        request.cancel()
+      let result: Result<[CaptureLine], Error>
+      do {
+        result = .success(try await CaptureVision.run { request, begin in
+          try CaptureLine.read(pixels, excluding: redactions, request: request,
+                               beginSegment: begin, onSegment: report)
+        })
+      } catch {
+        result = .failure(error)
       }
       guard !Task.isCancelled, let self, self.superview != nil else { return }
       self.isReading = false
@@ -283,8 +359,17 @@ final class CaptureOCRView: NSView {
         } else {
           self.original.load(self.lines.map(\.text).joined(separator: "\n"))
         }
-      case .failure:
-        self.status.stringValue = "识别失败，请重试"
+      case .failure(let error):
+        switch error {
+        case is CaptureVision.Timeout: self.status.stringValue = "识别超时，请重试"
+        case is CaptureVision.Busy: self.status.stringValue = "本机识别繁忙，请稍后重试"
+        default: self.status.stringValue = "识别失败，请重试"
+        }
+        // A retry is local only. Require a new translation action, even
+        // if an earlier attempt requested translation or the provider changed.
+        self.retryRead = { [weak self] in
+          self?.read(pixels, excluding: redactions, translate: false)
+        }
       }
       self.refresh()
       if !self.lines.isEmpty {
@@ -387,7 +472,7 @@ final class CaptureOCRView: NSView {
 
   // Plain-text paste may retain controls, braille blanks and AppKit's
   // attachment placeholder. None can replace a line on their own.
-  nonisolated static func hasVisibleText(_ text: String) -> Bool {
+  nonisolated static func hasVisibleText<S: StringProtocol>(_ text: S) -> Bool {
     text.unicodeScalars.contains { scalar in
       let properties = scalar.properties
       return !properties.isWhitespace && !properties.isDefaultIgnorableCodePoint
@@ -396,21 +481,49 @@ final class CaptureOCRView: NSView {
     }
   }
 
-  private var applicableRows: [String]? {
-    guard apply != nil, !isTranslating, translatedSource == recognizedText else { return nil }
-    let rows = Self.rows(translatedText)
-    guard rows.count == lines.count, rows.allSatisfy(Self.hasVisibleText) else { return nil }
-    return rows
+  // Refresh runs on every edit. Do not allocate a String per pasted line
+  // or walk the rest of a paste after it exceeds the number of OCR boxes.
+  nonisolated static func translationRows(_ value: String, count: Int) -> [Substring]? {
+    var text = value
+    text.makeContiguousUTF8()
+    let bytes = text.utf8
+    var start = bytes.startIndex, cursor = start
+    var result = [Substring]()
+    while cursor != bytes.endIndex {
+      let byte = bytes[cursor]
+      let index = cursor
+      bytes.formIndex(after: &cursor)
+      // Newlines are ASCII LF–CR, NEL (C2 85), LS or PS (E2 80 A8/A9).
+      guard (10...13).contains(byte)
+        || ((byte == 0xc2 || byte == 0xe2) && Character(text.unicodeScalars[index]).isNewline)
+      else { continue }
+      guard result.count + 1 < count, hasVisibleText(text[start..<index]) else { return nil }
+      result.append(text[start..<index])
+      if byte >= 0xc2 {
+        cursor = text.unicodeScalars.index(after: index)
+      } else if byte == 13 && cursor != bytes.endIndex && bytes[cursor] == 10 {
+        bytes.formIndex(after: &cursor)
+      }
+      start = cursor
+    }
+    guard result.count + 1 == count, hasVisibleText(text[start...]) else { return nil }
+    result.append(text[start...])
+    return result
+  }
+
+  private var applicableRows: [Substring]? {
+    guard apply != nil, !isTranslating, let translatedSource, translatedSource == recognizedText else { return nil }
+    return Self.translationRows(translatedText, count: lines.count)
   }
 
   @objc private func applyResult() {
-    guard let apply, let rows = applicableRows, !translation.editor.hasMarkedText() else { return }
-    if let index = firstOverflow?(lines, rows), rows.indices.contains(index) {
-      // Use the original string's indices: emoji and CRLF aren't single UTF-16 units.
-      let text = translatedText
-      let parts = text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
+    guard let apply, !translation.editor.hasMarkedText(), !original.editor.hasMarkedText(),
+      let parts = applicableRows else { return }
+    let rows = parts.map(String.init)
+    if let index = firstOverflow?(lines, rows), parts.indices.contains(index) {
+      // Keep the original UTF-16 range, including preceding emoji and CRLF.
       let part = parts[index]
-      let range = NSRange(part.startIndex..<part.endIndex, in: text)
+      let range = NSRange(part.startIndex..<part.endIndex, in: part.base)
       window?.makeFirstResponder(translation.editor)
       translation.editor.setSelectedRange(range)
       translation.editor.scrollRangeToVisible(range)
@@ -439,12 +552,14 @@ final class CaptureOCRView: NSView {
     translation.isHidden = !hasTranslation && !isTranslating
     translation.scroll.isHidden = isTranslating
     for pane in [original, translation] {
-      pane.copyButton.isEnabled = !pane.scroll.isHidden && !pane.editor.string.isEmpty
+      pane.copyButton.isEnabled = !pane.scroll.isHidden && (pane.editor.textStorage?.length ?? 0) > 0
     }
     status.isHidden = !lines.isEmpty && !isTranslating
     let segmented = isReading && segments > 1
-    cancelRead.isHidden = !segmented
-    translateButton.isHidden = segmented
+    readButton.isHidden = !segmented && retryRead == nil
+    readButton.title = retryRead == nil ? "取消识别" : "重新识别"
+    readButton.toolTip = retryRead == nil ? "取消识别并返回截图编辑 (Esc)" : "仅在本机重新识别当前选区"
+    translateButton.isHidden = !readButton.isHidden
     if busy && !segmented { spinner.startAnimation(nil) } else { spinner.stopAnimation(nil) }
     translateButton.title = hasTranslation ? "重新翻译" : "AI 翻译"
     translateButton.isEnabled = !busy && service != nil
@@ -458,6 +573,8 @@ final class CaptureOCRView: NSView {
     let hint: String
     if let message { hint = message }
     else if isReading { hint = "本机识别" }
+    else if retryRead != nil { hint = "仅在本机重试" }
+    else if lines.isEmpty { hint = "按 Esc 返回截图" }
     else if isTranslating { hint = "仅发送文字" }
     else if stale { hint = "原文已修改，请重新翻译" }
     else if !applyButton.isHidden && !applyButton.isEnabled { hint = "应用需保留 \(lines.count) 行译文" }
@@ -482,6 +599,7 @@ final class CaptureOCRView: NSView {
     apply = nil
     firstOverflow = nil
     prepareApply = nil
+    retryRead = nil
     lines = []
     translatedSource = nil
     original.load("")
@@ -723,7 +841,7 @@ final class CaptureOCRView: NSView {
     applyButton.frame = NSRect(x: right - 120, y: y + 8, width: 111, height: 32)
     let end = applyButton.isHidden ? right - 9 : applyButton.frame.minX - 2
     translateButton.frame = NSRect(x: end - 99, y: y + 8, width: 99, height: 32)
-    cancelRead.frame = translateButton.frame
+    readButton.frame = translateButton.frame
     let noteWidth = separateNote ? card.width - 30 : translateButton.frame.minX - x - 20
     note.frame = NSRect(x: x + 15, y: y + (separateNote ? 44 : 15), width: max(0, noteWidth), height: 18)
     needsDisplay = true

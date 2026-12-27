@@ -228,33 +228,61 @@ final class IslandCapture: ObservableObject {
     }
   }
 
+  struct OCRImageInfo {
+    let orientation: CGImagePropertyOrientation
+    let tiled: Bool
+
+    init(properties: [CFString: Any], masked: Bool) throws {
+      guard let width = properties[kCGImagePropertyPixelWidth] as? Int,
+        let height = properties[kCGImagePropertyPixelHeight] as? Int,
+        width > 0, height > 0
+      else { throw CocoaError(.fileReadCorruptFile) }
+      // Reject oversized input before asking ImageIO or Vision for a full bitmap.
+      guard height <= 50_000_000 / width else { throw CocoaError(.fileReadTooLarge) }
+      let raw = properties[kCGImagePropertyOrientation] ?? 1
+      guard let number = raw as? Int, let value = UInt32(exactly: number),
+        let orientation = CGImagePropertyOrientation(rawValue: value),
+        !masked || orientation == .up
+      else { throw CocoaError(.fileReadCorruptFile) }
+      // Stored masks describe upright screenshots. There is no orientation tag
+      // on their coordinates, so never guess how to rotate a mask.
+      self.orientation = orientation
+      tiled = orientation == .up && height > 4096 && height > width
+    }
+  }
+
   nonisolated static func recognize(_ url: URL, managed: Bool = false) async throws -> String {
-    let redactions = managed ? try CaptureRedactions.load(from: url) : .empty
     try Task.checkCancellation()
-    // Use the editor's tiled reader for tall screenshots. Preserve Vision's
-    // file-based orientation handling for rotated photos and ordinary inputs.
-    if let source = CGImageSourceCreateWithURL(url as CFURL, nil),
-      let info = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
-      let height = info[kCGImagePropertyPixelHeight] as? Int,
-      let width = info[kCGImagePropertyPixelWidth] as? Int,
-      height > 4096, height > width, width > 0, height <= 50_000_000 / width,
-      (info[kCGImagePropertyOrientation] as? Int ?? 1) == 1,
-      let pixels = CGImageSourceCreateImageAtIndex(source, 0, nil)
-    {
-      return try CaptureLine.read(pixels, excluding: redactions).map(\.text)
-        .joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+    let file = try CaptureRedactions.OCRSource(url, managed: managed)
+    return try await CaptureVision.run { request, begin in
+      let redactions = try file.masks()
+      let source = try file.source()
+      guard let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
+      else { throw CocoaError(.fileReadCorruptFile) }
+      let info = try OCRImageInfo(properties: properties, masked: !redactions.isEmpty)
+      guard let image = CGImageSourceCreateImageAtIndex(source, 0, nil)
+      else { throw CocoaError(.fileReadCorruptFile) }
+      let lines: [String]
+      if info.tiled {
+        lines = try CaptureLine.read(image, excluding: redactions, request: request,
+                                     beginSegment: begin).map(\.text)
+      } else {
+        request.recognitionLevel = .accurate
+        request.recognitionLanguages = ["zh-Hans", "en-US", "zh-Hant"]
+        request.usesLanguageCorrection = true
+        try begin()
+        let handler = VNImageRequestHandler(cgImage: image, orientation: info.orientation, options: [:])
+        try handler.perform([request])
+        guard let observations = request.results else { throw CocoaError(.fileReadUnknown) }
+        lines = observations.compactMap {
+          redactions.overlaps($0.boundingBox) ? nil : $0.topCandidates(1).first?.string
+        }
+      }
+      if try file.masks().savedBoxes != redactions.savedBoxes {
+        throw CocoaError(.fileReadUnknown)
+      }
+      return lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
     }
-    let request = VNRecognizeTextRequest()
-    request.recognitionLevel = .accurate
-    request.recognitionLanguages = ["zh-Hans", "en-US", "zh-Hant"]
-    request.usesLanguageCorrection = true
-    try Task.checkCancellation()
-    try VNImageRequestHandler(url: url, options: [:]).perform([request])
-    try Task.checkCancellation()
-    return (request.results ?? []).compactMap {
-      redactions.overlaps($0.boundingBox) ? nil : $0.topCandidates(1).first?.string
-    }
-      .joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
   }
 
   func copyText(to board: NSPasteboard = .general) -> Bool {

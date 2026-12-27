@@ -79,6 +79,53 @@ extension IslandTests {
       precondition(model.draft == savedDraft && model.selectedID == selection && !model.editing)
       precondition(!model.error.isEmpty && fm.fileExists(atPath: c.path))
     }
+    let boxes = [CGRect(x: 0.25, y: 0.5, width: 0.5, height: 0.25)]
+    let masks = try CaptureRedactions.restore(boxes)
+    let marked = image(png)
+    precondition(masks.write(to: marked))
+    precondition(marked.setString(a.absoluteString, forType: .fileURL))
+    precondition(paste([image(png), marked, image(tiff, .tiff)]))
+    let mixed = Array(model.files.suffix(3))
+    for (i, file) in mixed.enumerated() {
+      let read = try CaptureRedactions.OCRSource(file, managed: true).masks()
+      precondition(read.savedBoxes == (i == 1 ? boxes : []))
+    }
+
+    let staging = NSPasteboard.withUniqueName()
+    defer { staging.releaseGlobally() }
+    for malformed in [false, true] {
+      let marked = image(png)
+      precondition(marked.setString(a.absoluteString, forType: .fileURL))
+      if malformed {
+        precondition(marked.setData(Data([42]), forType: CaptureRedactions.pasteboardType))
+      } else { precondition(masks.write(to: marked)) }
+      precondition(paste([marked]))
+      let expected = malformed ? CaptureRedactions.excludeAll.savedBoxes : boxes
+      let direct = try CaptureRedactions.OCRSource(model.files.last!, managed: true)
+      let directMasks = try direct.masks()
+      precondition(directMasks.savedBoxes == expected)
+      let input = CommandInput.read(board)!
+      let routes = PaletteItem.context(input, smart: false, ai: false).1
+      precondition(routes.contains { $0.route == .ocr })
+      // Simulate a later clipboard change after the palette captured its input.
+      board.clearContents()
+      precondition(board.setData(tiff, forType: .tiff))
+      precondition(input.stageImage(on: staging) && model.accept(staging))
+      let prepared = try CaptureRedactions.OCRSource(model.files.last!, managed: true)
+      let commandMasks = try prepared.masks()
+      let pixels = CGImageSourceCreateImageAtIndex(try prepared.source(), 0, nil)!
+      precondition(commandMasks.savedBoxes == expected && pixels.width == 16)
+      precondition(staging.types?.contains(.init("org.nspasteboard.TransientType")) == true)
+    }
+    let snapshot = Model.PasteSnapshot(board)!
+    precondition(board.setData(Data([42]), forType: CaptureRedactions.pasteboardType))
+    precondition(!snapshot.unchanged(on: board))
+    let orphan = string("No raster")
+    precondition(masks.write(to: orphan))
+    let count = model.files.count
+    precondition(!paste([image(png), orphan]) && model.files.count == count)
+    precondition(CommandInput.read(board) == nil)
+    print("PASS · direct paste and command OCR keep per-image masks, reject marker changes and block corrupt exclusions")
     print("PASS · Finder, multiple images and text, mixed items, alternate representations and rollback")
   }
 }

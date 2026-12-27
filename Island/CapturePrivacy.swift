@@ -104,9 +104,69 @@ final class CaptureRedactions: Sendable {
     guard written == 0 else { throw CocoaError(.fileWriteUnknown) }
   }
 
+  // A queued read must never combine masks from one file with pixels from
+  // another. Stream from the same open file without copying the encoded image.
+  struct OCRSource: Sendable {
+    private let file: FileHandle
+    private let url: URL
+    private let info: stat
+    private let managed: Bool
+
+    init(_ url: URL, managed: Bool) throws {
+      // External links point at user-selected files. Read the target's own
+      // exclusions even when it was moved out of the private shelf directory.
+      self.managed = managed
+      let fd = open(url.path, O_RDONLY | O_NONBLOCK | O_CLOEXEC | (managed ? O_NOFOLLOW : 0))
+      guard fd >= 0 else { throw CocoaError(.fileReadUnknown) }
+      file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+      var initial = stat()
+      guard fstat(fd, &initial) == 0, initial.st_mode & S_IFMT == S_IFREG, initial.st_size > 0
+      else { throw CocoaError(.fileReadUnknown) }
+      self.url = url
+      info = initial
+    }
+
+    func masks() throws -> CaptureRedactions {
+      var bytes = [UInt8](repeating: 0, count: maxBytes)
+      let count = fgetxattr(file.fileDescriptor, attribute, &bytes, bytes.count, 0, 0)
+      let masks = try decodeAttribute(bytes, count: count)
+      var current = stat()
+      guard fstatat(AT_FDCWD, url.path, &current, managed ? AT_SYMLINK_NOFOLLOW : 0) == 0,
+        current.st_dev == info.st_dev,
+        current.st_ino == info.st_ino, current.st_size == info.st_size,
+        current.st_ctimespec.tv_sec == info.st_ctimespec.tv_sec,
+        current.st_ctimespec.tv_nsec == info.st_ctimespec.tv_nsec
+      else { throw CocoaError(.fileReadUnknown) }
+      return masks
+    }
+
+    func source() throws -> CGImageSource {
+      var callbacks = CGDataProviderDirectCallbacks(
+        version: 0, getBytePointer: nil, releaseBytePointer: nil,
+        getBytesAtPosition: { context, buffer, offset, count in
+          let handle = Unmanaged<FileHandle>.fromOpaque(context!).takeUnretainedValue()
+          return max(0, pread(handle.fileDescriptor, buffer, count, offset))
+        },
+        releaseInfo: { context in Unmanaged<FileHandle>.fromOpaque(context!).release() })
+      let context = Unmanaged.passRetained(file)
+      guard let provider = CGDataProvider(directInfo: context.toOpaque(), size: info.st_size,
+                                          callbacks: &callbacks) else {
+        context.release()
+        throw CocoaError(.fileReadUnknown)
+      }
+      guard let source = CGImageSourceCreateWithDataProvider(provider, nil)
+      else { throw CocoaError(.fileReadCorruptFile) }
+      return source
+    }
+  }
+
   static func load(from file: URL) throws -> CaptureRedactions {
     var bytes = [UInt8](repeating: 0, count: maxBytes)
     let count = getxattr(file.path, attribute, &bytes, bytes.count, 0, XATTR_NOFOLLOW)
+    return try decodeAttribute(bytes, count: count)
+  }
+
+  private static func decodeAttribute(_ bytes: [UInt8], count: Int) throws -> CaptureRedactions {
     if count < 0 && errno == ENOATTR { return .empty }
     // Once an exclusion attribute exists, malformed data must fail closed.
     guard count > 0 else { throw CocoaError(.fileReadCorruptFile) }

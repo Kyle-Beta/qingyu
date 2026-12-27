@@ -230,7 +230,7 @@ final class CommandPalette: NSObject, ObservableObject, NSWindowDelegate {
     thumbnail = nil
     let payload: ClipPayload?
     switch content {
-    case .image(let data, let type): payload = .image(data, type: type.rawValue)
+    case .image(let data, let type, _): payload = .image(data, type: type.rawValue)
     case .files(let urls) where urls.count == 1 && ClipImages.candidate(urls[0]):
       payload = .files(urls)
     default: payload = nil
@@ -714,11 +714,11 @@ final class CommandPalette: NSObject, ObservableObject, NSWindowDelegate {
       } else {
         model.add(urls)
       }
-    case .image(let data, let type):
+    case .image:
       if !append && !model.entries.isEmpty { isolate() }
       let pb = NSPasteboard.withUniqueName()
       defer { pb.releaseGlobally() }
-      guard pb.setData(data, forType: type), model.accept(pb) else {
+      guard source.stageImage(on: pb), model.accept(pb) else {
         desktop.show()
         return
       }

@@ -145,6 +145,8 @@ enum OrganizerTests {
     defer { restored.stop() }
     restored.resume()
     try await waitFor("重启恢复监听") { restored.status.hasPrefix("监听中") }
+    let intervals = (0..<8).map { Organizer.emptyDelay(after: $0, settle: .seconds(6)) }
+    precondition(intervals == [6, 6, 6, 6, 12, 24, 24, 24].map { Duration.seconds($0) })
     let empty = file("先创建后写入.pdf")
     try Data().write(to: empty)
     try await Task.sleep(for: .milliseconds(175))

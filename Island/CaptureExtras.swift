@@ -378,8 +378,9 @@ struct ScrollMosaic {
       space: CGColorSpace(name: CGColorSpace.sRGB)!,
       bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
   }
-  func draw(in c: CGContext) {
-    guard let viewport else { return }
+  @discardableResult
+  func draw(in c: CGContext, cancelled: () -> Bool = { false }) -> Bool {
+    guard let viewport else { return false }
     // Disable edge antialiasing at adjoining strip boundaries, retaining image interpolation.
     c.saveGState()
     defer { c.restoreGState() }
@@ -387,11 +388,13 @@ struct ScrollMosaic {
     let clip = c.boundingBoxOfClipPath
     var y = height
     for part in strips {
+      guard !cancelled() else { return false }
       y -= part.height
       let r = CGRect(
         x: 0, y: upward ? height - y - part.height : y, width: width, height: part.height)
       if clip.intersects(r) { c.draw(part, in: r) }
     }
+    guard !cancelled() else { return false }
     c.saveGState()
     c.clip(to: CGRect(x: 0, y: upward ? height - y : 0, width: width, height: y))
     c.draw(
@@ -399,17 +402,17 @@ struct ScrollMosaic {
       in: CGRect(
         x: 0, y: upward ? height - viewport.height : 0, width: width, height: viewport.height))
     c.restoreGState()
+    return !cancelled()
   }
-  func render() -> CGImage? {
-    guard extended, let c = Self.context(width, height) else { return nil }
-    draw(in: c)
+  func render(cancelled: () -> Bool = { false }) -> CGImage? {
+    guard extended, !cancelled(), let c = Self.context(width, height),
+      draw(in: c, cancelled: cancelled) else { return nil }
     return c.makeImage()
   }
 
   // The snapshot owns immutable CGImages. No AppKit views cross executors.
   func compose() async -> CGImage? {
-    guard !Task.isCancelled else { return nil }
-    return render()
+    render { Task.isCancelled }
   }
 }
 
