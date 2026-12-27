@@ -149,19 +149,21 @@ private final class RegionOverlay: NSView {
     NSColor.black.withAlphaComponent(0.40).setFill()
     mask.fill()
     if let region {
-      NSColor.white.setStroke()
-      NSBezierPath(rect: region.insetBy(dx: -0.5, dy: -0.5)).stroke()
+      ButtonTheme.current.nsColor.setStroke()
+      let outline = NSBezierPath(rect: region.insetBy(dx: -1, dy: -1))
+      outline.lineWidth = 2
+      outline.stroke()
     }
     let label = (region.map { "\(Int($0.width)) × \(Int($0.height))  ·  松开开始录屏" }
       ?? "拖动框选录屏区域  ·  Esc 取消") as NSString
     let attrs: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 14, weight: .medium),
-                                               .foregroundColor: NSColor.white]
+                                               .foregroundColor: NSColor.labelColor]
     let size = label.size(withAttributes: attrs)
     let y = region.map { $0.minY > 52 ? $0.minY - 36 : min(bounds.maxY - 40, $0.maxY + 18) } ?? bounds.midY
     let x = min(bounds.width - size.width - 18, max(18, (region?.midX ?? bounds.midX) - size.width / 2))
     let box = CGRect(origin: CGPoint(x: x, y: y), size: size)
-    NSColor.black.withAlphaComponent(0.8).setFill()
-    NSBezierPath(roundedRect: box.insetBy(dx: -14, dy: -8), xRadius: 16, yRadius: 16).fill()
+    NSColor.windowBackgroundColor.withAlphaComponent(0.96).setFill()
+    NSBezierPath(roundedRect: box.insetBy(dx: -14, dy: -8), xRadius: 10, yRadius: 10).fill()
     label.draw(at: box.origin, withAttributes: attrs)
   }
 }

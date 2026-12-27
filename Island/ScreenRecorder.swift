@@ -373,10 +373,11 @@ struct RecordingButton: View {
   @ObservedObject var recorder: ScreenRecorder
 
   var body: some View {
-    if recorder.phase == .idle || recorder.phase == .configuring {
+    if recorder.phase == .idle && !model.profile.toolVisible(.recording) {
+      EmptyView()
+    } else if recorder.phase == .idle || recorder.phase == .configuring {
       Button { recorder.configure(model) } label: {
-        Image(systemName: "record.circle").font(.system(size: 15, weight: .medium))
-          .frame(width: 28, height: 28).background(Color.primary.opacity(0.06), in: Circle())
+        IslandToolGlyph(symbol: "record.circle")
       }.buttonStyle(.plain).fixedSize()
         .help("录屏 · 打开录制选项").accessibilityLabel("录屏")
         .disabled(recorder.phase == .idle && !ScreenRecorder.canImport(model))
