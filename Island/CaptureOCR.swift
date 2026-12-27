@@ -1,6 +1,7 @@
 import AppKit
 import Combine
 import NaturalLanguage
+import Synchronization
 import Vision
 
 // Vision can block in the system's model compiler, even after cancellation.
@@ -32,11 +33,41 @@ enum CaptureVision {
     return operation
   }
 
+  typealias Read<Value> = @Sendable (VNRecognizeTextRequest, () throws -> Void) throws -> Value
+
   static func run<Value: Sendable>(
     priority: QualityOfService = .userInitiated,
     timeout: DispatchTimeInterval = idleLimit,
-    _ read: @escaping @Sendable (VNRecognizeTextRequest, () throws -> Void) throws -> Value
+    _ read: @escaping Read<Value>
   ) async throws -> Value {
+    try await perform(priority: priority, timeout: timeout, firstLimit: nil, onSlow: nil, read).value
+  }
+
+  // Only the visible, cancellable panel may wait for a cold model. Keep the
+  // same request: cancelling and immediately resubmitting can tie up both workers.
+  static func runForPanel<Value: Sendable>(
+    timeout: DispatchTimeInterval = idleLimit,
+    firstLimit: DispatchTimeInterval = .seconds(45),
+    onSlow: @escaping @Sendable () -> Void,
+    _ read: @escaping Read<Value>
+  ) async throws -> (value: Value, slow: Bool) {
+    try await perform(priority: .userInitiated, timeout: timeout, firstLimit: firstLimit,
+                      onSlow: onSlow, read)
+  }
+
+  private enum Checkpoint { case timer, start, beginSegment, finish }
+  private struct Timing {
+    var deadline: DispatchTime
+    var queued = true
+    var firstDeadline: DispatchTime?
+    var slow = false
+    var finished = false
+  }
+
+  private static func perform<Value: Sendable>(
+    priority: QualityOfService, timeout: DispatchTimeInterval, firstLimit: DispatchTimeInterval?,
+    onSlow: (@Sendable () -> Void)?, _ read: @escaping Read<Value>
+  ) async throws -> (value: Value, slow: Bool) {
     try Task.checkCancellation()
     let operation = try reserveOperation()
     // A single operation owns this request. Only cancel() may run concurrently.
@@ -44,21 +75,60 @@ enum CaptureVision {
     operation.qualityOfService = priority
     // Only the final, mask-checked value can be published. An expired or cancelled
     // stream discards a late return without waiting for perform() to unwind.
-    let (results, reply) = AsyncThrowingStream<Value, Error>.makeStream()
+    let (results, reply) = AsyncThrowingStream<(Value, Bool), Error>.makeStream()
     let timer = DispatchSource.makeTimerSource(queue: .global(qos: .userInitiated))
-    timer.setEventHandler { reply.finish(throwing: Timeout()) }
-    timer.schedule(deadline: .now() + timeout)
+    let initial = DispatchTime.now() + timeout
+    let timing = Mutex(Timing(deadline: initial))
+    // A delayed timer must not let the worker renew an expired deadline or
+    // publish a late result. Also carry the local-only flag with the value:
+    // the main thread may process the slow notification after the result.
+    @discardableResult @Sendable func advance(_ point: Checkpoint) throws -> Bool {
+      let (notify, slow) = try timing.withLock { state -> (Bool, Bool) in
+        guard !state.finished else {
+          // A stale timer must not race a completed reply, and a cancelled
+          // reader must not resume after the caller has already returned.
+          if point == .timer { return (false, state.slow) }
+          throw CancellationError()
+        }
+        let now = DispatchTime.now()
+        let notify = now >= state.deadline
+        if notify {
+          guard let limit = state.firstDeadline, now < limit else { throw Timeout() }
+          state.deadline = limit
+          state.slow = true
+        }
+        if point == .beginSegment {
+          // Queueing and all later segments keep the ordinary idle limit.
+          state.firstDeadline = state.queued ? firstLimit.map { now + $0 } : nil
+          state.deadline = min(now + timeout, state.firstDeadline ?? .distantFuture)
+          state.queued = false
+        }
+        state.finished = point == .finish
+        if point == .timer || point == .beginSegment { timer.schedule(deadline: state.deadline) }
+        return (notify, state.slow)
+      }
+      if notify { onSlow?() }
+      return slow
+    }
+    timer.setEventHandler {
+      do { try advance(.timer) } catch { reply.finish(throwing: error) }
+    }
+    timer.schedule(deadline: initial)
     timer.activate()
-    defer { timer.cancel() }
+    defer {
+      timing.withLock { $0.finished = true }
+      timer.cancel()
+    }
     let work = Work { [weak operation] in
       guard let operation, !operation.isCancelled else { return }
       do {
+        try advance(.start)
         let result = try read(request) {
           guard !operation.isCancelled else { throw CancellationError() }
-          // Bound idle time per strip, not total OCR time on tall images.
-          timer.schedule(deadline: .now() + timeout)
+          try advance(.beginSegment)
         }
-        reply.yield(result)
+        let slow = try advance(.finish)
+        reply.yield((result, slow))
         reply.finish()
       } catch {
         reply.finish(throwing: error)
@@ -251,6 +321,11 @@ final class CaptureOCRView: NSView {
   private var retryRead: (() -> Void)?
   private var readID = UUID()
   private var segments = 1
+  private var slowRead = false
+  #if INTEGRATION
+  // Simulate a blocked detector without relying on the system's model cache.
+  var recognitionFixture: (timeout: DispatchTimeInterval, read: CaptureVision.Read<[CaptureLine]>)?
+  #endif
   private let note = NSTextField(labelWithString: "")
   private let translateButton = NSButton()
   private let applyButton = NSButton()
@@ -296,6 +371,7 @@ final class CaptureOCRView: NSView {
     translateButton.target = self
     translateButton.action = #selector(translateResult)
     translateButton.bezelStyle = .rounded
+    applyButton.isHidden = true
     applyButton.title = "应用到截图"
     applyButton.bezelStyle = .rounded
     applyButton.bezelColor = ButtonTheme.current.nsColor
@@ -341,6 +417,7 @@ final class CaptureOCRView: NSView {
     let id = UUID()
     readID = id
     retryRead = nil
+    slowRead = false
     status.stringValue = "正在识别…"
     progress.doubleValue = 0
     isReading = true
@@ -360,8 +437,17 @@ final class CaptureOCRView: NSView {
         if part == 2 || total == 1 { self.original.prepareEditor() }
       }
     }
+    let onSlow: @Sendable () -> Void = { [weak self] in
+      Task { @MainActor in
+        guard let self, self.readID == id, self.isReading, self.superview != nil else { return }
+        self.slowRead = true
+        // A later strip may already have reported progress on the main actor.
+        if self.progress.doubleValue == 0 { self.status.stringValue = "本机识别较慢，正在等待…" }
+        self.refresh()
+      }
+    }
     job = Task { [weak self] in
-      let result: Result<[CaptureLine], Error>
+      let result: Result<(value: [CaptureLine], slow: Bool), Error>
       var prepared: CGImage?
       do {
         // Never send the unmarked source to Vision if composition failed. Start
@@ -373,10 +459,16 @@ final class CaptureOCRView: NSView {
           throw CocoaError(.fileReadCorruptFile)
         }
         prepared = image
-        result = .success(try await CaptureVision.run { request, begin in
+        let detect: CaptureVision.Read<[CaptureLine]> = { request, begin in
           try CaptureLine.read(image, excluding: redactions, request: request,
                                beginSegment: begin, onSegment: report)
-        })
+        }
+        #if INTEGRATION
+        let (timeout, reader) = self?.recognitionFixture ?? (CaptureVision.idleLimit, detect)
+        #else
+        let (timeout, reader) = (CaptureVision.idleLimit, detect)
+        #endif
+        result = .success(try await CaptureVision.runForPanel(timeout: timeout, onSlow: onSlow, reader))
       } catch {
         result = .failure(error)
       }
@@ -384,8 +476,11 @@ final class CaptureOCRView: NSView {
       self.isReading = false
       self.job = nil
       switch result {
-      case .success(let lines):
-        self.lines = lines.filter { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+      case .success(let response):
+        // The worker owns the deadline. Suppress automatic translation even if
+        // the UI was busy and hasn't received its slow notification yet.
+        self.slowRead = response.slow
+        self.lines = response.value.filter { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
         if self.lines.isEmpty {
           self.status.stringValue = "未识别到文字，请调整选区"
         } else {
@@ -410,7 +505,13 @@ final class CaptureOCRView: NSView {
       self.refresh()
       if !self.lines.isEmpty {
         self.original.focus()
-        if let requestedService { self.startTranslation(using: requestedService) }
+        if let requestedService {
+          if !self.slowRead {
+            self.startTranslation(using: requestedService)
+          } else if self.service != nil {
+            self.setNote("本机识别，请手动翻译")
+          }
+        }
       }
     }
   }
@@ -573,35 +674,58 @@ final class CaptureOCRView: NSView {
     dismiss()
   }
 
+  private func cancelTranslation() {
+    // Ignore a late answer even if the service doesn't support cancellation.
+    job?.cancel()
+    job = nil
+    isTranslating = false
+  }
+
   private func edited(_ pane: Pane) {
-    if pane === original && isTranslating {
-      // An in-flight answer belongs to the old text, even if the service ignores cancellation.
-      job?.cancel()
-      job = nil
-      isTranslating = false
-    }
+    if pane === original && isTranslating { cancelTranslation() }
     refresh()
   }
 
+  // Hiding a pinned picture keeps its editor alive. Don't start or finish
+  // a translation in a hidden window, or discard already edited text.
+  func suspendForHiddenPin() {
+    if isReading {
+      dismiss()
+    } else if isTranslating {
+      cancelTranslation()
+      refresh("翻译已取消")
+    }
+  }
+
   private func refresh(_ message: String? = nil) {
+    // There are no text controls to update until a complete result exists.
+    // Avoid initializing offscreen buttons or pulling AppKit text input into
+    // the first progress frame, including failed and cancelled reads.
+    if lines.isEmpty {
+      translation.isHidden = true
+      let segmented = isReading && segments > 1
+      readButton.isHidden = !(segmented || (isReading && slowRead) || retryRead != nil)
+      readButton.title = retryRead == nil ? "取消识别" : "重新识别"
+      readButton.toolTip = retryRead == nil ? "取消识别并返回截图编辑 (Esc)" : "仅在本机重新识别当前选区"
+      if isReading && !segmented { spinner.startAnimation(nil) } else { spinner.stopAnimation(nil) }
+      if isReading { setNote(slowRead ? "仅本机识别，可取消" : "本机识别") }
+      else { setNote(retryRead == nil ? "按 Esc 返回截图" : "仅在本机重试") }
+      needsLayout = true
+      return
+    }
     let hasTranslation = translatedSource != nil
     let stale = hasTranslation && translatedSource != recognizedText
-    let busy = isReading || isTranslating
-    original.scroll?.isHidden = lines.isEmpty
+    original.scroll?.isHidden = false
     translation.isHidden = !hasTranslation && !isTranslating
     translation.scroll?.isHidden = isTranslating
     for pane in [original, translation] {
       pane.copyButton.isEnabled = pane.scroll?.isHidden == false && (pane.editor?.textStorage?.length ?? 0) > 0
     }
-    status.isHidden = !lines.isEmpty && !isTranslating
-    let segmented = isReading && segments > 1
-    readButton.isHidden = !segmented && retryRead == nil
-    readButton.title = retryRead == nil ? "取消识别" : "重新识别"
-    readButton.toolTip = retryRead == nil ? "取消识别并返回截图编辑 (Esc)" : "仅在本机重新识别当前选区"
-    translateButton.isHidden = !readButton.isHidden
-    if busy && !segmented { spinner.startAnimation(nil) } else { spinner.stopAnimation(nil) }
+    status.isHidden = !isTranslating
+    readButton.isHidden = true
+    if isTranslating { spinner.startAnimation(nil) } else { spinner.stopAnimation(nil) }
     translateButton.title = hasTranslation ? "重新翻译" : "AI 翻译"
-    translateButton.isEnabled = !busy && service != nil
+    translateButton.isEnabled = !isTranslating && service != nil
       && (recognizedText as NSString).rangeOfCharacter(from: CharacterSet.whitespacesAndNewlines.inverted).location != NSNotFound
     translateButton.toolTip = service.map { "仅将当前原文发送给 " + $0.name + "，不发送截图" }
       ?? "请在设置中测试 AI 连接"
@@ -611,9 +735,6 @@ final class CaptureOCRView: NSView {
     translateButton.bezelColor = applyButton.isHidden || !applyButton.isEnabled ? ButtonTheme.current.nsColor : nil
     let hint: String
     if let message { hint = message }
-    else if isReading { hint = "本机识别" }
-    else if retryRead != nil { hint = "仅在本机重试" }
-    else if lines.isEmpty { hint = "按 Esc 返回截图" }
     else if isTranslating { hint = "仅发送文字" }
     else if stale { hint = "原文已修改，请重新翻译" }
     else if !applyButton.isHidden && !applyButton.isEnabled { hint = "应用需保留 \(lines.count) 行译文" }
@@ -719,8 +840,9 @@ final class CaptureOCRView: NSView {
       editor.textColor = .labelColor
       editor.setAccessibilityLabel(title.stringValue)
       self.scroll = scroll
+      // Setting a selection on a hidden empty view can synchronously load
+      // the system's input services. Wait until there is actual text.
       addSubview(scroll)
-      editor.setSelectedRange(NSRange(location: 0, length: 0))
     }
 
     required init?(coder: NSCoder) { fatalError() }
@@ -731,7 +853,7 @@ final class CaptureOCRView: NSView {
       if copyButton.superview == nil { addSubview(copyButton) }
       editor.string = value
       editor.undoManager?.removeAllActions()
-      editor.setSelectedRange(NSRange(location: 0, length: 0))
+      moveToStart(editor)
       editor.scrollRangeToVisible(editor.selectedRange())
     }
 
@@ -744,7 +866,12 @@ final class CaptureOCRView: NSView {
     func focus() {
       guard let editor else { return }
       window?.makeFirstResponder(editor)
-      editor.setSelectedRange(NSRange(location: 0, length: 0))
+      moveToStart(editor)
+    }
+
+    private func moveToStart(_ editor: ResultTextView) {
+      let start = NSRange(location: 0, length: 0)
+      if editor.selectedRange() != start { editor.setSelectedRange(start) }
     }
 
     @objc @discardableResult func copyResult() -> Bool {

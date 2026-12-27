@@ -146,6 +146,19 @@ struct CaptureEditorTests {
     print("PASS · file pins, mixed clipboard, replacement and restored pins preserve exclusions; malformed metadata blocks OCR")
   }
 
+  // A real, cold system model may cross the 12-second boundary. Only the
+  // explicit local-only state should require a second translation action.
+  @MainActor private static func confirmColdTranslation(_ dialog: CaptureOCRView, since start: ContinuousClock.Instant) {
+    guard dialog.subviews.compactMap({ $0 as? NSTextField }).contains(where: {
+      !$0.isHidden && $0.stringValue == "本机识别，请手动翻译"
+    }) else { return }
+    precondition(ContinuousClock.now - start >= .seconds(12))
+    precondition(!dialog.isReading && !dialog.isTranslating && dialog.translatedText.isEmpty)
+    let translate = dialog.subviews.compactMap { $0 as? NSButton }.first { $0.title == "AI 翻译" }!
+    precondition(translate.isEnabled && !translate.isHidden)
+    translate.performClick(nil)
+  }
+
   @MainActor private static func checkLongOCRPanel(_ image: CGImage, excluding masks: CaptureRedactions) {
     let panel = TestPanel(contentRect: CGRect(x: 0, y: 0, width: 520, height: 520),
       styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
@@ -213,9 +226,10 @@ struct CaptureEditorTests {
     unavailable.dismiss()
     precondition(editors(unavailable).isEmpty)
     print("PASS · OCR opening, cancellation and failed composition never create editors or expose source pixels")
+    let started = ContinuousClock.now
     let dialog = show { image }
     dialog.firstOverflow = { _, rows in rows.firstIndex(of: overflow) }
-    let deadline = Date(timeIntervalSinceNow: 15)
+    let deadline = Date(timeIntervalSinceNow: 60)
     var snapshotted = false
     while (dialog.isReading || dialog.isTranslating) && Date() < deadline {
       if dialog.isReading {
@@ -226,6 +240,10 @@ struct CaptureEditorTests {
           snapshotted = true
         }
       }
+      RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01))
+    }
+    confirmColdTranslation(dialog, since: started)
+    while dialog.isTranslating && Date() < deadline {
       RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01))
     }
     precondition(calls == 1 && !dialog.isReading && !dialog.isTranslating)
@@ -380,8 +398,8 @@ struct CaptureEditorTests {
         return texts.map { $0 == "Edited notice" ? "修改后的通知" : "公共通知" }
       }
     }
-    func waitFor(_ done: () -> Bool) {
-      let limit = Date(timeIntervalSinceNow: 15)
+    func waitFor(seconds: TimeInterval = 15, _ done: () -> Bool) {
+      let limit = Date(timeIntervalSinceNow: seconds)
       while !done() && Date() < limit {
         RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.02))
       }
@@ -662,9 +680,12 @@ struct CaptureEditorTests {
       precondition(sent == nil && result == nil && pixels() == both)
       let lastCopy = board.changeCount
       click(.tools)
+      let started = ContinuousClock.now
       click(.translate)
       let dialog = CaptureOCRView.current(in: canvas)!
-      waitFor { !dialog.isReading && !dialog.isTranslating }
+      waitFor(seconds: 60) { !dialog.isReading }
+      confirmColdTranslation(dialog, since: started)
+      waitFor { !dialog.isTranslating }
       precondition(dialog.translatedText == "公共通知" && board.changeCount == lastCopy)
       precondition(sent?.map { $0.lowercased() } == ["public notice"],
                    "Unexpected translation input \(String(describing: sent))")
@@ -700,11 +721,12 @@ struct CaptureEditorTests {
         key(43, ",")
         sent = nil
         click(.tools)
+        let started = ContinuousClock.now
         click(.translate)
-        let limit = Date(timeIntervalSinceNow: 12)
-        while sent == nil && Date() < limit {
-          RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.02))
-        }
+        let reopened = CaptureOCRView.current(in: canvas)!
+        waitFor(seconds: 60) { !reopened.isReading }
+        confirmColdTranslation(reopened, since: started)
+        waitFor { !reopened.isTranslating }
         precondition(sent?.map { $0.lowercased() } == ["public notice"],
                      "Replay included a masked line \(String(describing: sent))")
         try! checkFilePin(output)
@@ -750,7 +772,7 @@ struct CaptureEditorTests {
     offline.editPin(canvas.recent[0], in: CGRect(x: 40, y: 25, width: 800, height: 320))
     precondition(offline.performKeyEquivalent(with: shortcut))
     let reconnect = CaptureOCRView.current(in: offline)!
-    waitFor { !reconnect.isReading }
+    waitFor(seconds: 60) { !reconnect.isReading }
     let translate = button("AI 翻译", in: reconnect)
     precondition(!translate.isEnabled)
     connected = true
@@ -848,6 +870,8 @@ struct CaptureEditorTests {
     canvas.complete = { if case .finish(let image, .copy) = $0 { exported = image } }
     click(.copy)
     let expected = exported!.cgImage(forProposedRect: nil, context: nil, hints: nil)!
+    let sourceDraws = original.draws
+    precondition(sourceDraws > 0, "Export must draw the full-size source")
     let job = canvas.ocrSelection()!
     precondition(job.redactions.savedBoxes.count == 5 && job.redactions.overlaps(inherited))
     precondition(job.redactions.savedBoxes == CaptureRedactions.of(exported).savedBoxes)
@@ -869,13 +893,16 @@ struct CaptureEditorTests {
     Task {
       do { _ = try await cancelled.value; preconditionFailure("Cancelled composition returned pixels") }
       catch is CancellationError {} catch { preconditionFailure("Unexpected cancellation error") }
-      let actual = try! await prepare()
-      precondition(actual.width == w && actual.height == h && expected.width == w && expected.height == h)
-      let a = actual.dataProvider!.data!, b = expected.dataProvider!.data!
-      for row in 0..<h {
-        precondition(memcmp(CFDataGetBytePtr(a)! + actual.bytesPerRow * row,
-                            CFDataGetBytePtr(b)! + expected.bytesPerRow * row, w * 4) == 0)
+      func compare(_ actual: CGImage, _ expected: CGImage) {
+        precondition(actual.width == w && actual.height == h && expected.width == w && expected.height == h)
+        let a = actual.dataProvider!.data!, b = expected.dataProvider!.data!
+        for row in 0..<h {
+          precondition(memcmp(CFDataGetBytePtr(a)! + actual.bytesPerRow * row,
+                              CFDataGetBytePtr(b)! + expected.bytesPerRow * row, w * 4) == 0)
+        }
       }
+      compare(try! await prepare(), expected)
+      precondition(original.draws == sourceDraws, "OCR pixelation must not resample the UI image on main")
       precondition(dismissed.allSatisfy { !$0.isReading && $0.recognizedText.isEmpty && $0.superview == nil })
       precondition(CaptureOCRView.current(in: canvas) == nil && board.changeCount == generation)
       // The reduced, lazily filtered preview must never become the OCR
@@ -883,8 +910,6 @@ struct CaptureEditorTests {
       let display = canvas.bitmapImageRepForCachingDisplay(in: bounds)!
       let ready = Date(timeIntervalSinceNow: 3)
       while canvas.longPreview == nil && Date() < ready { try! await Task.sleep(for: .milliseconds(5)) }
-      let sourceDraws = original.draws
-      precondition(sourceDraws > 0, "Export must draw the full-size source")
       canvas.cacheDisplay(in: bounds, to: display)
       while canvas.blurPreviews.count < 2 && Date() < ready { try! await Task.sleep(for: .milliseconds(5)) }
       let previews = canvas.blurPreviews
@@ -904,6 +929,78 @@ struct CaptureEditorTests {
       precondition(canvas.blurPreviews.isEmpty)
       let stale = try? await current()
       precondition(stale == nil, "A stale long capture must not reach recognition")
+
+      let recall = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+        timestamp: 1, windowNumber: panel.windowNumber, context: nil, characters: ",",
+        charactersIgnoringModifiers: ",", isARepeat: false, keyCode: 43)!
+      @MainActor func checkMoveCursor(at point: CGPoint) {
+        let previous = NSCursor.current
+        defer { previous.set() }
+        canvas.mouseMoved(with: NSEvent.mouseEvent(with: .mouseMoved, location: point, modifierFlags: [],
+          timestamp: 1, windowNumber: panel.windowNumber, context: nil, eventNumber: 0,
+          clickCount: 0, pressure: 0)!)
+        precondition(NSCursor.current === NSCursor.openHand, "A replay has no resize handles")
+      }
+      // On an odd-sized canvas, the center lies halfway between whole
+      // points. Both axes must remain hittable at 1× even at extreme zoom.
+      panel.setContentSize(CGSize(width: 721, height: 601))
+      let center = CGPoint(x: 360, y: 300)
+      for (width, height) in [(48, 32_000), (32_000, 48)] {
+        let thin = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+          space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+        canvas.installLong(NSImage(cgImage: thin.makeImage()!, size: CGSize(width: width, height: height)))
+        for replay in [false, true] {
+          if replay { canvas.keyDown(with: recall) }
+          checkMoveCursor(at: center)
+          click(.pen)
+          drag(width < height ? CGPoint(x: 360, y: 200) : CGPoint(x: 200, y: 300), center)
+          precondition(canvas.ocrSelection()?.redactions.savedBoxes.count == 1,
+                       "Drawing on a scaled image must not clear the selection")
+          canvas.clearSelection()
+        }
+      }
+      panel.setContentSize(bounds.size)
+      print("PASS · thin images stay selectable with a move cursor after capture and recall")
+
+      // Flattening marks and reopening the in-memory image in either editor
+      // must preserve the full raster, inherited masks and background work.
+      let history = CaptureEditor()
+      let flattened = exported!
+      history.remember(flattened)
+      canvas.recent = history.recent
+      canvas.keyDown(with: recall)
+      let pin = CGRect(x: 340, y: 90, width: 40, height: 470)
+      for isPin in [false, true] {
+        if isPin {
+          canvas.editPin(flattened, in: pin)
+          checkMoveCursor(at: CGPoint(x: pin.minX + 1, y: pin.midY))
+        }
+        let limit = Date(timeIntervalSinceNow: 3)
+        while canvas.longPreview == nil && Date() < limit { try! await Task.sleep(for: .milliseconds(5)) }
+        precondition(canvas.longPreview != nil && canvas.blurPreviews.isEmpty)
+        options.smooth = false
+        canvas.apply(options)
+        click(.mosaic)
+        drag(CGPoint(x: 345, y: 110), CGPoint(x: 375, y: 510))
+        let next = canvas.ocrSelection()!
+        precondition(next.redactions.savedBoxes.count == 6 && next.redactions.overlaps(inherited))
+        let actual = try! await next.prepare!()
+        exported = nil
+        click(.copy)
+        precondition(next.redactions.savedBoxes == CaptureRedactions.of(exported).savedBoxes)
+        compare(actual, exported!.cgImage(forProposedRect: nil, context: nil, hints: nil)!)
+      }
+      // Same dimensions and pixels alone do not prove provenance. Arbitrary
+      // pins can carry orientation metadata or alternate representations.
+      let other = NSImage(cgImage: expected, size: flattened.size)
+      CaptureRedactions.excludeAll.attach(to: other)
+      canvas.editPin(other, in: pin)
+      click(.pen)
+      drag(CGPoint(x: 350, y: 310), CGPoint(x: 370, y: 340))
+      let imported = canvas.ocrSelection()!
+      precondition(imported.prepare == nil && imported.redactions.overlaps(inherited))
+      precondition(canvas.longPreview == nil && board.changeCount == generation)
+      print("PASS · long screenshot history and pins preserve preview, pixelated OCR and export exclusions")
       finished = true
     }
     let deadline = Date(timeIntervalSinceNow: 10)

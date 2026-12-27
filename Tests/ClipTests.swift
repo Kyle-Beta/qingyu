@@ -208,6 +208,60 @@ struct ClipTests {
         check(format, "x\0\(hidden)\(suffix)", true)
         check(format, "x\0%73k-\(suffix)\(suffix)", true)
       }
+      // The first NUL ends a word. Subsequent NULs can split the
+      // credential, even inside an escape, tag or Unicode representation.
+      let snippets = ["x\0sk-", "x\0s\0k-", "x\0s\0k\0-\0", "x\0%7\03k-",
+                      "x\0%7\0%33k-", "x\0%\0%37\0%33k-"]
+      for prefix in snippets {
+        let padded = prefix + suffix + "\0" + suffix
+        precondition(ClipPayload.containsAPIKey(padded, url: nil))
+        precondition(ClipPayload.containsAPIKey("OK", url: "https://example.invalid/" + padded))
+        check(rtf, #"{\rtf1 \#(padded)}"#, true)
+        check(html, "<p>\(padded)</p>", true)
+      }
+      for encoding in [String.Encoding.utf16LittleEndian, .utf16BigEndian] {
+        func wide(_ body: String) -> Data { body.data(using: encoding)! }
+        func risk(_ data: Data) -> Bool {
+          ClipPayload.containsAPIKey("OK", url: nil, formats: [html: data])
+        }
+        for prefix in snippets + ["x\0s<b>k</b>-", "x\0&#115;k-", "x\0%7\0&#51;k-"] {
+          let padded = prefix + suffix + "\0" + suffix
+          precondition(risk(wide("<p>\(padded)</p>")))
+          precondition(risk(wide("<p>") + Data(padded.utf8) + wide("</p>")))
+        }
+        for prefix in ["sk-", "%73k-", "%2573k-", "&#115;k-", "s<b></b>k-"] {
+          let body = "x\0" + prefix.map { String($0) + "\0" }.joined() + suffix + suffix
+          precondition(risk(wide("<p>") + Data(body.utf8) + wide("</p>")))
+        }
+        for count in [0, 1, 2, 3, 8, 12] {
+          let body = "x\0s\0k\0-\0" + String(repeating: "A\0", count: count)
+            + String(repeating: "B", count: 10) + "\0" + suffix
+          precondition(risk(wide("<p>") + Data(body.utf8) + wide("</p>")))
+        }
+        let hiddenWide = wide("<p>\(hidden)\u{200b}\(suffix)</p>")
+        let unpaired = Data(encoding == .utf16LittleEndian ? [0, 0xd8] : [0xd8, 0])
+        for raw in [hiddenWide + Data([0]), Data([32]) + hiddenWide,
+                    Data([32]) + hiddenWide + Data([0]), hiddenWide + unpaired, unpaired + hiddenWide] {
+          precondition(risk(raw))
+        }
+        // Narrow fragments either side of a wide payload can make the
+        // outer tags and byte count look aligned while the body isn't.
+        for gap in ["\u{200b}", "\u{feff}", "\u{00ad}", "\u{e0100}"] {
+          let body = wide(hidden + gap + suffix)
+          let space = Data([32])
+          precondition(risk(wide("<p>") + space + body + space + wide("</p>")))
+        }
+        // Neither UTF-16 padding nor a speculative one-byte shift may
+        // turn an ordinary word/ideograph into an ASCII credential.
+        let long = suffix + suffix
+        for word in ["ma" + hidden + suffix, "sk-" + String(repeating: "A", count: 19) + "中" + suffix,
+                     "mask-中" + long, "task-华" + long, "乳k-" + long] {
+          precondition(!risk(wide("<p>\(word)</p>")))
+        }
+        // Only BE has a distinct raw prefix after the non-word byte 0x87.
+        precondition(risk(wide("<p>文猀k-\(long)</p>")) == (encoding == .utf16BigEndian))
+      }
+      print("PASS · NUL boundaries, mixed encodings, odd byte counts and malformed UTF-16 runs")
       print("PASS · visible UTF-16 separators and mixed-width NUL, entity and percent credentials")
       check(rtf, #"{\rtf1 \#(hidden)\'e2\'80\'ad\#(suffix)}"#, true)
       for split in [#"\'ad"#, #"\u-9408?\u-8960?"#] {
@@ -239,15 +293,51 @@ struct ClipTests {
       }
       for css in ["display:none", "color:red;display: none!important", "DISPLAY : NONE ! IMPORTANT;",
                   "display:/**/none", "display:none!important;display:inline",
-                  "display:inline!important;display:none!important"] {
+                  "display:inline!important;display:none!important",
+                  "display&#58;none", "display:n&#111;ne", "display&colon;none",
+                  "display&colon;&sol;&ast;&ast;&sol;none",
+                  "display:none;display:inline&#11;", #"display:none;display:i\6e&#11;line"#,
+                  "display:none&#33;important;display:inline", #"display:\6e one"#,
+                  #"display:n\one"#, #"d\69splay:none"#, "display:n&bsol;6f ne"] {
         check(html, styled(css), true)
       }
       for css in ["display:inline", "display:none;display:block", "display:inline!important;display:none",
-                  "display:noneX", "--display:none", "content:';display:none;'", "/*;display:none;*/"] {
+                  "display:noneX", "--display:none", "content:';display:none;'", "/*;display:none;*/",
+                  "display:none;display:inline&#9;", "display:none;display:inline&#12;",
+                  "display:none&#59;display:inline", "display&colon;none&semi;display:inline",
+                  "display&amp;#58;none", #"display:none;display:i\6eline"#] {
         check(html, styled(css), false)
       }
       check(html, "<span style='display:none'>\(hidden)<b>\(suffix)</b></span>", true)
       check(html, "<div>\(hidden)<b style=display:none><i> . </i></b>\(suffix)</div>", true)
+      check(html, "\(hidden)<span style=display:none;display:inline\u{0b}> . </span>\(suffix)", true)
+      for (before, after, expected) in [("color:orange", "display:none", true),
+                                          ("display:none", "color:orange", false),
+                                          ("display&#58;none", "display&#58;none", true)] {
+        let sample = "<span style='\(before)'>other</span> \(hidden)<b style='\(after)'> . </b>\(suffix)"
+        check(html, sample, expected)
+      }
+      // Inserting NUL anywhere in a later CSS declaration invalidates
+      // that override. Preserve the original, hidden display rule.
+      let display = "display:inline"
+      func checkOverride(_ rule: String, hidden: Bool) {
+        let body = "x\0s\0k-" + suffix + "<i style='display:none;" + rule + "'> . </i>" + suffix
+        func checkStyle(_ data: Data) {
+          precondition(ClipPayload.containsAPIKey("OK", url: nil, formats: [html: data]) == hidden)
+        }
+        checkStyle(Data(("<p>" + body + "</p>").utf8))
+        for encoding in [String.Encoding.utf16LittleEndian, .utf16BigEndian] {
+          func wide(_ text: String) -> Data { text.data(using: encoding)! }
+          checkStyle(wide("<p>" + body + "</p>"))
+          checkStyle(wide("<p>") + Data(body.utf8) + wide("</p>"))
+        }
+      }
+      checkOverride(display, hidden: false)
+      for index in Array(display.indices) + [display.endIndex] {
+        var broken = display
+        broken.insert("\0", at: index)
+        checkOverride(broken, hidden: true)
+      }
       print("PASS · inline display priority, visible overrides and hidden rich credentials")
       // Keep inspecting hidden fields, and do not drop prefixes split by formatting.
       check(html, "<div hidden>\(hidden)<b>\(suffix)</b></div>", true)
@@ -317,6 +407,15 @@ struct ClipTests {
             pasteWide(text, "<\(tag)>\(text)</\(tag)>", encoding)
             onlyPlain(text)
           }
+        }
+        for text in ["task-数据流-数据流-数据流", "task-中华" + end,
+                     "task-" + String(repeating: "中华", count: 5),
+                     "mask-" + String(repeating: "中A", count: 8)] {
+          let markup = "<p>\(text)</p>"
+          pasteWide(text, markup, encoding)
+          onlyPlain(text)
+          pasteWide("Preview", markup, encoding)
+          precondition(history.items.isEmpty)
         }
         let text = start + "中华" + end
         let wrapped = "<p>\(text)</p>"

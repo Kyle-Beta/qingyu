@@ -972,6 +972,8 @@ struct IslandTests {
     try await checkExportRegression(in: scratch)
     try await ClipboardRegressionTests.run()
     try await checkSearchRegression(in: output)
+    try await checkOCRPanelDeadlines()
+    try await checkHiddenPinOCR()
     checkRecommendations()
     try checkBatchAccept()
     try await checkFileFinder(in: scratch, panel: panel) { try await snap($0) }
