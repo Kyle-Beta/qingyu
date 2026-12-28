@@ -117,6 +117,8 @@ final class IslandPanel: NSPanel {
     return false
   }
   override func sendEvent(_ event: NSEvent) {
+    model.noteShelfInteraction(event.type, keyCode: event.type == .keyDown ? event.keyCode : 0,
+      modifiers: event.modifierFlags, editingText: firstResponder is NSTextView)
     if !handleFileKey(event) { super.sendEvent(event) }
   }
   func shouldPasteInEditor(_ responder: NSResponder?, board: NSPasteboard) -> Bool {
