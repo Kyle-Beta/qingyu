@@ -224,7 +224,7 @@ struct IslandTests {
         }
       }
       // Search and rendering must not depend on another app leaving us key
-      // throughout the snapshot, debounce and background application scan.
+      // throughout the snapshot and search debounce.
       guard let searchPanel = commands.preparePanel(nil), let searchView = searchPanel.contentView
       else { preconditionFailure("Could not prepare the initial command search") }
       let originalTimer = model.profile.timer
@@ -249,7 +249,7 @@ struct IslandTests {
       for _ in 0..<100 where commands.searching { try await Task.sleep(for: .milliseconds(20)) }
       let state = "session=\(commands.window === searchPanel), scope=\(commands.scope), "
         + "expectedQuery=\(commands.query == "设置"), searching=\(commands.searching), "
-        + "indexing=\(commands.indexingApps), rows=\(commands.rows.count)"
+        + "rows=\(commands.rows.count)"
       precondition(commands.window === searchPanel && commands.scope == .all && commands.query == "设置", state)
       precondition(!commands.searching && commands.rows.count >= SettingsPane.allCases.count, state)
       for pane in SettingsPane.allCases {
@@ -257,30 +257,13 @@ struct IslandTests {
       }
       precondition(Set(commands.rows.map(\.id)).count == commands.rows.count)
       print("PASS · first search includes all \(SettingsPane.allCases.count) settings, \(state)")
-      for _ in 0..<200 where commands.indexingApps { try await Task.sleep(for: .milliseconds(20)) }
-      precondition(!commands.indexingApps)
-      commands.scope = .apps
-      commands.query = ""
-      precondition(!commands.rows.isEmpty && !commands.searching)
-      precondition(Set(commands.rows.map(\.id)).count == commands.rows.count)
-      precondition(commands.rows.allSatisfy { if case .application = $0.route { true } else { false } })
-      try await snap("apps", from: searchView)
-      for query in ["计算器", "calculator", "CALCULATOR", "jisuanqi", "jsq"] {
-        commands.query = query
-        precondition(commands.rows.first?.id == "app|com.apple.calculator", query)
-      }
-      let calc = commands.rows[0]
-      precondition(PaletteItem.search([calc], query: "jsq", pinyin: false, preferred: []).isEmpty)
-      commands.query = "Terminal"
-      precondition(commands.rows.first?.id == "app|com.apple.Terminal")
+      precondition(SearchScope(rawValue: "应用") == nil)
       commands.query = "Calculator"
-      commands.scope = .all
-      precondition(commands.rows.first?.id == calc.id)
-      try await snap("apps-all", from: searchView)
-      precondition(commands.rows.first?.id == calc.id)
+      for _ in 0..<100 where commands.searching { try await Task.sleep(for: .milliseconds(20)) }
+      precondition(!commands.searching && !commands.rows.contains { $0.id.hasPrefix("app|") })
       commands.scope = .commands
-      precondition(!commands.rows.contains { $0.id == calc.id })
-      print("PASS · application lookup, localized names, initials, scope isolation and utility folders")
+      precondition(commands.rows.isEmpty)
+      print("PASS · unified search excludes installed apps and retains command scope")
       commands.query = "统一搜索"
       precondition(commands.rows.first?.route == .settings(.commands))
       precondition(commands.rows.first?.id == "设置 · 命令面板")
@@ -478,6 +461,14 @@ struct IslandTests {
     let suite = "Islet.tests." + UUID().uuidString
     let defaults = UserDefaults(suiteName: suite)!
     defer { defaults.removePersistentDomain(forName: suite) }
+    CommandPalette.removeLegacyAppReferences(from: defaults)
+    precondition(defaults.object(forKey: "commands.stars") == nil)
+    defaults.set(["剪贴板历史", "app|com.apple.calculator", "截图识别文字"], forKey: "commands.stars")
+    defaults.set(["app|com.apple.Terminal"], forKey: "commands.history")
+    for _ in 0..<2 { CommandPalette.removeLegacyAppReferences(from: defaults) }
+    precondition(defaults.stringArray(forKey: "commands.stars") == ["剪贴板历史", "截图识别文字"])
+    precondition(defaults.stringArray(forKey: "commands.history") == [])
+    print("PASS · legacy application IDs removed without changing command preferences")
     defaults.set(true, forKey: "manualOnly")
     defaults.set(false, forKey: "motion")
     var profile = SettingsStore.load(defaults)

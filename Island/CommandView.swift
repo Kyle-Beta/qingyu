@@ -33,7 +33,7 @@ struct CommandView: View {
         Divider()
         HStack(spacing: 6) {
           Text(state.heading).fontWeight(.medium).lineLimit(1)
-          if state.searching || (state.scope == .apps && state.indexingApps) {
+          if state.searching {
             ProgressView().controlSize(.mini)
           }
           Spacer()
@@ -70,8 +70,7 @@ struct CommandView: View {
         .font(.system(size: 18, weight: .medium)).foregroundStyle(.secondary)
       TextField(
         state.scope == .assistant ? "输入问题或粘贴原文…"
-          : state.scope == .apps ? "输入应用名称、拼音或首字母…"
-          : state.input == nil ? "搜索应用、功能、剪贴板、暂存、截图文字和贴图" : "搜索可用操作",
+          : state.input == nil ? "搜索功能、剪贴板、暂存、截图文字和贴图" : "搜索可用操作",
         text: $state.query
       )
       .textFieldStyle(.plain).font(.system(size: 17)).focused($focus)
@@ -151,8 +150,6 @@ struct CommandView: View {
         Spacer(minLength: 0)
         if state.rows.indices.contains(state.index) {
           let row = state.rows[state.index]
-          let app = if case .application = row.route { true } else { false }
-          if app { Text("⌘↩  在访达中显示") }
           if state.input == nil && row.canStar {
             Text(state.favorites.contains(row.id) ? "⌘D  取消收藏" : "⌘D  收藏")
           } else if case .local = row.route {
@@ -160,7 +157,7 @@ struct CommandView: View {
           }
           Text("↑↓  选择")
           if canExecute(row) {
-            Text(app ? "↩  打开" : state.scope == .assistant ? "↩  发送" : "↩  执行")
+            Text(state.scope == .assistant ? "↩  发送" : "↩  执行")
           }
         }
       }
@@ -176,7 +173,7 @@ struct CommandView: View {
         LazyVStack(spacing: 0) {
           if state.rows.isEmpty {
             VStack(spacing: 8) {
-              if state.searching || (state.scope == .apps && state.indexingApps) {
+              if state.searching {
                 ProgressView().controlSize(.small)
               } else {
                 Image(systemName: "magnifyingglass").font(.title2)
@@ -217,13 +214,8 @@ struct CommandView: View {
         state.execute(item)
       } label: {
         HStack(spacing: 10) {
-          if case .application(let app) = item.route {
-            Image(nsImage: NSWorkspace.shared.icon(forFile: app.url.path))
-              .resizable().scaledToFit().frame(width: 24, height: 24).accessibilityHidden(true)
-          } else {
-            Image(systemName: item.icon).font(.system(size: 14, weight: .medium))
-              .foregroundStyle(active ? ButtonTheme.current.color : Color.secondary).frame(width: 20)
-          }
+          Image(systemName: item.icon).font(.system(size: 14, weight: .medium))
+            .foregroundStyle(active ? ButtonTheme.current.color : Color.secondary).frame(width: 20)
           Text(verbatim: item.title).lineLimit(1).font(.system(size: 14))
           Spacer(minLength: 8)
           Text(hint(item)).lineLimit(1).foregroundStyle(.secondary).font(.system(size: 12))
@@ -267,7 +259,6 @@ struct CommandView: View {
 
   private func hint(_ item: PaletteItem) -> String {
     switch item.route {
-    case .application: return "应用 · 打开"
     case .local(let scope, _):
       let action = scope == .files ? "定位" : scope == .pins ? "显示" : "复制"
       return scope.rawValue + " · " + action
