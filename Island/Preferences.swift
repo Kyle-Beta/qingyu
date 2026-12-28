@@ -397,7 +397,7 @@ struct PreferencesView: View {
               NSWorkspace.shared.activateFileViewerSelecting([manualArchive])
             }
           } else {
-            Button(applyingUpdate ? "正在下载和验证…" : "下载更新") {
+            Button(applyingUpdate ? "正在下载和验证…" : "下载并安装") {
               applyingUpdate = true
               updateMessage = ""
               Task {

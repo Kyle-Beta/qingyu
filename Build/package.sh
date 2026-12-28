@@ -63,7 +63,7 @@ stage_package() {
     [[ -d "$source_app/$dir" && ! -L "$source_app/$dir" ]] || package_fail "应用目录结构无效。"
   done
   mkdir -p "$app/Contents/"{MacOS,Resources,_CodeSignature}
-  for name in Info.plist MacOS/DropIsland Resources/{Islet.icns,island-run,island-ai-hook} _CodeSignature/CodeResources; do
+  for name in Info.plist MacOS/DropIsland Resources/{Islet.icns,island-run,island-ai-hook,install-latest.sh} _CodeSignature/CodeResources; do
     file="$source_app/Contents/$name"
     [[ -f "$file" && -s "$file" && ! -L "$file" ]] || package_fail "应用缺少必需文件或包含链接。"
     /bin/cp -X "$file" "$app/Contents/$name"
@@ -88,7 +88,7 @@ make_archive() {
   # In addition to the standard build, stapler may add Contents/CodeResources.
   LC_ALL=en_US.UTF-8 /usr/bin/zipinfo -1 "$2" | awk '
     /^轻屿[.]app\/(Contents\/)?$/ { next }
-    /^轻屿[.]app\/Contents\/(Info[.]plist|CodeResources|_CodeSignature\/(CodeResources)?|MacOS\/(DropIsland)?|Resources\/(Islet[.]icns|island-run|island-ai-hook)?)$/ { next }
+    /^轻屿[.]app\/Contents\/(Info[.]plist|CodeResources|_CodeSignature\/(CodeResources)?|MacOS\/(DropIsland)?|Resources\/(Islet[.]icns|island-run|island-ai-hook|install-latest[.]sh)?)$/ { next }
     { exit 1 }
     END { if (!NR) exit 1 }
   ' || package_fail "发布包中存在额外文件。"
