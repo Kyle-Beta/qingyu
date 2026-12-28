@@ -23,6 +23,11 @@ final class CaptureDisplayRouter {
     guard panels.contains(where: { $0 === panel }) else { return }
     for other in panels where other !== panel { other.orderOut(nil) }
     active = panel
+    // A nonactivating panel may remain visually frontmost while another
+    // app owns keyboard focus. A user-initiated screenshot needs a key
+    // window immediately, including before its first click.
+    panel.becomesKeyOnlyIfNeeded = false
+    if !NSApp.isActive { NSApp.activate(ignoringOtherApps: true) }
     panel.makeKeyAndOrderFront(nil)
     panel.makeFirstResponder(panel.contentView)
   }

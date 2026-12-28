@@ -389,6 +389,7 @@ final class CaptureEditor: NSObject {
 
   private var scrolling: ScrollSession?
   func select(pin: Bool) async throws -> Result {
+    let previousApp = NSWorkspace.shared.frontmostApplication
     let content = try await SCShareableContent.excludingDesktopWindows(
       false, onScreenWindowsOnly: true)
     let screens = NSScreen.screens
@@ -403,6 +404,10 @@ final class CaptureEditor: NSObject {
         $0.orderOut(nil)
       }
       panels.removeAll()
+      if let previousApp, previousApp.processIdentifier != getpid(),
+        NSWorkspace.shared.frontmostApplication?.processIdentifier == getpid() {
+        previousApp.activate(options: [])
+      }
     }
     let trusted = AXIsProcessTrusted()
     for screen in screens {
@@ -431,6 +436,10 @@ final class CaptureEditor: NSObject {
       panel.hasShadow = false
       panel.hidesOnDeactivate = false
       panel.isFloatingPanel = true
+      panel.becomesKeyOnlyIfNeeded = false
+      panel.worksWhenModal = true
+      panel.isOpaque = true
+      panel.backgroundColor = .black
       let canvas = CaptureCanvas(frame: CGRect(origin: .zero, size: screen.frame.size))
       canvas.blockedAreas = blocks
       if screen.frame.contains(cursorPosition) {
@@ -567,6 +576,13 @@ final class CaptureEditor: NSObject {
 
 final class EditorPanel: NSPanel {
   override var canBecomeKey: Bool { true }
+  override var canBecomeMain: Bool { true }
+  override func sendEvent(_ event: NSEvent) {
+    if event.type == .keyDown, event.keyCode == 53,
+      let canvas = contentView as? CaptureCanvas,
+      canvas.cancelScreenshotFromEscape(event) { return }
+    super.sendEvent(event)
+  }
 }
 
 final class CaptureCanvas: NSView, NSTextViewDelegate {
@@ -1712,7 +1728,7 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
       let text = CGRect(x: bounds.midX - t.size().width / 2, y: bounds.maxY - 50,
                         width: t.size().width, height: t.size().height)
       IslandGlass.drawSurface(text.insetBy(dx: -12, dy: -7))
-      t.draw(at: text.origin)
+      t.draw(at: IslandGlass.pixelAligned(text.origin))
     }
   }
 
@@ -1747,7 +1763,7 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
         ? selection.maxY + 5 : (selection.height >= 36 ? selection.maxY - 30 : selection.minY - 70)
       let tag = CGRect(x: min(selection.minX, bounds.width - w - 3), y: tagY, width: w, height: 26)
       IslandGlass.drawSurface(tag)
-      label.draw(at: CGPoint(x: tag.minX + 6, y: tag.midY - label.size().height / 2))
+      label.draw(at: IslandGlass.pixelAligned(CGPoint(x: tag.minX + 6, y: tag.midY - label.size().height / 2)))
     }
   }
   // Use identical hit rectangles for pointer tracking, tooltips and keyboard editing.
@@ -1776,7 +1792,7 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
         let glyph = NSAttributedString(string: "T", attributes: [
           .font: NSFont.systemFont(ofSize: 17, weight: .semibold), .foregroundColor: color,
         ])
-        glyph.draw(at: CGPoint(x: r.midX - glyph.size().width / 2, y: r.midY - glyph.size().height / 2))
+        glyph.draw(at: IslandGlass.pixelAligned(CGPoint(x: r.midX - glyph.size().width / 2, y: r.midY - glyph.size().height / 2)))
         continue
       }
       if a == .tools {
@@ -1794,7 +1810,7 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
     let config = NSImage.SymbolConfiguration(pointSize: size, weight: .medium)
       .applying(.init(paletteColors: [color]))
     let glyph = icon.withSymbolConfiguration(config) ?? icon
-    glyph.draw(at: CGPoint(x: x - glyph.size.width / 2, y: y - glyph.size.height / 2),
+    glyph.draw(at: IslandGlass.pixelAligned(CGPoint(x: x - glyph.size.width / 2, y: y - glyph.size.height / 2)),
                from: .zero, operation: .sourceOver, fraction: 1)
   }
 
@@ -1825,8 +1841,8 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
         .font: NSFont.systemFont(ofSize: 12),
         .foregroundColor: available ? NSColor.secondaryLabelColor : ink,
       ])
-      name.draw(at: CGPoint(x: r.minX + 36, y: r.midY - name.size().height / 2))
-      info.draw(at: CGPoint(x: r.maxX - info.size().width - 11, y: r.midY - info.size().height / 2))
+      name.draw(at: IslandGlass.pixelAligned(CGPoint(x: r.minX + 36, y: r.midY - name.size().height / 2)))
+      info.draw(at: IslandGlass.pixelAligned(CGPoint(x: r.maxX - info.size().width - 11, y: r.midY - info.size().height / 2)))
     }
   }
 
@@ -2395,7 +2411,27 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
     keyDown(with: event)
     return true
   }
+  @discardableResult
+  func cancelScreenshotFromEscape(_ event: NSEvent) -> Bool {
+    guard event.keyCode == 53, !editingPin, let complete else { return false }
+    // The IME alone owns Escape during marked-text composition.
+    if field?.hasMarkedText() == true
+      || (window?.firstResponder as? NSTextInputClient)?.hasMarkedText() == true { return false }
+    guard !event.isARepeat else { return true }
+    cancelScrollLookup()
+    CaptureOCRView.current(in: self)?.dismiss()
+    toolsOpen = false
+    closeColorPanel()
+    endInspection()
+    complete(.cancel)
+    return true
+  }
+
   override func keyDown(with event: NSEvent) {
+    if cancelScreenshotFromEscape(event) { return }
+    if event.keyCode == 53 && !editingPin &&
+      (field?.hasMarkedText() == true
+       || (window?.firstResponder as? NSTextInputClient)?.hasMarkedText() == true) { return }
     if let ocr = CaptureOCRView.current(in: self) { ocr.handleKey(event); return }
     if inspector != nil {
       let command = event.modifierFlags.contains(.command)
@@ -2880,7 +2916,7 @@ extension CaptureCanvas {
     ) {
       let item = NSAttributedString(
         string: string, attributes: [.font: font, .foregroundColor: color])
-      item.draw(at: CGPoint(x: x + (width - item.size().width) / 2, y: 16 - item.size().height / 2))
+      item.draw(at: IslandGlass.pixelAligned(CGPoint(x: x + (width - item.size().width) / 2, y: 16 - item.size().height / 2)))
     }
     func popup(_ x: CGFloat, _ width: CGFloat, _ title: String) {
       NSColor.controlBackgroundColor.setFill()
@@ -3357,7 +3393,7 @@ extension CaptureCanvas {
         .font: NSFont.monospacedSystemFont(ofSize: 12, weight: .medium),
         .foregroundColor: NSColor.labelColor,
       ])
-    string.draw(at: CGPoint(x: box.midX - string.size().width / 2, y: oy + 6))
+    string.draw(at: IslandGlass.pixelAligned(CGPoint(x: box.midX - string.size().width / 2, y: oy + 6)))
   }
   private func handleAdjustment(_ event: NSEvent) -> Bool {
     let command = event.modifierFlags.contains(.command)
@@ -3678,9 +3714,9 @@ extension CaptureCanvas {
           keycap.stroke()
         }
         let label = NSAttributedString(string: key, attributes: attributes)
-        label.draw(at: CGPoint(x: keyRect.midX - label.size().width / 2, y: y + 1))
+        label.draw(at: IslandGlass.pixelAligned(CGPoint(x: keyRect.midX - label.size().width / 2, y: y + 1)))
       }
-      (row.1 as NSString).draw(at: CGPoint(x: rect.minX + 112, y: y), withAttributes: attributes)
+      (row.1 as NSString).draw(at: IslandGlass.pixelAligned(CGPoint(x: rect.minX + 112, y: y)), withAttributes: attributes)
     }
   }
 }

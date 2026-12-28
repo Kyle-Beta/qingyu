@@ -42,6 +42,22 @@ struct CaptureEditorTests {
     panels.forEach { $0.orderOut(nil) }
     router.show(b, among: panels)
     precondition(!a.isVisible && b.isVisible)
+    let canvas = CaptureCanvas(frame: CGRect(origin: .zero, size: right.size))
+    b.contentView = canvas
+    var escaped = 0
+    canvas.complete = { result in
+      guard case .cancel = result else { fatalError("Escape exported an image") }
+      escaped += 1
+    }
+    router.show(b, among: panels)
+    let input = NSTextField(frame: CGRect(x: 4, y: 4, width: 60, height: 24))
+    canvas.addSubview(input)
+    _ = b.makeFirstResponder(input)
+    b.sendEvent(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+      timestamp: 0, windowNumber: b.windowNumber, context: nil, characters: "\u{1b}",
+      charactersIgnoringModifiers: "\u{1b}", isARepeat: false, keyCode: 53)!)
+    precondition(escaped == 1, "An overlay window must handle Escape before a child control")
+    print("PASS · advanced overlay window routes Escape from a focused child before any export")
     router.stop()
     precondition(router.active == nil)
     print("PASS · two overlay windows: target-only visibility, pointer switching, drag and selection locking")
@@ -598,7 +614,9 @@ struct CaptureEditorTests {
     click(.tools)
     preview("CaptureTools")
     key(53)
-    precondition(!canvas.toolsOpen && result == nil)
+    guard case .cancel = result else { fatalError("Escape must cancel the whole capture from tools") }
+    precondition(!canvas.toolsOpen)
+    result = nil
     click(.tools)
     mouse(130, 350)
     precondition(!canvas.toolsOpen && result == nil)
@@ -708,6 +726,40 @@ struct CaptureEditorTests {
     canvas.startScroll = nil
     print("PASS · L follows the pointer, menu preserves the click, and a missed hit cannot switch panes")
     print("PASS · grouped screenshot tools, dismissal without editing and long capture routing")
+    for scale: CGFloat in [1, 2] {
+      let ctx = CGContext(data: nil, width: 40, height: 40, bitsPerComponent: 8,
+        bytesPerRow: 160, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+      ctx.scaleBy(x: scale, y: scale)
+      ctx.translateBy(x: 0.3, y: 0.7)
+      let p = IslandGlass.pixelAligned(CGPoint(x: 3.2, y: 4.8), context: ctx)
+      let pixels = ctx.convertToDeviceSpace(p)
+      precondition(abs(pixels.x - pixels.x.rounded()) < 0.0001 && abs(pixels.y - pixels.y.rounded()) < 0.0001)
+    }
+    print("PASS · capture glyph origins align to device pixels at 1x and 2x")
+    for scale in [1, 2] {
+      func middlePixel(_ background: NSColor) -> NSColor {
+        let length = 64 * scale
+        let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: length, pixelsHigh: length,
+          bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
+          bytesPerRow: 0, bitsPerPixel: 0)!
+        let ctx = NSGraphicsContext(bitmapImageRep: bitmap)!
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = ctx
+        ctx.cgContext.scaleBy(x: CGFloat(scale), y: CGFloat(scale))
+        background.setFill()
+        CGRect(x: 0, y: 0, width: 64, height: 64).fill()
+        IslandGlass.drawSurface(CGRect(x: 8, y: 8, width: 48, height: 48), shadowed: true)
+        NSGraphicsContext.restoreGraphicsState()
+        return bitmap.colorAt(x: length / 2, y: length / 2)!.usingColorSpace(.deviceRGB)!
+      }
+      let dark = middlePixel(.black)
+      let light = middlePixel(.white)
+      precondition(abs(dark.redComponent - light.redComponent) < 0.005
+        && abs(dark.greenComponent - light.greenComponent) < 0.005
+        && abs(dark.blueComponent - light.blueComponent) < 0.005
+        && dark.alphaComponent > 0.99 && light.alphaComponent > 0.99)
+    }
+    print("PASS · opaque capture surface does not blend its center with the underlying screenshot")
     // Create a real button-2 event without posting it or touching the system pasteboard.
     let middle = NSEvent(cgEvent: CGEvent(mouseEventSource: nil, mouseType: .otherMouseDown,
       mouseCursorPosition: CGPoint(x: 500, y: NSScreen.screens[0].frame.maxY - 275),
@@ -718,7 +770,7 @@ struct CaptureEditorTests {
       if replay { key(43, ",") } else { mouse(100, 440, to: CGPoint(x: 900, y: 120)) }
       mouse(490, 95)
       click(.tools)
-      key(53)
+      click(.tools)
       result = nil
       mouse(160, 230, to: CGPoint(x: 840, y: 320)) {
         canvas.otherMouseDown(with: middle)
@@ -852,7 +904,9 @@ struct CaptureEditorTests {
         print("PASS · shared dialog uses edited source, isolated undo, transient cut/copy and rejects stale answers")
       }
       key(53)
+      guard case .cancel = result else { fatalError("Escape must cancel capture from OCR") }
       precondition(CaptureOCRView.current(in: canvas) == nil && ocr.recognizedText.isEmpty && ocr.translatedText.isEmpty)
+      result = nil
       precondition(sent == nil && result == nil && pixels() == both)
       let lastCopy = board.changeCount
       click(.tools)

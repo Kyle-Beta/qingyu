@@ -105,9 +105,8 @@ final class SnipCapture: NSObject {
       for snapshot in snapshots {
         let panel = SnipPanel(contentRect: snapshot.frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         panel.level = .screenSaver
-        // A menu-bar/LSUIElement app may remain inactive. A nonactivating,
-        // keyable panel receives keyboard input after a click without stealing
-        // the foreground app or changing Dock visibility.
+        // The shared display router acquires keyboard focus as soon as the
+        // capture opens, including for Escape before the first click.
         panel.becomesKeyOnlyIfNeeded = false
         panel.isFloatingPanel = true
         panel.worksWhenModal = true
@@ -131,7 +130,7 @@ final class SnipCapture: NSObject {
         panels.append(panel)
       }
       keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-        guard let self, self.savePanel == nil, self.exporting == nil, let panel = event.window as? SnipPanel,
+        guard let self, self.savePanel == nil, self.exporting == nil, let panel = (event.window ?? NSApp.keyWindow) as? SnipPanel,
           self.panels.contains(where: { $0 === panel }), let view = panel.contentView as? SnipView else { return event }
         return view.handleKey(event) ? nil : event
       }
@@ -213,7 +212,8 @@ final class SnipCapture: NSObject {
       panel.orderOut(nil); panel.close()
     }
     panels.removeAll()
-    if let previousApp, previousApp.processIdentifier != ProcessInfo.processInfo.processIdentifier {
+    if let previousApp, previousApp.processIdentifier != getpid(),
+      NSWorkspace.shared.frontmostApplication?.processIdentifier == getpid() {
       previousApp.activate(options: [])
     }
     continuation?.resume(returning: result)
@@ -221,6 +221,11 @@ final class SnipCapture: NSObject {
   private final class SnipPanel: NSPanel {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { true }
+    override func sendEvent(_ event: NSEvent) {
+      if event.type == .keyDown, event.keyCode == 53,
+        let view = contentView as? SnipView, view.handleKey(event) { return }
+      super.sendEvent(event)
+    }
   }
 }
 
@@ -283,7 +288,17 @@ final class SnipView: NSView, NSTextFieldDelegate {
   required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
   override var acceptsFirstResponder: Bool { true }
   override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-  override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); window?.acceptsMouseMovedEvents = true }
+  override func viewDidMoveToWindow() {
+    super.viewDidMoveToWindow()
+    window?.acceptsMouseMovedEvents = true
+    updateToolbarColors()
+  }
+  override func viewDidChangeBackingProperties() {
+    super.viewDidChangeBackingProperties()
+    updateToolbarColors()
+    layoutToolbar()
+    needsDisplay = true
+  }
   override func viewDidChangeEffectiveAppearance() {
     super.viewDidChangeEffectiveAppearance()
     updateToolbarColors()
@@ -499,12 +514,14 @@ final class SnipView: NSView, NSTextFieldDelegate {
     bar.wantsLayer = true
     bar.layer?.cornerRadius = 10; bar.layer?.cornerCurve = .continuous; bar.layer?.borderWidth = 0.6
     bar.layer?.shadowColor = NSColor.black.cgColor; bar.layer?.shadowOpacity = 0.22; bar.layer?.shadowRadius = 8; bar.layer?.shadowOffset = .init(width:0,height:-2)
-    bar.addGlass(radius: 10, behindWindow: false)
+    // Opaque native chrome keeps foreground glyphs independent of frozen
+    // desktop pixels. The window and controls continue to render at native scale.
     addSubview(bar)
   }
   private func button(_ symbol:String,_ help:String,_ action:Selector,tag:Int = 0)-> NSButton {
     let b = NSButton(image:NSImage(systemSymbolName:symbol,accessibilityDescription:help) ?? NSImage(),target:self,action:action)
     b.isBordered = false; b.imagePosition = .imageOnly; b.contentTintColor = .labelColor; b.tag = tag
+    b.symbolConfiguration = .init(pointSize: 16, weight: .medium)
     b.toolTip = help; b.setAccessibilityLabel(help); b.wantsLayer = true; b.layer?.cornerRadius = 7
     return b
   }
@@ -523,21 +540,32 @@ final class SnipView: NSView, NSTextFieldDelegate {
     guard !hide, let r=selection, document != nil else { toolbar.isHidden=true; palette.isHidden=true; return }
     // Fit the installed actions on narrow displays.
     let available = min(mainWidth,bounds.width-10)
-    toolbar.frame = Self.toolbarFrame(selection:r,in:bounds,size:.init(width:available,height:36)); toolbar.isHidden=false
+    toolbar.frame = backingAlignedRect(Self.toolbarFrame(selection:r,in:bounds,size:.init(width:available,height:36)),
+      options: .alignAllEdgesNearest)
+    toolbar.isHidden=false
     if available < mainWidth {
       let buttons = toolbar.subviews.compactMap { $0 as? NSButton }
       let width = (available - 10) / CGFloat(buttons.count)
-      for (index,button) in buttons.enumerated() { button.frame = CGRect(x:5+CGFloat(index)*width,y:4,width:width,height:28) }
+      for (index,button) in buttons.enumerated() { button.frame = toolbar.backingAlignedRect(CGRect(x:5+CGFloat(index)*width,y:4,width:width,height:28),
+          options: .alignAllEdgesNearest) }
     }
     let pw = palette.frame.width
     let y = toolbar.frame.minY >= palette.frame.height+11 ? toolbar.frame.minY-palette.frame.height-3 : toolbar.frame.maxY+3
     palette.frame.origin = .init(x:min(toolbar.frame.minX,max(5,bounds.width-pw-5)),y:min(max(5,y),bounds.height-palette.frame.height-5))
+    palette.frame = backingAlignedRect(palette.frame, options: .alignAllEdgesNearest)
     palette.isHidden = activeTool == nil || activeTool == .mosaic
   }
   private func updateToolbarColors() {
     effectiveAppearance.performAsCurrentDrawingAppearance {
       for bar in [toolbar, palette] {
+        bar.layer?.backgroundColor = NSColor.windowBackgroundColor.withAlphaComponent(1).cgColor
         bar.layer?.borderColor = NSColor.separatorColor.cgColor
+        let scale = window?.backingScaleFactor ?? 1
+        bar.layer?.contentsScale = scale
+        bar.layer?.borderWidth = 1 / scale
+        for button in bar.subviews.compactMap({ $0 as? NSButton }) {
+          button.layer?.contentsScale = scale
+        }
       }
       @MainActor func select(_ button: NSButton?, _ active: Bool) {
         button?.layer?.backgroundColor = active ? border.cgColor : nil
@@ -612,15 +640,17 @@ final class SnipView: NSView, NSTextFieldDelegate {
     field.removeFromSuperview(); refresh(); needsDisplay=true
   }
   func handleKey(_ event:NSEvent)->Bool {
-    if let ocr { return ocr.handleKey(event) }
     if event.keyCode == 53 {
-      // IMEs own Escape while choosing a marked-text candidate; do not clear the annotation.
-      if let editor = textInput?.currentEditor() as? NSTextView, editor.hasMarkedText() { return false }
-      if let input=textInput { textInput=nil; textAnchor=nil; window?.makeFirstResponder(self); input.removeFromSuperview() }
-      else if selectedMarkID != nil { deselectMark() }
-      else { onCancel() }
+      // Preserve candidate-list Escape. Otherwise exit the whole capture,
+      // including OCR, selected marks, or uncommitted annotation text.
+      if (window?.firstResponder as? NSTextInputClient)?.hasMarkedText() == true
+        || (textInput?.currentEditor() as? NSTextView)?.hasMarkedText() == true { return false }
+      guard !event.isARepeat else { return true }
+      ocr?.dismiss()
+      onCancel()
       return true
     }
+    if let ocr { return ocr.handleKey(event) }
     if let input=textInput {
       // The menu-bar app may not own the global Edit menu while this panel is key.
       // Route standard text shortcuts to the actual focused field editor.
