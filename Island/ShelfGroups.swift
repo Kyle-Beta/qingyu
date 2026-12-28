@@ -62,9 +62,10 @@ extension Model {
 
   var cardSize: NSSize {
     var size = profile.size.size
-    if profile.adaptive && !showingLive && !editing && archiveScreen == nil && outcome == nil
-      && !busy
-    {
+    // Both views of the same shelf use the same height. Resizing the NSPanel
+    // on every file/draft toggle forces AppKit and SwiftUI to lay out and
+    // display the new content synchronously, even though the shelf is unchanged.
+    if profile.adaptive && !showingLive && archiveScreen == nil && outcome == nil && !busy {
       let rows = profile.grid ? (entries.count + 2) / 3 : entries.count
       size.height += CGFloat(min(3, max(0, rows - 3))) * 40
     }

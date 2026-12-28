@@ -236,8 +236,9 @@ struct ClipStrip: View {
     Menu {
       Picker("筛选类型", selection: Binding(get: { state.colorsOnly ? "颜色" : state.filter?.appearance.label ?? "全部类型" },
         set: { label in
-          state.colorsOnly = label == "颜色"
-          state.filter = [ClipKind.text, .link, .image, .files].first { $0.appearance.label == label }
+          let colors = label == "颜色"
+          let filter = [ClipKind.text, .link, .image, .files].first { $0.appearance.label == label }
+          state.selectType(filter, colorsOnly: colors)
         })) {
         Text("全部类型").tag("全部类型")
         Text("颜色").tag("颜色")
@@ -394,6 +395,11 @@ struct ClipStrip: View {
     }.padding(.bottom, 34)
   }
 
+  private struct ScrollTarget: Equatable {
+    let ids: [UUID]
+    let selected: UUID?
+  }
+
   private func cards(_ items: [ClipItem]) -> some View {
     ScrollViewReader { scroller in
       ScrollView(.horizontal) {
@@ -423,12 +429,15 @@ struct ClipStrip: View {
         offset = min(maxOffset, max(0, offset + delta))
         position.scrollTo(x: offset)
       }
-      .onChange(of: state.selectedID, initial: true) {
-        guard let id = state.selectedID else { return }
-        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.13)) { scroller.scrollTo(id) }
-      }
-      .onChange(of: items.map(\.id)) {
-        if let id = state.selectedID { scroller.scrollTo(id) }
+      .onChange(of: ScrollTarget(ids: items.map(\.id), selected: state.selectedID), initial: true) { old, new in
+        guard let id = new.selected else { return }
+        if old.ids != new.ids || old == new {
+          // Filtering changes the entire list. Jump once to its new selection;
+          // animate only keyboard navigation within an unchanged list.
+          scroller.scrollTo(id)
+        } else {
+          withAnimation(reduceMotion ? nil : .easeOut(duration: 0.13)) { scroller.scrollTo(id) }
+        }
       }
     }
     .id(state.focusToken)

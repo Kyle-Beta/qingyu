@@ -356,9 +356,8 @@ struct IslandView: View {
                     second: model.draft.isEmpty ? "文字" : "文字 •",
                     isSecond: model.editing, duration: model.profile.pageDuration,
                     segmentWidth: 62) { editing in
-        model.closePreview()
-        model.editing = editing
-        model.error = ""
+        if !editing { draftFocused = false }
+        model.selectShelfPage(editing: editing)
       }
       .help("点按或左右拖动，切换文件和文字草稿")
       Spacer(minLength: 2)
@@ -394,7 +393,7 @@ struct IslandView: View {
 
   var workspace: some View {
     let recommendation = model.editing
-      ? ActionRecommendation(kinds: [], draft: model.draft) : model.fileRecommendation
+      ? model.draftRecommendation : model.fileRecommendation
     let suggested = CommandPalette.smart ? recommendation.suggestion : nil
     return VStack(spacing: 10) {
       shelfToolbar
@@ -406,7 +405,7 @@ struct IslandView: View {
             .task {
               // Let the picker finish handling mouse-up before focusing AppKit's text view.
               await Task.yield()
-              if !Task.isCancelled { draftFocused = true }
+              if !Task.isCancelled, model.editing, !model.showingLive { draftFocused = true }
             }
             .accessibilityLabel("文字草稿")
             .padding(9)
@@ -451,7 +450,9 @@ struct IslandView: View {
           }
         }
       }
-      .tabTransition(model.editing ? 1 : 0, duration: model.profile.pageDuration)
+      // The segmented control provides motion feedback; the content is
+      // displayed at full opacity immediately, including on rapid reversals.
+      .animation(nil, value: model.editing)
     }
   }
 

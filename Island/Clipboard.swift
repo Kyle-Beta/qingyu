@@ -68,8 +68,21 @@ final class ClipState: ObservableObject {
       clearSelection()
     }
   }
-  @Published var colorsOnly = false { didSet { cachedResults = nil; clearSelection() } }
-  @Published var filter: ClipKind? { didSet { cachedResults = nil; clearSelection() } }
+  @Published var colorsOnly = false { didSet { if oldValue != colorsOnly { typeChanged() } } }
+  @Published var filter: ClipKind? { didSet { if oldValue != filter { typeChanged() } } }
+  private var changingType = false
+  private func typeChanged() {
+    cachedResults = nil
+    if !changingType { clearSelection() }
+  }
+  func selectType(_ next: ClipKind?, colorsOnly colors: Bool) {
+    guard next != filter || colors != colorsOnly else { return }
+    changingType = true
+    if filter != next { filter = next }
+    if colorsOnly != colors { colorsOnly = colors }
+    changingType = false
+    clearSelection()
+  }
   @Published var groups: [ClipGroup] = [] { didSet { cachedResults = nil } }
   @Published var group: UUID? { didSet { cachedResults = nil; resetSelection() } }
   @Published var pinnedOnly = false { didSet { cachedResults = nil; resetSelection() } }
