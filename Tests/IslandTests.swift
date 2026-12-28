@@ -227,6 +227,23 @@ struct IslandTests {
       // throughout the snapshot, debounce and background application scan.
       guard let searchPanel = commands.preparePanel(nil), let searchView = searchPanel.contentView
       else { preconditionFailure("Could not prepare the initial command search") }
+      let originalTimer = model.profile.timer
+      model.profile.timer = false
+      let timerCommand = catalog.first { $0.route == .timer }!
+      let oldFavorites = commands.favorites
+      commands.favorites = [timerCommand.id]
+      model.profile.timer = true
+      precondition(commands.rows.contains { $0.route == .timer })
+      model.pomodoro.toggle()
+      model.profile.timer = false
+      precondition(!model.pomodoro.active && !commands.rows.contains { $0.route == .timer })
+      commands.execute(timerCommand)
+      precondition(!model.pomodoro.active)
+      commands.favorites = oldFavorites
+      commands.feedback = ""
+      commands.index = 0
+      model.profile.timer = originalTimer
+      print("PASS · time management gates favorites, stale commands and active countdowns")
       try await snap("commands", from: searchView)
       commands.query = "设置"
       for _ in 0..<100 where commands.searching { try await Task.sleep(for: .milliseconds(20)) }
@@ -464,7 +481,14 @@ struct IslandTests {
     defaults.set(true, forKey: "manualOnly")
     defaults.set(false, forKey: "motion")
     var profile = SettingsStore.load(defaults)
-    precondition(!profile.automatic && !profile.motion)
+    precondition(!profile.automatic && !profile.motion && !profile.timer)
+    var timerOptions = profile
+    timerOptions.timer = true
+    timerOptions.save(defaults)
+    precondition(SettingsStore.load(defaults).timer)
+    timerOptions.timer = false
+    timerOptions.save(defaults)
+    precondition(!SettingsStore.load(defaults).timer)
     precondition(profile.buttonTheme == .system && ButtonTheme.allCases == [.system, .graphite])
     for (appearance, dark) in [(NSAppearance.Name.aqua, false), (.darkAqua, true),
                                (.accessibilityHighContrastAqua, false), (.accessibilityHighContrastDarkAqua, true)] {
@@ -698,7 +722,7 @@ struct IslandTests {
     settingsView.frame = NSRect(x: 0, y: 0, width: 752, height: 568)
     let settingsWindow = NSWindow(contentRect: settingsView.frame, styleMask: [.titled], backing: .buffered, defer: false)
     settingsWindow.contentView = settingsView
-    for pane in [SettingsPane.general, .statusMenu, .appearance, .commands, .shortcuts, .modes, .guide, .data, .about] {
+    for pane in [SettingsPane.general, .statusMenu, .appearance, .commands, .shortcuts, .modes, .guide, .data, .disk, .about] {
       prefs.pane = pane
       try await snap("settings-" + pane.rawValue, from: settingsView)
       if pane == .appearance {
@@ -759,6 +783,8 @@ struct IslandTests {
     try await Task.sleep(for: .milliseconds(650))
     precondition(beeps == 4)
     print("PASS · three timer beeps, no extra reminder, reset cancels remaining beeps")
+    let savedTimer = model.profile.timer
+    model.profile.timer = true
     try await snap("live")
     let timerFrame = panel.frame
     model.pomodoro.reset(resting: true)
@@ -776,6 +802,7 @@ struct IslandTests {
     model.pomodoro.toggle()
     try await snap("dynamic")
     model.pomodoro.reset(resting: false)
+    model.profile.timer = savedTimer
     model.operation = nil
     model.progress = 0
     live.removeHistory()

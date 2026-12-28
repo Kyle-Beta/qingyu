@@ -71,7 +71,7 @@ struct LiveBoard: View {
         .frame(height: 66)
         .shelfSurface()
       }
-      if model.profile.timer || model.pomodoro.active {
+      if model.profile.timer {
         PomodoroBar(clock: model.pomodoro, pageDuration: model.profile.pageDuration)
       }
       IslandJobsView(model: model, live: live)

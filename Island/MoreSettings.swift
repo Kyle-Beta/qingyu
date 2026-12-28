@@ -99,6 +99,7 @@ struct LayoutSettings: View {
 }
 
 struct ModeSettings: View {
+  @State private var confirmStop = false
   @ObservedObject var model: Model
   @AppStorage("reminderSound") private var sound = true
   var body: some View {
@@ -108,6 +109,26 @@ struct ModeSettings: View {
       }.pickerStyle(.segmented)
       Text("办公使用常规提醒。专注只显示待处理胶囊，演示隐藏全部胶囊。专注和演示都会静音，仍可手动展开。")
         .foregroundStyle(.secondary)
+    }
+    Section("实时模块") {
+      Toggle("接收 AI 会话事件", isOn: $model.profile.ai)
+      Toggle("接收新终端任务", isOn: $model.profile.terminal)
+      Toggle("系统状态", isOn: $model.profile.metrics)
+      Toggle("时间管理（番茄钟）", isOn: Binding(
+        get: { model.profile.timer },
+        set: { enabled in
+          if !enabled && model.pomodoro.active { confirmStop = true }
+          else { model.profile.timer = enabled }
+        }))
+        .alert("停止计时并关闭时间管理？", isPresented: $confirmStop) {
+          Button("取消", role: .cancel) {}
+          Button("停止并关闭", role: .destructive) { model.profile.timer = false }
+        } message: {
+          Text("当前倒计时将重置，已完成的轮数会保留。")
+        }
+      Text("开启后，可在「实时」页和统一搜索中使用番茄钟。")
+        .font(.caption).foregroundStyle(.secondary)
+      Text("已接收的任务可继续处理。截图、网页、剪贴板和整理可在各自设置中关闭。").foregroundStyle(.secondary)
     }
     Section("前台应用免打扰") {
       Button("选择应用…") {
@@ -138,15 +159,8 @@ struct ModeSettings: View {
         Toggle("AI 会话", isOn: $model.profile.aiSound)
         Toggle("终端任务", isOn: $model.profile.taskSound)
         Toggle("文件处理与整理", isOn: $model.profile.fileSound)
-        Toggle("番茄钟", isOn: $model.profile.timerSound)
+        if model.profile.timer { Toggle("番茄钟", isOn: $model.profile.timerSound) }
       }.disabled(!sound)
-    }
-    Section("实时模块") {
-      Toggle("接收 AI 会话事件", isOn: $model.profile.ai)
-      Toggle("接收新终端任务", isOn: $model.profile.terminal)
-      Toggle("系统状态", isOn: $model.profile.metrics)
-      Toggle("番茄钟", isOn: $model.profile.timer).disabled(model.pomodoro.active)
-      Text("已接收的任务可继续处理。截图、网页、剪贴板和整理可在各自设置中关闭。").foregroundStyle(.secondary)
     }
   }
 }

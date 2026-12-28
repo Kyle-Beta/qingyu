@@ -39,6 +39,8 @@ final class CommandPalette: NSObject, ObservableObject, NSWindowDelegate {
   private var previewFile: ClipImages.FileSource?
   @Published var thumbnail: NSImage?
   private var picking = false
+  private var timerUpdates: AnyCancellable?
+  private static let withoutTimer = PaletteItem.catalog.filter { $0.route != .timer }
   private var available = PaletteItem.catalog
   private var applications: [PaletteItem] = []
   private var lastAppScan = Date.distantPast
@@ -82,6 +84,12 @@ final class CommandPalette: NSObject, ObservableObject, NSWindowDelegate {
   init(_ desktop: Desktop) {
     self.desktop = desktop
     super.init()
+    timerUpdates = desktop.model.$profile.map(\.timer).removeDuplicates().dropFirst().sink { [weak self] enabled in
+      guard let self, window != nil, input == nil, scope == .all || scope == .commands else { return }
+      // @Published sends before the profile is updated. Never run a replacement row on Return.
+      refresh(timerEnabled: enabled)
+      index = -1
+    }
     desktop.model.releaseIdleSearchCache = { [weak self] in
       // A visible OCR row still needs the original result ID to resolve Return.
       guard let self, self.window == nil else { return 0 }
@@ -331,7 +339,7 @@ final class CommandPalette: NSObject, ObservableObject, NSWindowDelegate {
     refresh()
   }
 
-  private func refresh(preservingSelection: Bool = false) {
+  private func refresh(preservingSelection: Bool = false, timerEnabled: Bool? = nil) {
     if !preservingSelection { feedback = "" }
     if scope == .assistant && service != nil {
       searchTask?.cancel()
@@ -342,18 +350,19 @@ final class CommandPalette: NSObject, ObservableObject, NSWindowDelegate {
       return
     }
     let priority = (Self.enabled("favorites") ? favorites : []) + recent
+    let items = input == nil && !(timerEnabled ?? model.profile.timer) ? Self.withoutTimer : available
     let candidates: [PaletteItem]
     if input == nil && scope == .apps {
       candidates = applications
     } else if input == nil && scope == .all {
-      candidates = available + applications
+      candidates = items + applications
     } else {
-      candidates = available
+      candidates = items
     }
     let commands: [PaletteItem]
     if query.isEmpty && input == nil {
       var seen = Set<String>()
-      let defaults = scope == .apps ? applications : available
+      let defaults = scope == .apps ? applications : items
       commands = (priority.compactMap { name in candidates.first { $0.id == name } } + defaults).filter
       { seen.insert($0.id).inserted }
     } else {
@@ -590,6 +599,10 @@ final class CommandPalette: NSObject, ObservableObject, NSWindowDelegate {
     guard fileAction == nil else { return }
     let content = input
     // Keyboard shortcuts can invoke an action even while its button is disabled.
+    if item.route == .timer && !model.profile.timer {
+      feedback = "请先在「设置 → 场景与提醒」中开启时间管理"
+      return
+    }
     if item.route == .record, !StatusAction.recording.enabled(model.screenRecorder.phase) { return }
     if item.route == .cleanMemory, model.memoryCleanup.running { return }
     if item.route == .memoryOverview, !model.canOpenMemoryOverview {

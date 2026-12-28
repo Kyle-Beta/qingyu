@@ -83,7 +83,12 @@ final class Model: NSObject, ObservableObject, NSSharingServiceDelegate {
   }
 
   @Published var profile = SettingsStore.load() {
-    didSet { profile.save() }
+    didSet {
+      profile.save()
+      if oldValue.timer && !profile.timer && pomodoro.active {
+        pomodoro.reset(resting: pomodoro.resting)
+      }
+    }
   }
   @Published var quietApps = UserDefaults.standard.dictionary(forKey: "quietApps") as? [String:String] ?? [:] {
     didSet { UserDefaults.standard.set(quietApps, forKey: "quietApps") }
