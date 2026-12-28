@@ -416,7 +416,7 @@ final class CaptureEditor: NSObject {
           self?.panels.forEach { $0.orderFrontRegardless() }
           canvas?.window?.makeKeyAndOrderFront(nil)
           canvas?.window?.makeFirstResponder(canvas)
-          if let image { canvas?.installLong(image) }
+          if let image { canvas?.installLong(image, inspect: true) }
         }
         session.startLive(screen: screen, display: display, rect: rect)
       }
@@ -599,12 +599,15 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
   private var previewTask: Task<Void, Never>?
   private var inspector: NSScrollView?
   private var inspectButton: NSButton?
+  private var inspectionActions: NSStackView?
   @objc private func toggleInspection() {
     guard let image = replayImage, let inspectButton else { return }
     if toolsOpen { toolsOpen = false }
     if let inspector {
       inspector.removeFromSuperview()
       self.inspector = nil
+      inspectionActions?.removeFromSuperview()
+      inspectionActions = nil
       inspectButton.title = "查看原图"
     } else {
       commitText()
@@ -628,11 +631,31 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
       view.scroll(CGPoint(x: 0, y: max(0, image.size.height - scroll.contentSize.height)))
       inspector = scroll
       inspectButton.title = "返回标注"
+      let actions = NSStackView(views: [
+        NSButton(title: "复制", target: self, action: #selector(copyInspection)),
+        NSButton(title: "保存 PNG", target: self, action: #selector(saveInspection)),
+        NSButton(title: "贴图", target: self, action: #selector(pinInspection)),
+      ])
+      actions.orientation = .horizontal
+      actions.spacing = 8
+      let natural = actions.fittingSize
+      actions.frame = CGRect(x: min(bounds.maxX - natural.width - 12, bounds.midX + 65),
+        y: bounds.maxY - 44, width: natural.width, height: 32)
+      // On unusually narrow displays, keep the controls separate from the edit button.
+      if actions.frame.minX >= inspectButton.frame.maxX + 4 {
+        addSubview(actions)
+        inspectionActions = actions
+      }
     }
     window?.makeFirstResponder(self)
     needsDisplay = true
   }
+  @objc private func copyInspection() { export(.copy) }
+  @objc private func saveInspection() { export(.save) }
+  @objc private func pinInspection() { export(.pin) }
   private func endInspection() {
+    inspectionActions?.removeFromSuperview()
+    inspectionActions = nil
     inspector?.removeFromSuperview()
     inspector = nil
     inspectButton?.removeFromSuperview()
@@ -647,7 +670,7 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
     blurPreviews.removeAll()
     failedBlurs.removeAll()
   }
-  func installLong(_ image: NSImage) {
+  func installLong(_ image: NSImage, inspect: Bool = true) {
     clearSelection()
     Self.longRasters.add(image)
     recent.insert(image, at: 0)
@@ -668,6 +691,7 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
     region = CGRect(x: bounds.midX - w / 2, y: bounds.midY - h / 2, width: w, height: h)
     preparePreview(image, size: region.size)
     refreshTips()
+    if inspect { toggleInspection() }
   }
 
   // Resample once in a bitmap context. Repeatedly drawing a very tall source
@@ -2246,7 +2270,26 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
   override func keyDown(with event: NSEvent) {
     if let ocr = CaptureOCRView.current(in: self) { ocr.handleKey(event); return }
     if inspector != nil {
-      if [53, 49, 36].contains(event.keyCode) { toggleInspection() }
+      let command = event.modifierFlags.contains(.command)
+      if command {
+        switch event.charactersIgnoringModifiers?.lowercased() {
+        case "c": export(.copy)
+        case "s": export(event.modifierFlags.contains(.shift) ? .quickSave : .save)
+        case "t": export(.pin)
+        default:
+          if [36, 76].contains(event.keyCode) { export(.shelf) }
+        }
+      } else if [53, 49, 36].contains(event.keyCode) {
+        toggleInspection()
+      } else if let inspector, [123, 124, 125, 126].contains(event.keyCode) {
+        let clip = inspector.contentView
+        let origin = clip.bounds.origin
+        let x = event.keyCode == 123 ? -48 : event.keyCode == 124 ? 48 : 0
+        let y = event.keyCode == 125 ? -48 : event.keyCode == 126 ? 48 : 0
+        clip.scroll(to: clip.constrainBoundsRect(CGRect(origin: CGPoint(x: origin.x + CGFloat(x),
+          y: origin.y + CGFloat(y)), size: clip.bounds.size)).origin)
+        inspector.reflectScrolledClipView(clip)
+      }
       return
     }
     let modifiers = event.modifierFlags.intersection([.command, .control, .option, .shift])

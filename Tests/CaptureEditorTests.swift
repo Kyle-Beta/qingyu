@@ -338,12 +338,12 @@ struct CaptureEditorTests {
     let canvas = CaptureCanvas(frame: CGRect(x: 0, y: 0, width: 800, height: 600))
     let original = NSImage(cgImage: image.makeImage()!, size: frame.size)
     restored.attach(to: original)
-    canvas.installLong(original)
+    canvas.installLong(original, inspect: false)
     precondition(canvas.longPreview == nil, "Installation must not wait for the reduced bitmap")
     canvas.clearSelection()
     RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.06))
     precondition(canvas.longPreview == nil, "Closing the editor must discard the pending thumbnail")
-    canvas.installLong(original)
+    canvas.installLong(original, inspect: false)
     let deadline = Date(timeIntervalSinceNow: 3)
     while canvas.longPreview == nil && Date() < deadline {
       RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01))
@@ -362,6 +362,25 @@ struct CaptureEditorTests {
       timestamp: 1, windowNumber: 0, context: nil, characters: "\r", charactersIgnoringModifiers: "\r",
       isARepeat: false, keyCode: 36)!)
     precondition(exported, "Exporting a long preview must preserve the original")
+    // Completing a long capture opens the native-size reader by default.
+    canvas.installLong(original)
+    precondition(canvas.subviews.contains { $0 is NSScrollView })
+    precondition(canvas.subviews.compactMap { $0 as? NSScrollView }.first?.documentView?.frame.size == original.size)
+    for (key, code, expected) in [("c", 8, CaptureEditor.Destination.copy), ("s", 1, .save), ("t", 17, .pin)] {
+      var outputOK = false
+      canvas.complete = { result in
+        guard case .finish(let output, let action) = result else { preconditionFailure() }
+        precondition(action == expected && output === original)
+        precondition(output.cgImage(forProposedRect: nil, context: nil, hints: nil)?.height == h)
+        outputOK = true
+      }
+      canvas.keyDown(with: NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [.command],
+        timestamp: 1, windowNumber: 0, context: nil, characters: key, charactersIgnoringModifiers: key,
+        isARepeat: false, keyCode: UInt16(code))!)
+      precondition(outputOK, "Native-size preview must export the original")
+    }
+    canvas.clearSelection()
+    print("PASS · native-size long preview scrolls and copy/save/pin export original")
     print("PASS · long OCR preserves order, seam ownership, repeated labels and original mask coordinates")
   }
 
@@ -900,7 +919,7 @@ struct CaptureEditorTests {
     defer { board.releaseGlobally() }
     canvas.copyBoard = board
     panel.contentView = canvas
-    canvas.installLong(original)
+    canvas.installLong(original, inspect: false)
     precondition(canvas.longPixelSize?.width == w && canvas.longPixelSize?.height == h)
     precondition(canvas.ocrSelection()?.prepare == nil)
     func drag(_ start: CGPoint, _ end: CGPoint) {
@@ -1069,7 +1088,7 @@ struct CaptureEditorTests {
       for (width, height) in [(48, 32_000), (32_000, 48)] {
         let thin = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
           space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
-        canvas.installLong(NSImage(cgImage: thin.makeImage()!, size: CGSize(width: width, height: height)))
+        canvas.installLong(NSImage(cgImage: thin.makeImage()!, size: CGSize(width: width, height: height)), inspect: false)
         for replay in [false, true] {
           if replay { canvas.keyDown(with: recall) }
           checkMoveCursor(at: center)
@@ -1136,7 +1155,7 @@ struct CaptureEditorTests {
     do {
       let canvas = CaptureCanvas(frame: CGRect(x: 0, y: 0, width: 720, height: 650))
       let pages = (1...8).map { NSImage(size: CGSize(width: 64, height: 64 * $0)) }
-      for image in pages { canvas.installLong(image) }
+      for image in pages { canvas.installLong(image, inspect: false) }
       precondition(canvas.recent.count == 5 && zip(canvas.recent, pages.reversed()).allSatisfy { $0 === $1 })
       canvas.clearSelection()
       print("PASS · repeated long captures retain only the five newest pages in the editor")
@@ -2103,6 +2122,90 @@ struct CaptureEditorTests {
     restored.draw(stitched.render()!,in:CGRect(x:0,y:0,width:160,height:680))
     precondition(memcmp(restored.data!,page.data!,680*640)==0)
     print("PASS · scroll stitched, duplicate suppression and exact pixel comparison")
+
+    // A moving overlay scrollbar should appear zero times in the completed
+    // image, including one that was hidden when the first frame was sampled.
+    // All document pixels left of the proven gutter remain byte-identical.
+    do {
+      let w = 720, h = 240, full = 760
+      func context(_ height: Int) -> CGContext {
+        CGContext(data: nil, width: w, height: height, bitsPerComponent: 8,
+          bytesPerRow: w * 4, space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+      }
+      for dark in [false, true] {
+        let paper = context(full)
+        paper.setFillColor(gray: dark ? 0.12 : 0.96, alpha: 1)
+        paper.fill(CGRect(x: 0, y: 0, width: w, height: full))
+        for row in 0..<full {
+          paper.setFillColor(gray: CGFloat((row * 137 + row * row * 11) % 251) / 250, alpha: 1)
+          paper.fill(CGRect(x: 8 + row % 4, y: row, width: w - 30, height: 1))
+        }
+        let original = paper.makeImage()!
+        func frame(_ off: Int, hidden: Bool = false, edgeContent: Bool = false, divisor: Int = 4) -> CGImage {
+          let c = context(h)
+          c.draw(original.cropping(to: CGRect(x: 0, y: off, width: w, height: h))!,
+                 in: CGRect(x: 0, y: 0, width: w, height: h))
+          if !hidden {
+            c.setFillColor(gray: dark ? 0.65 : 0.42, alpha: 1)
+            c.fill(CGRect(x: w - 10, y: h - 55 - off / divisor, width: 7, height: 44))
+          }
+          if edgeContent {
+            for y in stride(from: 0, to: h, by: 12) {
+              c.setFillColor(gray: dark ? 0.9 : 0.1, alpha: 1)
+              c.fill(CGRect(x: w - 7, y: y, width: 7, height: 5))
+            }
+          }
+          return c.makeImage()!
+        }
+        for up in [false, true] {
+          var mosaic = ScrollMosaic()
+          mosaic.setDirection(up: up)
+          let offsets = up ? [520, 390, 260, 130, 0] : [0, 130, 260, 390, 520]
+          for (i, off) in offsets.enumerated() {
+            let result = mosaic.append(frame(off, hidden: i == 0))
+            precondition(result == mosaic.status, result)
+          }
+          let rendered = mosaic.render()!
+          precondition(rendered.width == w - 10 && rendered.height == full,
+            "Expected only the proven scrollbar gutter to be omitted: \(rendered.width)x\(rendered.height)")
+          let actual = context(full)
+          // Draw in the leftmost columns without scaling.
+          actual.draw(rendered, in: CGRect(x: 0, y: 0, width: w - 10, height: full))
+          for row in 0..<full {
+            precondition(memcmp(actual.data! + row*w*4, paper.data! + row*w*4, (w - 10)*4) == 0)
+          }
+        }
+        // Automatic pane refinement also removes the indicator without
+        // resampling the surviving document. Its existing pane crop may
+        // remove blank chrome, unlike the exact/manual selection.
+        var automatic = ScrollMosaic()
+        automatic.refineEdges = true
+        for off in [0, 130, 260, 390, 520] { _ = automatic.append(frame(off, hidden: off == 0)) }
+        let auto = automatic.render()!
+        let x = Int(automatic.crop?.minX ?? 0)
+        precondition(x + auto.width <= w - 10 && auto.height == full)
+        let actual = context(full)
+        actual.draw(auto, in: CGRect(x: x, y: 0, width: auto.width, height: full))
+        for row in 0..<full {
+          let start = row * w * 4 + x * 4
+          precondition(memcmp(actual.data! + start, paper.data! + start, auto.width * 4) == 0)
+        }
+        // A later page draws content in the edge. Never irrevocably remove it.
+        var veto = ScrollMosaic()
+        for off in [0, 130, 260, 390, 520] {
+          _ = veto.append(frame(off, edgeContent: off == 520))
+        }
+        precondition(veto.render()?.width == w, "Later edge content must veto the crop")
+        var slow = ScrollMosaic()
+        for off in [0, 130, 260, 390, 520] { _ = slow.append(frame(off, divisor: 130)) }
+        precondition(slow.render()?.width == w - 10, "Small thumb steps must accumulate")
+        var noBar = ScrollMosaic()
+        for off in [0, 130, 260, 390, 520] { _ = noBar.append(frame(off, hidden: true)) }
+        precondition(noBar.render()?.width == w, "Blank margins alone must never be cropped")
+      }
+      print("PASS · hidden/reappearing overlay scrollbars, both directions and themes, exact pixels, edge veto")
+    }
+
     do {
       let session = ScrollSession()
       var samples = 0

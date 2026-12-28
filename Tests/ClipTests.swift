@@ -1303,6 +1303,28 @@ struct ClipTests {
       precondition(history.stage(image, on: staging))
       precondition(staging.data(forType: type) == data)
     }
+    // Long images keep a cheap card thumbnail but decode original pixels
+    // only when the enlarged reader opens; the clipboard payload is unchanged.
+    do {
+      let c = CGContext(data: nil, width: 400, height: 4200, bitsPerComponent: 8,
+        bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+      c.setFillColor(gray: 1, alpha: 1)
+      c.fill(CGRect(x: 0, y: 0, width: 400, height: 4200))
+      let original = NSBitmapImageRep(cgImage: c.makeImage()!).representation(using: .png, properties: [:])!
+      board.clearContents()
+      board.setData(original, forType: .png)
+      history.poll()
+      for _ in 0..<100 where history.items[0].thumbnail == nil {
+        try await Task.sleep(nanoseconds: 10_000_000)
+      }
+      let card = history.items[0]
+      precondition(card.isLongImagePreview && card.thumbnail?.size.height == 512)
+      let larger = await card.enlargedImage()
+      precondition(larger?.size == CGSize(width: 400, height: 4200))
+      precondition(history.write(card) && board.data(forType: .png) == original)
+      print("PASS · long clipboard preview at original pixels, original PNG unchanged")
+    }
     precondition(history.write(images))
     let written = board.pasteboardItems!
     precondition(written.count == 2 && written[0].data(forType: .png) == pixels[0])
