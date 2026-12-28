@@ -21,6 +21,38 @@ struct InstalledUpdateTests {
     precondition((try? InstalledUpdate.downloadURL(version: "2.10.6",
       releaseURL: URL(string: "https://example.com/tag/v2.10.6")!)) == nil)
 
+    let digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    let expected = ReleaseUpdates.VerifiedAsset(size: 3, sha256: digest, url: url)
+    var good = InstalledUpdate.ArchiveIntegrity(expected: expected)
+    try good.append(Data("a".utf8))
+    try good.append(Data("bc".utf8))
+    try good.finish()
+    var truncated = InstalledUpdate.ArchiveIntegrity(expected: expected)
+    try truncated.append(Data("ab".utf8))
+    precondition((try? truncated.finish()) == nil)
+    var tampered = InstalledUpdate.ArchiveIntegrity(expected: expected)
+    try tampered.append(Data("abd".utf8))
+    precondition((try? tampered.finish()) == nil)
+    var oversized = InstalledUpdate.ArchiveIntegrity(expected: expected)
+    precondition((try? oversized.append(Data("abcd".utf8))) == nil)
+    print("PASS · streaming SHA-256 rejects corrupted, truncated and oversized archive before extraction")
+
+    if CommandLine.arguments.count == 3 && CommandLine.arguments[1] == "--live" {
+      let version = CommandLine.arguments[2]
+      guard let asset = await ReleaseUpdates.latestAsset(version: version, architecture: "arm64")
+      else { preconditionFailure("Cannot resolve current official artifact") }
+      let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+      try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+      defer { try? FileManager.default.removeItem(at: directory) }
+      let file = directory.appendingPathComponent("update.zip")
+      let url = try InstalledUpdate.downloadURL(version: version,
+        releaseURL: ReleaseUpdates.releases.appendingPathComponent("tag/v" + version))
+      try await InstalledUpdate.fetch(url, into: file, metadata: asset)
+      let attrs = try FileManager.default.attributesOfItem(atPath: file.path)
+      precondition((attrs[.size] as? NSNumber)?.intValue == asset.size)
+      print("PASS · native updater downloaded the live official ZIP and validated its SHA-256 without installing")
+      return
+    }
     guard [3, 4].contains(CommandLine.arguments.count) else {
       print("Updater URL tests passed")
       return

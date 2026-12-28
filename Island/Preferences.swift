@@ -413,7 +413,7 @@ struct PreferencesView: View {
         Text("GitHub 暂时限制了查询次数，请稍后重试或打开发布页。")
           .foregroundStyle(.secondary)
       case .incompatible:
-        Text("发现新版，但暂时没有适用于这台 Mac 的安装包。").foregroundStyle(.secondary)
+        Text("发现新版，但暂时没有适用于这台 Mac 的可验证安装包。").foregroundStyle(.secondary)
       case .unavailable:
         Text("无法获取版本。请检查网络，或打开发布页重试。")
           .foregroundStyle(.secondary)

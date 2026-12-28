@@ -10,15 +10,33 @@ api="https://api.github.com/repos/$repo/releases/latest"
 bundle_id='local.kyle.DropIsland'
 requirement='identifier "local.kyle.DropIsland" and anchor apple generic and certificate leaf[subject.OU] = "52VML775QX"'
 fail() { printf 'Islet: %s\n' "$*" >&2; exit 1; }
-usage() { echo "用法：bash install-latest.sh [--verify-only]"; }
+usage() { echo '用法：bash install-latest.sh [--verify-only | --list-apps | --app "/Applications/Islet.app"]'; }
 mode=install
+requested=""
 case "${1:-}" in
-  "") ;;
-  --verify-only) mode=verify ;;
+  "") [[ $# == 0 ]] || fail "参数过多" ;;
+  --verify-only) [[ $# == 1 ]] || fail "参数过多"; mode=verify ;;
+  --list-apps) [[ $# == 1 ]] || fail "参数过多"; mode=list ;;
+  --app) [[ $# == 2 ]] || fail "请提供完整应用路径"; requested="$2" ;;
   --help|-h) usage; exit 0 ;;
   *) usage; exit 2 ;;
 esac
-[[ $# -le 1 ]] || fail "参数过多"
+# Read-only inventory. Match exact known bundle locations, never remove or
+# rename another copy. Process paths are checked again before replacement.
+running() { /bin/ps -U "$(id -u)" -xww -o pid=,comm= | awk '/\.app\/Contents\/MacOS\/DropIsland$/'; }
+locations=("$HOME/Applications/Islet.app" "$HOME/Applications/轻屿.app" /Applications/Islet.app /Applications/轻屿.app)
+copies=()
+for path in "${locations[@]}"; do
+  if [[ -e "$path" || -L "$path" ]]; then copies+=("$path"); fi
+done
+if [[ "$mode" == list ]]; then
+  if (( ${#copies[@]} == 0 )); then echo "暂无 Islet 安装。"; exit 0; fi
+  for path in "${copies[@]}"; do
+    installed=$(plutil -extract CFBundleShortVersionString raw "$path/Contents/Info.plist" 2>/dev/null || echo 未知)
+    printf '%s  [%s]\n' "$path" "$installed"
+  done
+  exit 0
+fi
 [[ $(id -u) != 0 ]] || fail "请以普通用户运行，不要使用 sudo。"
 [[ "$(sysctl -n hw.optional.arm64 2>/dev/null || true)" == 1 ]] || fail "目前仅提供 Apple 芯片版本。"
 major=$(sw_vers -productVersion | cut -d. -f1)
@@ -108,15 +126,47 @@ verify "$candidate" || fail "签名身份验证失败"
 echo "安装包 SHA-256、签名、版本、架构均已验证。"
 if [[ "$mode" == verify ]]; then echo "仅验证，未安装或退出任何应用。"; exit 0; fi
 
-# Preserve the location of a single existing app, including the legacy name.
-# Refuse ambiguous copies rather than replace the wrong installation.
-for path in "$HOME/Applications/Islet.app" "$HOME/Applications/轻屿.app" /Applications/Islet.app /Applications/轻屿.app; do
-  if [[ -e "$path" || -L "$path" ]]; then
-    [[ -z "$target" ]] || fail "检测到多份 Islet，请先保留一份明确的安装，再运行。"
-    target="$path"
+# Prefer the uniquely running installed copy if several exist. Otherwise
+# explicitly select a destination. Never delete any other installed app.
+active=$(running)
+if [[ -n "$requested" ]]; then
+  for path in "${locations[@]}"; do [[ "$requested" != "$path" ]] || target="$path"; done
+  [[ -n "$target" ]] || fail "仅支持个人或系统应用程序目录中的 Islet.app / 轻屿.app"
+  if (( ${#copies[@]} > 0 )) && [[ ! -e "$target" && ! -L "$target" ]]; then
+    fail "指定路径不存在，不会另装一份。请用 --list-apps 查看现有位置。"
   fi
-done
+elif (( ${#copies[@]} == 1 )); then
+  target="${copies[0]}"
+elif (( ${#copies[@]} > 1 )); then
+  if [[ -n "$active" ]]; then
+    while read -r pid executable; do
+      for path in "${copies[@]}"; do
+        if [[ "$executable" == "$path/Contents/MacOS/DropIsland" ]]; then
+          [[ -z "$target" || "$target" == "$path" ]] || fail "有多个副本同时运行，请只保留一个在运行。"
+          target="$path"
+        fi
+      done
+    done <<< "$active"
+  fi
+  if [[ -z "$target" ]]; then
+    echo "发现多份安装，选择要更新的那份（其他副本保持不变）："
+    for ((i=0; i<${#copies[@]}; i++)); do
+      installed=$(plutil -extract CFBundleShortVersionString raw "${copies[$i]}/Contents/Info.plist" 2>/dev/null || echo 未知)
+      printf '  %s) %s [%s]\n' "$((i+1))" "${copies[$i]}" "$installed"
+    done
+    [[ -t 0 ]] || fail "请交互运行，或使用 --app 指定上述路径。"
+    read -r -p "输入序号: " choice
+    [[ "$choice" =~ ^[1-4]$ ]] && (( choice <= ${#copies[@]} )) || fail "选择无效"
+    target="${copies[$((choice-1))]}"
+  fi
+fi
 if [[ -z "$target" ]]; then target="$HOME/Applications/Islet.app"; fi
+printf '更新目标：%s（其他副本不会被删除）\n' "$target"
+if [[ -n "$active" ]]; then
+  while read -r pid executable; do
+    [[ "$executable" == "$target/Contents/MacOS/DropIsland" ]] || fail "另一个副本正在运行，请先正常退出它。"
+  done <<< "$active"
+fi
 parent="$(dirname "$target")"
 mkdir -p "$parent"
 [[ -d "$parent" && ! -L "$parent" && -w "$parent" ]] || fail "安装目录不可写或是链接，请通过 Finder 安装到个人应用程序目录。"
@@ -145,7 +195,6 @@ verify "$stage/轻屿.app" || fail "暂存包校验失败"
 
 # Use normal AppKit termination, never kill/force quit. Other copies
 # must be closed separately to avoid competing for shared recovery files.
-running() { /bin/ps -U "$(id -u)" -xww -o pid=,comm= | awk '/\.app\/Contents\/MacOS\/DropIsland$/'; }
 snapshot=$(running)
 if [[ -n "$snapshot" ]]; then
   [[ "$previous" == yes ]] || fail "有其他 Islet 正在运行，先从菜单栏退出。"
@@ -179,9 +228,9 @@ echo "正在启动 Islet $version…"
 open "$target" || true
 launch_ok=no
 for ((i=0; i<60; i++)); do
-  if /bin/ps -U "$(id -u)" -xww -o comm= | grep -Fxq "$target/Contents/MacOS/DropIsland"; then
+  if /bin/ps -U "$(id -u)" -xww -o comm= | grep -Fx "$target/Contents/MacOS/DropIsland" >/dev/null; then
     sleep 1
-    if /bin/ps -U "$(id -u)" -xww -o comm= | grep -Fxq "$target/Contents/MacOS/DropIsland"; then launch_ok=yes; break; fi
+    if /bin/ps -U "$(id -u)" -xww -o comm= | grep -Fx "$target/Contents/MacOS/DropIsland" >/dev/null; then launch_ok=yes; break; fi
   fi
   sleep .25
 done

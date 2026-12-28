@@ -1,4 +1,5 @@
 import AppKit
+import CryptoKit
 import Darwin
 import Foundation
 import Security
@@ -88,6 +89,19 @@ enum InstalledUpdate {
   static func prepare(version: String, releaseURL: URL, current: URL) async throws -> Prepared {
     let target = try targetURL(current)
     let asset = try downloadURL(version: version, releaseURL: releaseURL)
+    #if arch(arm64)
+    let architecture = "arm64"
+    #else
+    let architecture = "x86_64"
+    #endif
+    guard let metadata = await ReleaseUpdates.latestAsset(version: version, architecture: architecture),
+      var canonical = URLComponents(url: asset, resolvingAgainstBaseURL: false)
+    else { throw Failure("未能核实最新安装包的 SHA-256，请重新检查更新。") }
+    canonical.query = nil
+    guard canonical.url == metadata.url else {
+      throw Failure("正式版本附件已变化，请重新检查更新。")
+    }
+    try Task.checkCancellation()
     let stage = target.deletingLastPathComponent().appendingPathComponent(prefix + UUID().uuidString)
     guard mkdir(stage.path, 0o700) == 0 else {
       throw Failure("应用所在文件夹不可写，请移到「应用程序」或手动安装。")
@@ -95,7 +109,7 @@ enum InstalledUpdate {
     let item = Prepared(target: target, stage: stage, version: version)
     do {
       let archive = stage.appendingPathComponent("update.zip")
-      try await fetch(asset, into: archive)
+      try await fetch(asset, into: archive, metadata: metadata)
       try await unpack(archive, into: stage, target: target, version: version)
       return item
     } catch {
@@ -126,7 +140,24 @@ enum InstalledUpdate {
     else { throw Failure("更新暂存目录无效。") }
   }
 
-  private static func fetch(_ url: URL, into archive: URL) async throws {
+  struct ArchiveIntegrity {
+    let expected: ReleaseUpdates.VerifiedAsset
+    private var hash = SHA256()
+    private var count = 0
+    init(expected: ReleaseUpdates.VerifiedAsset) { self.expected = expected }
+    mutating func append(_ data: Data) throws {
+      guard data.count <= expected.size - count else { throw Failure("更新包大小与发布信息不符。") }
+      count += data.count
+      hash.update(data: data)
+    }
+    func finish() throws {
+      guard count == expected.size else { throw Failure("更新包下载不完整。") }
+      let actual = hash.finalize().map { String(format: "%02x", $0) }.joined()
+      guard actual == expected.sha256 else { throw Failure("更新包 SHA-256 校验失败，已取消更新。") }
+    }
+  }
+
+  static func fetch(_ url: URL, into archive: URL, metadata: ReleaseUpdates.VerifiedAsset) async throws {
     let config = URLSessionConfiguration.ephemeral
     config.timeoutIntervalForRequest = 20
     config.timeoutIntervalForResource = 100
@@ -138,7 +169,7 @@ enum InstalledUpdate {
     let (bytes, raw) = try await session.bytes(from: url)
     guard let response = raw as? HTTPURLResponse, response.statusCode == 200,
       let origin = response.url, allowedDownload(origin),
-      response.expectedContentLength <= maxArchive
+      response.expectedContentLength < 0 || response.expectedContentLength == metadata.size
     else { throw Failure("下载失败，请检查网络或使用 GitHub 发布页。") }
     guard FileManager.default.createFile(atPath: archive.path, contents: nil,
                                         attributes: [.posixPermissions: 0o600])
@@ -146,18 +177,22 @@ enum InstalledUpdate {
     let file = try FileHandle(forWritingTo: archive)
     defer { try? file.close() }
     var filled = 0
+    var integrity = ArchiveIntegrity(expected: metadata)
     var buffer = Data()
     buffer.reserveCapacity(64 << 10)
     for try await byte in bytes {
       filled += 1
-      guard filled <= maxArchive else { throw Failure("更新包超出大小限制。") }
+      guard filled <= metadata.size, filled <= maxArchive else { throw Failure("更新包超出大小限制。") }
       buffer.append(byte)
       if buffer.count == 64 << 10 {
+        try integrity.append(buffer)
         try file.write(contentsOf: buffer)
         buffer.removeAll(keepingCapacity: true)
       }
     }
+    try integrity.append(buffer)
     try file.write(contentsOf: buffer)
+    try integrity.finish()
     guard filled > 0, response.expectedContentLength < 0 || response.expectedContentLength == filled
     else { throw Failure("更新包下载不完整。") }
   }
