@@ -33,6 +33,8 @@ run_board_test() {
 "${compile[@]}" -whole-module-optimization -Onone -emit-sil -o /dev/null \
     -warn-concurrency -strict-concurrency=complete -warnings-as-errors Island/*.swift
 echo "PASS · app compiles to SIL with complete concurrency checking and no warnings"
+"${compile[@]}" Island/LargeFileCleanup.swift Tests/LargeFileCleanupTests.swift -o "$work/large-file-cleanup"
+"$work/large-file-cleanup"
 bash Tests/NotarizationTests.sh
 bash Tests/InstallIdleTests.sh
 bash Tests/InstallLatestLocaleTests.sh

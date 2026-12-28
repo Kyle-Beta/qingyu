@@ -59,6 +59,7 @@ struct StorageSettings: View {
 
   var body: some View {
     MemorySettings(model: model)
+    LargeFileCleanupSettings()
     Section("本机恢复数据") {
       storageRow("暂存文件与草稿副本", "Shelf", model.restoreShelf)
       storageRow("剪贴板加密备份", "Clipboard", model.backupClips)

@@ -157,7 +157,7 @@ enum SettingsPane: String, CaseIterable {
     case .web: ("globe", "通知 提醒 接口 来源")
     case .organizer: ("folder", "文件夹 规则 下载")
     case .permissions: ("hand.raised", "辅助功能 屏幕录制 Chrome 自动化 授权")
-    case .data: ("internaldrive", "内存清理 清理内存 释放 缓存 内存概览 高占用应用 memory RAM 容量 空间 导入 导出 配置 重置 默认 备份")
+    case .data: ("internaldrive", "内存清理 清理内存 释放 缓存 内存概览 高占用应用 memory RAM 容量 空间 大文件 清理文件 磁盘 废纸篓 存储 导入 导出 配置 重置 默认 备份")
     case .about: ("info.circle", "版本 构建标识 运行位置 访达 检查更新 升级 GitHub")
     }
   }
