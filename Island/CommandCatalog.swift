@@ -92,7 +92,6 @@ enum CommandInput {
 
 enum SearchScope: String, CaseIterable {
   case all = "全部"
-  case apps = "应用"
   case commands = "功能"
   case clips = "剪贴板"
   case files = "暂存"
@@ -101,7 +100,6 @@ enum SearchScope: String, CaseIterable {
   case assistant = "AI"
 }
 enum CommandRoute: Hashable {
-  case application(InstalledApp)
   case split(WindowLayout?)
   case local(SearchScope, String)
   case clips, capture, pin, pinClipboard, pictures, restore, manage, record, live, shelf, draft,
@@ -118,7 +116,6 @@ struct PaletteItem: Identifiable {
   let title, icon, aliases: String
   let phonetic: String
   var id: String {
-    if case .application(let app) = route { return "app|" + app.identifier }
     if case .settings(let pane) = route { return "设置 · " + pane.rawValue }
     if case .local(let scope, let key) = route { return scope.rawValue + "|" + key }
     return title
@@ -133,10 +130,7 @@ struct PaletteItem: Identifiable {
     self.title = title
     self.icon = icon
     self.aliases = aliases.lowercased()
-    switch route {
-    case .local, .application: phonetic = ""; return
-    default: break
-    }
+    if case .local = route { phonetic = ""; return }
     let words = (title.applyingTransform(.mandarinToLatin, reverse: false) ?? title)
       .folding(
         options: [.diacriticInsensitive, .caseInsensitive], locale: Locale(identifier: "zh_CN")
@@ -437,14 +431,8 @@ struct PaletteItem: Identifiable {
   static func search(_ items: [Self], query: String, pinyin: Bool, preferred: [String]) -> [Self] {
     let key = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     guard !key.isEmpty else { return items }
-    let appKey = InstalledApp.searchKey(key)
     return items.compactMap { item -> (Self, Int)? in
-      let score: Int
-      if case .application(let app) = item.route {
-        score = app.score(appKey, pinyin: pinyin)
-      } else {
-        score = item.score(key, pinyin: pinyin)
-      }
+      let score = item.score(key, pinyin: pinyin)
       guard score > 0 else { return nil }
       return (item, score * 100 + (preferred.firstIndex(of: item.id).map { 90 - $0 } ?? 0))
     }.sorted { $0.1 > $1.1 }.map(\.0)

@@ -618,7 +618,6 @@ final class Desktop: NSObject, NSApplicationDelegate {
 
   func applicationDidFinishLaunching(_ notification: Notification) {
     NSApp.servicesProvider = self
-    commands.prepareApplications()
     _ = AIAvailability.shared
     CaptureOCRView.translationProvider = { CommandAI.captureProvider() }
     screenEvents.start(self)

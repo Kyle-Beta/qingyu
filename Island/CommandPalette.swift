@@ -42,9 +42,6 @@ final class CommandPalette: NSObject, ObservableObject, NSWindowDelegate {
   private var timerUpdates: AnyCancellable?
   private static let withoutTimer = PaletteItem.catalog.filter { $0.route != .timer }
   private var available = PaletteItem.catalog
-  private var applications: [PaletteItem] = []
-  private var lastAppScan = Date.distantPast
-  @Published private(set) var indexingApps = false
   private var label = ""
   private var frame = NSRect.zero
   private let unified = UnifiedSearch()
@@ -72,7 +69,6 @@ final class CommandPalette: NSObject, ObservableObject, NSWindowDelegate {
   static var smart: Bool { enabled("smart") }
   var heading: String {
     if scope == .assistant { return service?.model ?? "AI" }
-    if scope == .apps { return query.isEmpty ? "本机应用" : "应用搜索结果" }
     if input != nil { return Self.smart ? label + " · 推荐操作" : "可用操作" }
     return query.isEmpty && scope == .all ? "常用项目" : "搜索结果"
   }
@@ -84,6 +80,7 @@ final class CommandPalette: NSObject, ObservableObject, NSWindowDelegate {
   init(_ desktop: Desktop) {
     self.desktop = desktop
     super.init()
+    Self.removeLegacyAppReferences(from: .standard)
     timerUpdates = desktop.model.$profile.map(\.timer).removeDuplicates().dropFirst().sink { [weak self] enabled in
       guard let self, window != nil, input == nil, scope == .all || scope == .commands else { return }
       // @Published sends before the profile is updated. Never run a replacement row on Return.
@@ -106,23 +103,13 @@ final class CommandPalette: NSObject, ObservableObject, NSWindowDelegate {
     feedback = "截图文字已变化，请重新选择"
   }
 
-  // Build once in the background. Searching the cached names is synchronous,
-  // so pressing Return never waits for clipboard search or image recognition.
-  func prepareApplications(force: Bool = false) {
-    guard !indexingApps, force || Date().timeIntervalSince(lastAppScan) > 30 else { return }
-    indexingApps = true
-    Task { [weak self] in
-      let apps = await Task.detached(priority: .utility) { InstalledApp.scan() }.value
-      guard let self else { return }
-      lastAppScan = Date()
-      indexingApps = false
-      guard apps != applications.compactMap({
-        if case .application(let app) = $0.route { return app }
-        return nil
-      }) else { return }
-      applications = apps.map { PaletteItem(.application($0), $0.name, "app") }
-      guard window != nil, input == nil, index >= 0, scope == .apps || scope == .all else { return }
-      refresh(preservingSelection: true)
+  // Old application shortcuts used a separate ID namespace. Preserve command order
+  // and distinguish an intentionally empty favorites list from a missing one.
+  static func removeLegacyAppReferences(from defaults: UserDefaults) {
+    for key in ["commands.stars", "commands.history"] {
+      guard let saved = defaults.stringArray(forKey: key) else { continue }
+      let commands = saved.filter { !$0.hasPrefix("app|") }
+      if commands.count != saved.count { defaults.set(commands, forKey: key) }
     }
   }
 
@@ -157,7 +144,6 @@ final class CommandPalette: NSObject, ObservableObject, NSWindowDelegate {
       Self.enabled("recent")
       ? UserDefaults.standard.stringArray(forKey: "commands.history") ?? [] : []
     service = CommandAI.saved
-    prepareApplications()
     load(content)
     let w = CommandWindow(
       contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered,
@@ -351,29 +337,20 @@ final class CommandPalette: NSObject, ObservableObject, NSWindowDelegate {
     }
     let priority = (Self.enabled("favorites") ? favorites : []) + recent
     let items = input == nil && !(timerEnabled ?? model.profile.timer) ? Self.withoutTimer : available
-    let candidates: [PaletteItem]
-    if input == nil && scope == .apps {
-      candidates = applications
-    } else if input == nil && scope == .all {
-      candidates = items + applications
-    } else {
-      candidates = items
-    }
     let commands: [PaletteItem]
     if query.isEmpty && input == nil {
       var seen = Set<String>()
-      let defaults = scope == .apps ? applications : items
-      commands = (priority.compactMap { name in candidates.first { $0.id == name } } + defaults).filter
+      commands = (priority.compactMap { name in items.first { $0.id == name } } + items).filter
       { seen.insert($0.id).inserted }
     } else {
       commands = PaletteItem.search(
-        candidates, query: query, pinyin: Self.enabled("pinyin"), preferred: priority)
+        items, query: query, pinyin: Self.enabled("pinyin"), preferred: priority)
     }
     searchTask?.cancel()
     searching = false
     if !preservingSelection { index = 0 }
     let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard window != nil, input == nil, scope != .commands, scope != .apps,
+    guard window != nil, input == nil, scope != .commands,
       scope != .all || !term.isEmpty else {
       let selected = preservingSelection && rows.indices.contains(index) ? rows[index].id : nil
       rows = commands
@@ -616,9 +593,6 @@ final class CommandPalette: NSObject, ObservableObject, NSWindowDelegate {
       return
     }
     switch item.route {
-    case .application(let app):
-      open(app, item: item, reveal: keep)
-      return
     case .local(let kind, let key):
       unified.execute(kind, key: key, in: self, process: keep)
       return
@@ -700,38 +674,6 @@ final class CommandPalette: NSObject, ObservableObject, NSWindowDelegate {
     guard Self.enabled("recent") else { return }
     recent = Array(([item.id] + recent.filter { $0 != item.id }).prefix(6))
     UserDefaults.standard.set(recent, forKey: "commands.history")
-  }
-
-  private func open(_ app: InstalledApp, item: PaletteItem, reveal: Bool) {
-    guard applications.contains(where: { $0.route == item.route }), app.isAvailable else {
-      feedback = "应用已移动或移除，正在刷新列表"
-      prepareApplications(force: true)
-      return
-    }
-    if reveal {
-      close()
-      NSWorkspace.shared.activateFileViewerSelecting([app.url])
-      return
-    }
-    if app.identifier == Bundle.main.bundleIdentifier {
-      remember(item)
-      close()
-      desktop.openPanel()
-      return
-    }
-    let source = window
-    let config = NSWorkspace.OpenConfiguration()
-    config.activates = true
-    config.createsNewApplicationInstance = false
-    Task { [weak self] in
-      do {
-        _ = try await NSWorkspace.shared.openApplication(at: app.url, configuration: config)
-        self?.remember(item)
-        if self?.window === source { self?.close() }
-      } catch {
-        if self?.window === source { self?.feedback = "无法打开「" + app.name + "」" }
-      }
-    }
   }
 
   func copyHistoryItem(_ card: ClipItem) {

@@ -449,10 +449,10 @@ func checkSearchRegression(in screenshots: URL) async throws {
   precondition(commands.preparePanel(nil) != nil)
   commands.query = term
   func settled() async throws {
-    for _ in 0..<300 where commands.searching || commands.indexingApps {
+    for _ in 0..<300 where commands.searching {
       try await Task.sleep(for: .milliseconds(25))
     }
-    precondition(commands.window != nil && !commands.searching && !commands.indexingApps)
+    precondition(commands.window != nil && !commands.searching)
   }
   try await settled()
   precondition(commands.rows.contains { $0.id == current.id })
