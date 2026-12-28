@@ -21,6 +21,18 @@ struct InstalledUpdateTests {
     precondition((try? InstalledUpdate.downloadURL(version: "2.10.6",
       releaseURL: URL(string: "https://example.com/tag/v2.10.6")!)) == nil)
 
+    let acknowledgement = InstalledUpdate.launchAcknowledgement(pid: 42, version: "3.0.7")
+    precondition(InstalledUpdate.launchAcknowledgementMatches(acknowledgement, pid: 42, version: "3.0.7"))
+    precondition(!InstalledUpdate.launchAcknowledgementMatches(acknowledgement, pid: 43, version: "3.0.7"))
+    precondition(!InstalledUpdate.launchAcknowledgementMatches(acknowledgement, pid: 42, version: "3.0.6"))
+    precondition(!InstalledUpdate.launchAcknowledgementMatches(Data(), pid: 42, version: "3.0.7"))
+    let wrapped = NSError(domain: "NSWorkspaceErrorDomain", code: 12, userInfo: [
+      NSUnderlyingErrorKey: NSError(domain: "NSOSStatusErrorDomain", code: -600,
+        userInfo: [NSLocalizedDescriptionKey: "private path"])
+    ])
+    precondition(InstalledUpdate.errorCode(wrapped) == "NSWorkspaceErrorDomain (12) / NSOSStatusErrorDomain (-600)")
+    print("PASS · update launch acknowledgement is bound to version and PID; errors retain only domain and code")
+
     let digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
     let expected = ReleaseUpdates.VerifiedAsset(size: 3, sha256: digest, url: url)
     var good = InstalledUpdate.ArchiveIntegrity(expected: expected)

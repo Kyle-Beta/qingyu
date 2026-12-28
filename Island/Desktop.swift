@@ -360,14 +360,15 @@ final class Desktop: NSObject, NSApplicationDelegate {
   static func main() {
     let args = CommandLine.arguments
     if args.count == 5 && args[1] == InstalledUpdate.helperFlag, let parent = pid_t(args[2]) {
-      let app = NSApplication.shared
-      app.setActivationPolicy(.accessory)
+      // Keep the updater headless until it needs to display an error. Registering
+      // the old executable with AppKit while swapping its bundle can collide with
+      // the new instance's LaunchServices identity.
       Task {
         await InstalledUpdate.runHelper(pid: parent, stage: URL(fileURLWithPath: args[3]),
           version: args[4], current: Bundle.main.bundleURL)
         exit(EXIT_SUCCESS)
       }
-      app.run()
+      RunLoop.main.run()
       return
     }
     if args.count == 3 && ["--island-event", "--island-ai"].contains(args[1]) {
