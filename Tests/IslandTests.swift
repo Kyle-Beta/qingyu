@@ -290,10 +290,12 @@ struct IslandTests {
       try await checkSearchFocusLoss(commands)
       print("PASS · command palette, search, pasteboard, private AI request construction")
     }
+    try await checkConcurrencyRegressions(in: scratch)
     try await checkMemoryCleanup(in: scratch)
     try await checkShelfPreviews(in: scratch)
     try await checkMemoryMenu(desktop)
     try await checkMemorySampling()
+    try await checkClipIntake(in: scratch)
     try await checkClipMemory(in: scratch)
     try await checkShelfVision(in: scratch)
     try await checkCommandImages(in: scratch)
@@ -358,6 +360,13 @@ struct IslandTests {
       precondition(NSApp.sendAction(staleSetup.action!, to: staleSetup.target, from: staleSetup))
       precondition(model.screenRecorder.phase == .idle && !model.isChoosing)
       precondition(!RecordingOptionsPanel.isAvailable(nil) && !RecordingOptionsPanel.isAvailable(kCGNullDirectDisplay))
+      let logicalSize = CGSize(width: 1440, height: 900)
+      for blank in ["", " \n\t"] {
+        precondition(RecordingOptionsPanel.displayDescription(number: 2, name: blank, size: logicalSize)
+          == "将录制显示器 2（1440 × 900 点）")
+      }
+      precondition(RecordingOptionsPanel.displayDescription(number: 1, name: " 测试屏幕 ", size: logicalSize)
+        == "将录制显示器 1「测试屏幕」")
       for (index, mode) in ScreenRecorder.Mode.allCases.enumerated() {
         let optionsModel = Model()
         var choices = [RecordingOptionsPanel.Choice]()
@@ -382,8 +391,13 @@ struct IslandTests {
         precondition(RecordingOptionsPanel.isAvailable(id, matching: screen.frame.size))
         precondition(!RecordingOptionsPanel.isAvailable(id, matching: .zero))
         if mode == .display {
-          precondition(controls.compactMap { $0 as? NSTextField }.contains {
-            $0.stringValue.contains(screen.localizedName) && $0.toolTip == $0.stringValue
+          let index = NSScreen.screens.firstIndex {
+            $0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID == id
+          }!
+          let expected = RecordingOptionsPanel.displayDescription(number: index + 1,
+            name: screen.localizedName, size: screen.frame.size)
+          precondition(start.isEnabled && controls.compactMap { $0 as? NSTextField }.contains {
+            $0.stringValue == expected && $0.toolTip == expected
           })
         }
         start.performClick(nil)
@@ -683,7 +697,7 @@ struct IslandTests {
     settingsView.frame = NSRect(x: 0, y: 0, width: 752, height: 568)
     let settingsWindow = NSWindow(contentRect: settingsView.frame, styleMask: [.titled], backing: .buffered, defer: false)
     settingsWindow.contentView = settingsView
-    for pane in [SettingsPane.general, .statusMenu, .appearance, .commands, .shortcuts, .modes, .guide, .data] {
+    for pane in [SettingsPane.general, .statusMenu, .appearance, .commands, .shortcuts, .modes, .guide, .data, .about] {
       prefs.pane = pane
       try await snap("settings-" + pane.rawValue, from: settingsView)
       if pane == .appearance {
@@ -1740,21 +1754,38 @@ final class FixtureDrag: NSObject, NSDraggingInfo {
 
 extension IslandTests {
   static func checkSearchFocusLoss(_ commands: CommandPalette) async throws {
-    // Exercise the real field editor and window delegate independently of ranking.
+    // A delayed resignation for a previous window must never close its replacement.
+    guard let previous = commands.preparePanel(nil) else {
+      preconditionFailure("Could not start the previous command session")
+    }
+    commands.close()
     commands.toggle(nil)
     guard let panel = commands.window else { preconditionFailure("Command panel did not open") }
     defer { commands.close() }
-    for _ in 0..<40 where !(panel.firstResponder is NSTextView) {
+    commands.windowDidResignKey(Notification(name: NSWindow.didResignKeyNotification, object: previous))
+    precondition(commands.window === panel && panel !== previous)
+
+    // An AppKit field editor can be installed before the window is key.
+    // Never request focus again here. A real focus loss should close the panel.
+    let deadline = ContinuousClock.now + .seconds(2)
+    while commands.window === panel && (!panel.isKeyWindow || !(panel.firstResponder is NSTextView))
+      && ContinuousClock.now < deadline {
       try await Task.sleep(for: .milliseconds(20))
     }
-    precondition(panel.isKeyWindow && panel.firstResponder is NSTextView,
-                 "Opening the command panel must focus its text field")
+    precondition(commands.window === panel && panel.isKeyWindow && panel.firstResponder is NSTextView,
+                 "Command focus requires an unlocked desktop. desktop=\(MemorySessionMonitor.currentSession) "
+                 + "session=\(commands.window === panel) key=\(panel.isKeyWindow) "
+                 + "editor=\(panel.firstResponder is NSTextView)")
     commands.query = "设置"
     precondition(commands.searching && commands.rows.count >= SettingsPane.allCases.count)
     let other = EditorPanel(contentRect: CGRect(x: -12000, y: -12000, width: 10, height: 10),
                             styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
     defer { other.orderOut(nil) }
     other.makeKeyAndOrderFront(nil)
+    let dismissal = ContinuousClock.now + .seconds(2)
+    while commands.window === panel && ContinuousClock.now < dismissal {
+      try await Task.sleep(for: .milliseconds(20))
+    }
     precondition(commands.window == nil && !commands.searching && commands.rows.isEmpty
                  && commands.query.isEmpty, "Losing focus must close the panel and cancel search")
     try await Task.sleep(for: .milliseconds(160))

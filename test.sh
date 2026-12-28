@@ -28,7 +28,13 @@ run_board_test() {
     ' >&2; } 3>&1
 }
 
+# Region isolation diagnostics run after type checking. Generate SIL for
+# the real app entry points, including diagnostics with no source location.
+"${compile[@]}" -whole-module-optimization -Onone -emit-sil -o /dev/null \
+    -warn-concurrency -strict-concurrency=complete -warnings-as-errors Island/*.swift
+echo "PASS · app compiles to SIL with complete concurrency checking and no warnings"
 bash Tests/NotarizationTests.sh
+bash Tests/InstallIdleTests.sh
 "${compile[@]}" Island/PasteboardFiles.swift Island/ButtonTheme.swift Island/IslandGlass.swift Island/CapturePrivacy.swift Island/CaptureOCR.swift Island/CaptureEditor.swift Island/CaptureExtras.swift Island/PinnedPictures.swift Tests/CaptureEditorTests.swift -o "$work/capture-editor"
 run_board_test "$work/capture-editor"
 "${compile[@]}" Island/ReleaseUpdates.swift Tests/ReleaseUpdateTests.swift -o "$work/release-update"
@@ -45,6 +51,8 @@ run_board_test "$work/capture-editor"
 "$work/organizer"
 "${compile[@]}" Island/PasteboardFiles.swift Island/ClipHistory.swift Tests/ClipTests.swift -o "$work/clips"
 run_board_test "$work/clips"
+"${compile[@]}" Island/PasteboardFiles.swift Island/ClipHistory.swift Tests/BoardPropagationTests.swift -o "$work/board-propagation"
+run_board_test "$work/board-propagation"
 "${compile[@]}" Island/PasteboardFiles.swift Island/CapturePrivacy.swift Island/ScreenshotMarkup.swift Tests/ScreenshotMarkupTests.swift -o "$work/markup"
 "$work/markup"
 "${compile[@]}" Island/PasteboardFiles.swift Island/ButtonTheme.swift Island/IslandGlass.swift Island/ScreenshotMarkup.swift Island/CapturePrivacy.swift Island/CaptureOCR.swift Island/SnipCapture.swift Tests/SnipCaptureTests.swift -o "$work/snip"

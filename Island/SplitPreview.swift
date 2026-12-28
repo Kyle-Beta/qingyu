@@ -61,7 +61,7 @@ final class SplitPreview: NSPanel {
   }
 
   private func transition(to rect: CGRect?, opacity: CGFloat, duration: TimeInterval,
-                          completion: (() -> Void)? = nil) {
+                          completion: (@MainActor @Sendable () -> Void)? = nil) {
     guard duration > 0 else {
       if let rect { setFrame(rect, display: true) }
       alphaValue = opacity
@@ -73,6 +73,8 @@ final class SplitPreview: NSPanel {
       context.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1, 0.47, 1)
       if let rect { animator().setFrame(rect, display: true) }
       animator().alphaValue = opacity
-    } completionHandler: { completion?() }
+    } completionHandler: {
+      if let completion { Task { @MainActor in completion() } }
+    }
   }
 }

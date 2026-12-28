@@ -95,6 +95,7 @@ final class ClipState: ObservableObject {
   let wheelScroll = PassthroughSubject<CGFloat, Never>()
   @Published var hoveredID: UUID?
   var spaceTarget: ClipItem? {
+    guard !waitingForOpeningCopy else { return nil }
     if let hoveredID, let item = filtered.first(where: { $0.id == hoveredID }) { return item }
     return filtered.first { $0.id == selectedID }
   }
@@ -130,8 +131,13 @@ final class ClipState: ObservableObject {
   private var pendingPreview: (id: UUID, revision: UUID)?
   static let checkingImages = "正在核对原图…"
   fileprivate var imageTransfer: (task: Task<Void, Never>, targetGroup: String?)?
+  // Follow the opening read through owner changes until the history is
+  // stable. Never move the selection after an intervening user action.
+  private var openingCopy: AnyCancellable?
+  var waitingForOpeningCopy: Bool { openingCopy != nil }
 
   fileprivate func cancelTransfer() {
+    openingCopy = nil
     guard let imageTransfer else { return }
     imageTransfer.task.cancel()
     self.imageTransfer = nil
@@ -145,11 +151,21 @@ final class ClipState: ObservableObject {
   func mountStrip() -> ClipStrip {
     let session = UUID()
     historySession = session
+    hoveredID = nil
+    openingCopy = nil
+    if history.pendingChange != nil {
+      openingCopy = history.$pendingChange.first { $0 == nil }.sink { [weak self] _ in
+        guard let self, self.historySession == session else { return }
+        self.openingCopy = nil
+        self.selectedID = self.filtered.first?.id
+      }
+    }
     return ClipStrip(state: self, session: session)
   }
 
   func unmountStrip() {
     historySession = nil
+    openingCopy = nil
   }
 
   func releaseIdleThumbnails() -> Int {
@@ -272,7 +288,7 @@ final class ClipState: ObservableObject {
         markedCopies.removeAll { !ids.contains($0.id) }
       }
     }
-    if !visible.contains(where: { $0.id == selectedID }) {
+    if !waitingForOpeningCopy && !visible.contains(where: { $0.id == selectedID }) {
       // An automatic replacement must not reveal another card's contents.
       if selectedID != nil { _ = cancelPreview() }
       selectedID = visible.first?.id
@@ -449,6 +465,7 @@ final class ClipState: ObservableObject {
     }
   }
   private func currentSelection() -> [ClipItem]? {
+    guard !waitingForOpeningCopy else { return nil }
     if marked.isEmpty {
       guard let selectedID else { return nil }
       return ClipItem.ordered([selectedID], in: filtered)
@@ -464,6 +481,9 @@ final class ClipState: ObservableObject {
   }
 
   func select(_ index: Int? = nil, plain: Bool = false, copyOnly: Bool = false) {
+    // A fast Return must not paste the previous default while the new
+    // pasteboard owner is still adding its privacy markers.
+    if index == nil && waitingForOpeningCopy { return }
     let list = filtered
     if index == nil && !marked.isEmpty {
       if let selected = currentSelection() { commit(selected, plain, copyOnly) }
@@ -726,7 +746,7 @@ private final class ClipWindow: NSPanel {
         if !event.isARepeat { state.select(plain: mods == .shift) }
         return true
       case 49 where mods.isEmpty && !editingSearch:
-        guard let item = state.spaceTarget else { return false }
+        guard let item = state.spaceTarget else { return state.waitingForOpeningCopy }
         if !event.isARepeat { state.performSpace(on: item, smart: CommandPalette.smart) }
         return true
       case 51, 117:
@@ -786,6 +806,7 @@ final class ClipboardController: NSObject, NSWindowDelegate {
   private var timer: Timer?
   private var resumeTimer: Timer?
   private var expiryTimer: Timer?
+  private var sessionActive = true
   private var window: ClipWindow?
   private let preview = ClipPicturePanel()
   var previewID: UUID? { preview.currentID }
@@ -906,20 +927,33 @@ final class ClipboardController: NSObject, NSWindowDelegate {
     return items
   }
 
-  func start() {
+  private func startBackup() {
+    let backup = ClipBackup(clearDefaults: .standard)
+    self.backup = backup
+    backup.report = { [weak model, weak backup] message in
+      if message.isEmpty { model?.lastBackup = backup?.lastSavedAt }
+      if model?.clipBackupError != message { model?.clipBackupError = message }
+    }
+    backup.start(state, enabled: model.backupClips)
+    model.$backupClips.dropFirst().sink { [weak backup] enabled in
+      backup?.setEnabled(enabled)
+    }.store(in: &subscriptions)
+  }
+
+  func start(session: MemorySessionMonitor? = nil) {
+    let session = session ?? .shared
     if board.name == .general {
       model.clipState = state
       model.backupNow = { [weak self] in self?.flushBackup() ?? false }
-      let backup = ClipBackup()
-      self.backup = backup
-      backup.report = { [weak model] message in
-        if message.isEmpty && model?.backupClips == true { model?.lastBackup = Date() }
-        if model?.clipBackupError != message { model?.clipBackupError = message }
+      if session.active || !model.backupClips {
+        startBackup()
+      } else {
+        // The history key is only accessible when unlocked. A login item
+        // launched behind the lock screen must not treat that as a bad backup.
+        session.$active.first { $0 }.sink { [weak self] _ in
+          self?.startBackup()
+        }.store(in: &subscriptions)
       }
-      backup.start(state, enabled: model.backupClips)
-      model.$backupClips.dropFirst().sink { [weak backup] enabled in
-        backup?.setEnabled(enabled)
-      }.store(in: &subscriptions)
     }
     model.$clipCapacity.sink { [weak self] in self?.state.history.capacity = $0 }.store(in: &subscriptions)
     model.$excludedApps.sink { [weak self] apps in
@@ -943,11 +977,12 @@ final class ClipboardController: NSObject, NSWindowDelegate {
       self.expiryTimer = timer
       RunLoop.main.add(timer, forMode: .common)
     }.store(in: &subscriptions)
-    model.$recordClips.combineLatest(model.$pausedUntil).sink { [weak self] recording, until in
+    model.$recordClips.combineLatest(model.$pausedUntil, session.$active).sink { [weak self] recording, until, active in
       guard let self else { return }
+      self.sessionActive = active
       self.resumeTimer?.invalidate()
       let delay = until?.timeIntervalSinceNow ?? 0
-      let enabled = recording && delay <= 0
+      let enabled = active && recording && delay <= 0
       if let until, delay > 0 {
         let timer = Timer(fire: until, interval: 0, repeats: false) { [weak self] _ in
           MainActor.assumeIsolated { self?.model.pausedUntil = nil }
@@ -958,10 +993,19 @@ final class ClipboardController: NSObject, NSWindowDelegate {
       self.state.enabled = enabled
       self.timer?.invalidate()
       self.timer = nil
+      // Skip the suspended interval on resume, including a new pasteboard
+      // owner that appeared after the last poll but before the lock.
       self.state.history.ignoreCurrent()
-      if enabled {
+      if !active {
+        self.state.cancelTransfer()
+        self.relay.reset()
+        self.dismiss()
+      } else if enabled {
         let timer = Timer(timeInterval: 0.3, repeats: true) { [weak self] _ in
-          MainActor.assumeIsolated { self?.state.history.poll() }
+          MainActor.assumeIsolated {
+            guard let self, self.sessionActive, self.state.enabled else { return }
+            self.state.history.poll()
+          }
         }
         timer.tolerance = 0.045
         self.timer = timer
@@ -1027,6 +1071,7 @@ final class ClipboardController: NSObject, NSWindowDelegate {
   }
 
   func toggle() {
+    guard sessionActive else { return }
     if isVisible {
       cancel()
       return
@@ -1036,8 +1081,10 @@ final class ClipboardController: NSObject, NSWindowDelegate {
         ?? NSScreen.main
     else { return }
     relay.reset()
-    origin = NSWorkspace.shared.frontmostApplication
-    localEditor = NSApp.keyWindow?.firstResponder as? NSTextView
+    if board.name == .general {
+      origin = NSWorkspace.shared.frontmostApplication
+      localEditor = NSApp.keyWindow?.firstResponder as? NSTextView
+    }
     state.showNumbers = false
     state.enabled = model.recordClips && (model.pausedUntil ?? .distantPast) <= Date()
     state.history.prepareForDisplay(recording: state.enabled, lifetime: model.clipLifetime)
@@ -1060,8 +1107,13 @@ final class ClipboardController: NSObject, NSWindowDelegate {
     }
     guard let window else { return }
     window.setFrame(destination, display: true)
-    NSApp.activate(ignoringOtherApps: true)
-    window.makeKeyAndOrderFront(nil)
+    if board.name == .general {
+      NSApp.activate(ignoringOtherApps: true)
+      window.makeKeyAndOrderFront(nil)
+    } else {
+      // Private boards have no external paste target. Avoid taking focus.
+      window.orderFront(nil)
+    }
     state.focusToken += 1
     if model.motion && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
       let view = window.contentView
@@ -1085,9 +1137,11 @@ final class ClipboardController: NSObject, NSWindowDelegate {
   }
 
   func windowDidResignKey(_ notification: Notification) {
-    guard let window, window === notification.object as? NSWindow else { return }
+    guard let window, window === notification.object as? NSWindow,
+      let session = state.historySession else { return }
+    // Reopening can reuse this same window before the queued check runs.
     DispatchQueue.main.async { [weak self] in
-      guard let self, self.window?.isKeyWindow == false else { return }
+      guard let self, self.state.historySession == session, self.window?.isKeyWindow == false else { return }
       self.dismiss()
     }
   }
@@ -1121,7 +1175,7 @@ final class ClipboardController: NSObject, NSWindowDelegate {
 
   private func submit(_ selection: [ClipItem], to destination: Destination) {
     guard let items = currentItems(selection) else { return }
-    guard let transfer = ClipImageTransfer(items, model: model, board: board) else {
+    guard let transfer = ClipImageTransfer(items, model: model, history: state.history) else {
       state.feedback = "无法确认原图，请重新复制。"
       return
     }
@@ -1133,13 +1187,14 @@ final class ClipboardController: NSObject, NSWindowDelegate {
     // entire batch before replacing the pasteboard or adding its first item.
     let session = state.historySession
     let targetGroup: String? = if case .shelf = destination { model.groupName } else { nil }
+    let pending = targetGroup == nil ? transfer.pendingWrite : nil
     state.feedback = ClipState.checkingImages
     let task = Task { [weak self] in
-      let checked = try? await CommandImageSource.validate(transfer.images, rendered: nil)
+      let checked = try? await CommandImageSource.validate(transfer.images, rendered: nil, pendingWrite: pending)
       guard let self, !Task.isCancelled else { return }
       let live: [ClipItem]?
       if checked != nil, self.state.historySession == session, targetGroup == nil || targetGroup == self.model.groupName {
-        live = transfer.currentItems(in: self.state.history, lifetime: self.model.clipLifetime, writing: targetGroup == nil)
+        live = transfer.currentItems(in: self.state.history, lifetime: self.model.clipLifetime)
       } else { live = nil }
       guard !Task.isCancelled else { return }
       self.state.imageTransfer = nil
@@ -1152,15 +1207,15 @@ final class ClipboardController: NSObject, NSWindowDelegate {
         self.state.feedback = "当前分组已有这张图片的其他版本，请先切换分组。"
         return
       }
-      self.deliver(live, to: destination, checked: checked)
+      self.deliver(live, to: destination, checked: checked, pending: pending)
     }
     state.imageTransfer = (task, targetGroup)
   }
 
   private func deliver(_ items: [ClipItem], to destination: Destination,
-                       checked: [URL: CommandImageSource.Identity]) {
+                       checked: [URL: CommandImageSource.Identity], pending: ClipHistory.PendingWrite? = nil) {
     if case .clipboard(let plain, let copyOnly) = destination {
-      choose(items, plain: plain, copyOnly: copyOnly)
+      choose(items, plain: plain, copyOnly: copyOnly, pending: pending)
       return
     }
     guard model.canEditShelf else {
@@ -1190,11 +1245,16 @@ final class ClipboardController: NSObject, NSWindowDelegate {
     model.present()
   }
 
-  private func choose(_ items: [ClipItem], plain: Bool, copyOnly: Bool) {
+  private func choose(_ items: [ClipItem], plain: Bool, copyOnly: Bool, pending: ClipHistory.PendingWrite?) {
     guard isVisible, !items.isEmpty else { return }
     let recipient = origin
     let editor = localEditor
-    guard state.history.write(items, plain: plain) else {
+    switch state.history.write(items, plain: plain, pending: pending) {
+    case .copied: break
+    case .changed:
+      state.feedback = "剪贴板内容已变化，请重新选择。"
+      return
+    case .failed:
       state.feedback = "这些内容无法一起粘贴，按 ⌘↩ 可一起送到Islet。"
       return
     }

@@ -16,7 +16,10 @@ enum ReleaseUpdateTests {
     }
     check(release("v2.10.2"), .available("2.10.2", ReleaseUpdates.releases.appendingPathComponent("tag/v2.10.2")))
     check(release("v2.10.1"), .current)
-    check(release("v2.9.99"), .current)
+    check(release("v2.9.99"), .aheadOfRelease("2.9.99"))
+    check(release("v2.10.14"), .aheadOfRelease("2.10.14"), installed: "3.0.0")
+    check(release("3.0.0"), .current, installed: "3.0.0")
+    check(release("v2.10.14", draft: true), .unavailable, installed: "3.0.0")
     check(release("v2.10.2", draft: true), .unavailable)
     check(release("v2.10.2", prerelease: true), .unavailable)
     check(release("v2.10.2-beta"), .unavailable)

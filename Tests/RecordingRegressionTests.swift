@@ -72,6 +72,18 @@ func checkRecordingRegression() async throws {
   try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
   defer { try? FileManager.default.removeItem(at: folder) }
   let failed = NSError(domain: "RecordingFixture", code: 1)
+  let picker = RecordingWindowPicker()
+  do {
+    _ = try await picker.awaitSelection {
+      picker.contentSharingPickerStartDidFailWithError(failed)
+      picker.contentSharingPickerStartDidFailWithError(NSError(domain: "RecordingFixture", code: 2))
+    }
+    preconditionFailure("Synchronous picker failures must resume the waiting request")
+  } catch {
+    precondition((error as NSError).code == failed.code)
+  }
+  print("PASS · immediate and duplicate recording picker failures resolve only once")
+
   func waitFor(_ condition: () -> Bool, line: UInt = #line) async throws {
     let limit = ContinuousClock.now + .seconds(4)
     while !condition(), ContinuousClock.now < limit { try await Task.sleep(for: .milliseconds(5)) }
@@ -93,16 +105,17 @@ func checkRecordingRegression() async throws {
   let volume = Task {
     try await recorder.startFixture(model, stream: slow, timeout: .milliseconds(30)) {
       await withCheckedContinuation { resolved = $0 }
-    }
+    } == nil
   }
   try await waitFor { resolved != nil && recorder.phase == .idle }
   let interrupted = RecordingStreamStub()
   interrupted.rejectDetach = true
   let current = try await begin(interrupted)
   resolved?.resume(returning: folder.appendingPathComponent("late.mp4"))
-  let stale = try await volume.value
-  precondition(stale == nil && slow.start == nil && recorder.phase == .starting)
-  hung.start?(nil)
+  let discarded = try await volume.value
+  precondition(discarded && slow.start == nil && recorder.phase == .starting)
+  let lateStart = hung.start!
+  DispatchQueue.global(qos: .userInitiated).async { lateStart(nil) }
   recorder.recordingOutputDidStartRecording(aborted)
   recorder.recordingOutput(aborted, didFailWithError: failed)
   recorder.streamStopped(hung, error: failed)
@@ -136,8 +149,11 @@ func checkRecordingRegression() async throws {
   recorder.stop()
   checkCommand(.saving)
   print("PASS · pending recording commands preserve the search session and its feedback")
-  delayed?(failed)
-  retry.stop?(failed)
+  let retryStop = retry.stop!
+  DispatchQueue.global(qos: .userInitiated).async {
+    delayed?(failed)
+    retryStop(failed)
+  }
   try await waitFor { recorder.phase == .recording }
   precondition(model.error.contains("重试"))
   recorder.stop()
@@ -165,14 +181,26 @@ func checkRecordingRegression() async throws {
   try await waitFor { recorder.phase == .idle }
   precondition(!recorder.stopIndicatorEnabled && uncertain.stops == 2 && model.error.contains("保存超时"))
 
-  let denied = RecordingStreamStub()
-  denied.rejectDetach = true
-  _ = try await begin(denied, timeout: .milliseconds(50))
-  try await waitFor { recorder.phase == .recording }
-  recorder.stop()
-  denied.start?(failed)
-  try await waitFor { recorder.phase == .idle }
-  precondition(!recorder.stopIndicatorEnabled && denied.stops == 2 && model.error.contains("启动失败"))
+  // A stream may own its pending callbacks. Keeping the callbacks alive
+  // after the session ends must not retain the stream or its output.
+  weak var released: RecordingStreamStub?
+  let callbacks: [@Sendable (Error?) -> Void]
+  do {
+    let denied = RecordingStreamStub()
+    denied.rejectDetach = true
+    _ = try await begin(denied, timeout: .milliseconds(50))
+    try await waitFor { recorder.phase == .recording }
+    recorder.stop()
+    denied.start?(failed)
+    try await waitFor { recorder.phase == .idle }
+    precondition(!recorder.stopIndicatorEnabled && denied.stops == 2 && model.error.contains("启动失败"))
+
+    released = denied
+    callbacks = [denied.start!, denied.stop!]
+  }
+  try await waitFor { released == nil }
+  withExtendedLifetime(callbacks) {}
+  print("PASS · background capture completions and released recording streams")
 
   let blocked = RecordingStreamStub()
   blocked.rejectDetach = true

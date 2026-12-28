@@ -18,7 +18,7 @@ enum CaptureVision {
     init(_ run: @escaping @Sendable () -> Void) { self.run = run }
   }
 
-  private static let slots = DispatchSemaphore(value: 4)
+  private static let pending = Mutex((count: 0, searches: [BlockOperation]()))
   static let idleLimit: DispatchTimeInterval = .seconds(12)
   // Compiling the text model on a new build can take over 24 seconds.
   // Both cancellable interfaces keep the original request on its worker.
@@ -29,11 +29,41 @@ enum CaptureVision {
     return queue
   }()
 
-  private static func reserveOperation() throws -> BlockOperation {
-    guard slots.wait(timeout: .now()) == .success else { throw Busy() }
-    let operation = BlockOperation()
-    operation.completionBlock = { slots.signal() }
-    return operation
+  // A cancelled search can remain in Vision's model compiler. Submit only
+  // the first search to the shared workers and reserve one of the four
+  // admission slots for interactive reads, even while queries change.
+  private static func enqueue(_ operation: BlockOperation, priority: QualityOfService) throws {
+    operation.qualityOfService = priority
+    operation.completionBlock = {
+      let next = pending.withLock { state -> BlockOperation? in
+        state.count -= 1
+        guard priority == .utility else { return nil }
+        state.searches.removeFirst()
+        return state.searches.first
+      }
+      if let next { queue.addOperation(next) }
+    }
+    let ready = try pending.withLock { state in
+      guard state.count < 4 else { throw Busy() }
+      if priority == .utility {
+        guard state.searches.count < 3 else { throw Busy() }
+        state.searches.append(operation)
+      }
+      state.count += 1
+      return priority != .utility || state.searches.count == 1
+    }
+    if ready { queue.addOperation(operation) }
+  }
+
+  // Only searches still outside OperationQueue can return their slot now.
+  // Submitted work keeps its slot until the operation actually finishes.
+  private static func removeWaitingSearch(_ operation: BlockOperation) -> Bool {
+    pending.withLock { state in
+      guard let index = state.searches.firstIndex(of: operation), index > 0 else { return false }
+      state.searches.remove(at: index)
+      state.count -= 1
+      return true
+    }
   }
 
   typealias Read<Value> = @Sendable (VNRecognizeTextRequest, () throws -> Void) throws -> Value
@@ -76,6 +106,7 @@ enum CaptureVision {
     var firstDeadline: DispatchTime?
     var slow = false
     var finished = false
+    var cancelRequest: (@Sendable () -> Void)?
   }
 
   private static func perform<Value: Sendable>(
@@ -83,10 +114,7 @@ enum CaptureVision {
     onSlow: (@Sendable () -> Void)?, _ read: @escaping Read<Value>
   ) async throws -> (value: Value, slow: Bool) {
     try Task.checkCancellation()
-    let operation = try reserveOperation()
-    // A single operation owns this request. Only cancel() may run concurrently.
-    nonisolated(unsafe) let request = VNRecognizeTextRequest()
-    operation.qualityOfService = priority
+    let operation = BlockOperation()
     // Only the final, mask-checked value can be published. An expired or cancelled
     // stream discards a late return without waiting for perform() to unwind.
     let (results, reply) = AsyncThrowingStream<(Value, Bool), Error>.makeStream()
@@ -130,12 +158,20 @@ enum CaptureVision {
     timer.schedule(deadline: initial)
     timer.activate()
     defer {
-      timing.withLock { $0.finished = true }
+      timing.withLock {
+        $0.finished = true
+        $0.cancelRequest = nil
+      }
       timer.cancel()
     }
     let work = Work { [weak operation] in
       guard let operation, !operation.isCancelled else { return }
       do {
+        // Queued and rejected work needs no Vision request. Only cancel()
+        // may run concurrently with the worker that owns this request.
+        nonisolated(unsafe) let request = VNRecognizeTextRequest()
+        timing.withLock { $0.cancelRequest = { request.cancel() } }
+        guard !operation.isCancelled else { return }
         try advance(.start)
         let result = Result {
           try read(request) {
@@ -154,15 +190,19 @@ enum CaptureVision {
     }
     defer { withExtendedLifetime(work) {} }
     operation.addExecutionBlock { [weak work] in work?.run() }
-    queue.addOperation(operation)
+    try enqueue(operation, priority: priority)
     do {
       var iterator = results.makeAsyncIterator()
       guard let result = try await iterator.next() else { throw CancellationError() }
       try Task.checkCancellation()
       return result
     } catch {
-      operation.cancel()
-      DispatchQueue.global(qos: .userInitiated).async { request.cancel() }
+      if !removeWaitingSearch(operation) {
+        operation.cancel()
+        if let cancel = timing.withLock({ $0.cancelRequest }) {
+          DispatchQueue.global(qos: .userInitiated).async(execute: cancel)
+        }
+      }
       throw error
     }
   }

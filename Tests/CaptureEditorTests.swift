@@ -349,7 +349,9 @@ struct CaptureEditorTests {
       RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01))
     }
     guard let preview = canvas.longPreview else { preconditionFailure("Missing long preview") }
-    precondition(preview.representations.first!.pixelsHigh == 840)
+    let thumbnail = preview.cgImage(forProposedRect: nil, context: nil, hints: nil)!
+    precondition(thumbnail.width == 135 && thumbnail.height == 840)
+    precondition(canvas.longPixelSize?.width == w && canvas.longPixelSize?.height == h)
     var exported = false
     canvas.complete = { result in
       guard case .finish(let output, _) = result else { preconditionFailure() }
@@ -877,7 +879,7 @@ struct CaptureEditorTests {
     }
   }
 
-  @MainActor private static func checkMarkedLongBitmap() {
+  @MainActor private static func checkMarkedLongBitmap(sourceScale: CGFloat) {
     // Fractional zoom, a short last strip and translucent wide-gamut pixels.
     let w = 373, h = 4213
     let source = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
@@ -886,7 +888,8 @@ struct CaptureEditorTests {
       source.setFillColor(red: CGFloat(row % 251) / 250, green: 0.6, blue: 0.2, alpha: 0.73)
       source.fill(CGRect(x: 0, y: row, width: w, height: 1))
     }
-    let original = OriginalImage(cgImage: source.makeImage()!, size: CGSize(width: CGFloat(w)/2, height: CGFloat(h)/2))
+    let size = CGSize(width: CGFloat(w) / sourceScale, height: CGFloat(h) / sourceScale)
+    let original = OriginalImage(cgImage: source.makeImage()!, size: size)
     let inherited = CGRect(x: 0.1, y: 0.8, width: 0.1, height: 0.02)
     try! CaptureRedactions.restore([inherited]).attach(to: original)
     let bounds = CGRect(x: 0, y: 0, width: 720, height: 650)
@@ -898,6 +901,7 @@ struct CaptureEditorTests {
     canvas.copyBoard = board
     panel.contentView = canvas
     canvas.installLong(original)
+    precondition(canvas.longPixelSize?.width == w && canvas.longPixelSize?.height == h)
     precondition(canvas.ocrSelection()?.prepare == nil)
     func drag(_ start: CGPoint, _ end: CGPoint) {
       for type in [NSEvent.EventType.leftMouseDown, .leftMouseDragged, .leftMouseUp] {
@@ -949,6 +953,7 @@ struct CaptureEditorTests {
     let sourceDraws = original.draws
     precondition(sourceDraws > 0, "Export must draw the full-size source")
     let job = canvas.ocrSelection()!
+    precondition(job.pixels.width == w && job.pixels.height == h && job.prepare != nil)
     precondition(job.redactions.savedBoxes.count == 5 && job.redactions.overlaps(inherited))
     precondition(job.redactions.savedBoxes == CaptureRedactions.of(exported).savedBoxes)
     let generation = board.changeCount
@@ -991,7 +996,14 @@ struct CaptureEditorTests {
       precondition(layer.height < h)
       while canvas.blurPreviews.count < 2 && Date() < ready { try! await Task.sleep(for: .milliseconds(5)) }
       let previews = canvas.blurPreviews
-      precondition(previews.count == 2 && previews.values.allSatisfy { $0.representations[0].pixelsHigh < h })
+      let thumbnail = canvas.longPreview!.cgImage(forProposedRect: nil, context: nil, hints: nil)!
+      let height = Int(470 * panel.backingScaleFactor)
+      let width = Int(ceil(CGFloat(w * height) / CGFloat(h)))
+      precondition(thumbnail.width == width && thumbnail.height == height)
+      precondition(previews.count == 2 && previews.values.allSatisfy {
+        let pixels = $0.cgImage(forProposedRect: nil, context: nil, hints: nil)!
+        return pixels.width == width && pixels.height == height
+      })
       canvas.cacheDisplay(in: bounds, to: display)
       precondition(original.draws == sourceDraws, "Screen erasers and mosaics must use the same reduced preview")
       precondition(previews.allSatisfy { canvas.blurPreviews[$0.key] === $0.value })
@@ -1035,7 +1047,7 @@ struct CaptureEditorTests {
       print("PASS · long translation previews reuse a display layer, keep paint order and preserve full OCR and export pixels")
       let current = canvas.ocrSelection()!.prepare!
       canvas.clearSelection()
-      precondition(canvas.blurPreviews.isEmpty && canvas.translationPreview == nil)
+      precondition(canvas.blurPreviews.isEmpty && canvas.translationPreview == nil && canvas.longPixelSize == nil)
       let stale = try? await current()
       precondition(stale == nil, "A stale long capture must not reach recognition")
 
@@ -1108,7 +1120,7 @@ struct CaptureEditorTests {
       drag(CGPoint(x: 350, y: 310), CGPoint(x: 370, y: 340))
       let imported = canvas.ocrSelection()!
       precondition(imported.prepare == nil && imported.redactions.overlaps(inherited))
-      precondition(canvas.longPreview == nil && board.changeCount == generation)
+      precondition(canvas.longPreview == nil && canvas.longPixelSize == nil && board.changeCount == generation)
       print("PASS · long screenshot history and pins preserve preview, pixelated OCR and export exclusions")
       finished = true
     }
@@ -1131,7 +1143,8 @@ struct CaptureEditorTests {
     }
     checkRedactions()
     checkLongOCR()
-    checkMarkedLongBitmap()
+    // Exercise both source densities regardless of the connected display.
+    for scale: CGFloat in [1, 2] { checkMarkedLongBitmap(sourceScale: scale) }
     for separator in ["\n", "\r", "\r\n", "\u{b}", "\u{c}", "\u{85}", "\u{2028}", "\u{2029}"] {
       let prefix = "🌊" + separator + "中文" + separator
       let pasted = prefix + "超长👩‍💻"

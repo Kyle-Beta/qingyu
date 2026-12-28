@@ -16,6 +16,21 @@ enum InstalledUpdate {
     "Contents/MacOS/DropIsland", "Contents/Resources/island-run", "Contents/Resources/island-ai-hook",
   ]
 
+  // A short, local label for builds that share a bundle version. It is never
+  // sent to GitHub or used for validating an update or choosing its target.
+  static func runningBuildID() async -> String? {
+    var code: SecCode?
+    var binary: SecStaticCode?
+    var info: CFDictionary?
+    guard SecCodeCopySelf([], &code) == errSecSuccess, let code,
+      SecCodeCopyStaticCode(code, [], &binary) == errSecSuccess, let binary,
+      SecCodeCopySigningInformation(binary, [], &info) == errSecSuccess,
+      let values = info as? [String: Any],
+      let hash = values[kSecCodeInfoUnique as String] as? Data, hash.count >= 6
+    else { return nil }
+    return hash.prefix(6).map { String(format: "%02x", $0) }.joined()
+  }
+
   struct Failure: LocalizedError {
     let message: String
     init(_ message: String) { self.message = message }

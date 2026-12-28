@@ -196,6 +196,16 @@ func checkMemorySampling() async throws {
   let workspace = NotificationCenter(), screen = NotificationCenter()
   let session = MemorySessionMonitor(workspace: workspace, screen: screen)
   let (lock, unlock) = MemorySessionMonitor.lockEvents
+  let late = MemorySessionMonitor(workspace: workspace, screen: screen, initialSession: { (true, false) })
+  let switched = MemorySessionMonitor(workspace: workspace, screen: screen, initialSession: { (true, true) })
+  precondition(!late.active && !switched.active && session.active)
+  workspace.post(name: NSWorkspace.screensDidWakeNotification, object: nil)
+  precondition(!late.active)
+  screen.post(name: unlock, object: nil)
+  precondition(late.active && !switched.active)
+  workspace.post(name: NSWorkspace.sessionDidBecomeActiveNotification, object: nil)
+  precondition(late.active && switched.active && session.active)
+  print("PASS · launch while locked waits for both unlock and the active user session")
   for event in [lock, NSWorkspace.sessionDidResignActiveNotification, NSWorkspace.willSleepNotification,
                 NSWorkspace.screensDidSleepNotification, NSWorkspace.didWakeNotification, unlock,
                 NSWorkspace.sessionDidBecomeActiveNotification, NSWorkspace.didWakeNotification] {

@@ -3,6 +3,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 source Build/signing.sh
+source Build/running.sh
 migration=no
 case "${1:-}" in
   --migrate-adhoc) migration=yes ;;
@@ -31,16 +32,6 @@ island_build_number() {
     return 1
   fi
   printf '%s\n' "$number"
-}
-
-island_check_idle() {
-  # Fail closed if process enumeration is unavailable.
-  local processes
-  processes="$(/bin/ps -ax -o comm=)"
-  if grep -Fxq -e "$target/Contents/MacOS/DropIsland" -e "$old_brand/Contents/MacOS/DropIsland" -e "$legacy/Contents/MacOS/DropIsland" <<< "$processes"; then
-    echo "请先保存草稿并退出轻屿。已安装版本保持不变。" >&2
-    exit 1
-  fi
 }
 
 [[ ! "$source_app" -ef "$previous" ]] || { echo "请在独立的项目目录中构建。" >&2; exit 1; }
@@ -73,8 +64,8 @@ trap island_cleanup_stage EXIT
 ditto "$source_app" "$stage/$name"
 island_verify_continuity "$source_app" "$stage/$name"
 [[ "$(island_build_number "$stage/$name")" == "$new_version" ]] || exit 1
+island_check_idle
 if [[ -d "$previous" ]]; then
-  island_check_idle
   mv "$previous" "$stage/previous"
 fi
 mv "$stage/$name" "$target"
@@ -84,7 +75,7 @@ if ! island_verify_continuity "$source_app" "$target"; then
 fi
 island_running() {
   local processes
-  processes="$(/bin/ps -ax -o comm=)" || return 2
+  processes="$(/bin/ps -U "$UID" -xww -o comm=)" || return 2
   grep -Fxq "$target/Contents/MacOS/DropIsland" <<< "$processes"
 }
 

@@ -109,7 +109,7 @@ struct SlidingPicker<Value: Hashable>: View {
       .onKeyPress(.leftArrow) { step(-1, from: index) }
       .onKeyPress(.rightArrow) { step(1, from: index) }
       .accessibilityRepresentation {
-        Picker(title, selection: Binding(get: { selection }, set: select)) {
+        Picker(title, selection: Binding(get: { selection }, set: { select($0) })) {
           ForEach(options, id: \.self) { value in Text(label(value)).tag(value) }
         }.pickerStyle(.segmented)
       }

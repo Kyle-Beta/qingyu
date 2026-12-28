@@ -159,7 +159,9 @@ final class Model: NSObject, ObservableObject, NSSharingServiceDelegate {
   @Published var lastBackup: Date?
   var backupNow: () -> Bool = { false }
   @Published var backupClips = !UserDefaults.standard.bool(forKey: "disableClipboardBackup") {
-    didSet { UserDefaults.standard.set(!backupClips, forKey: "disableClipboardBackup") }
+    // @Published calls the synchronous erase subscriber before didSet. Record
+    // the user's choice before that subscriber can block on an old reader.
+    willSet { UserDefaults.standard.set(!newValue, forKey: "disableClipboardBackup") }
   }
   @Published var clipBackupError = ""
   @Published var clipLifetime = UserDefaults.standard.integer(forKey: "clipLifetime") {

@@ -153,7 +153,7 @@ enum Worker {
   static func process(
     _ action: Action, urls: [URL], text: String, limit: Int, root: URL,
     settings: ArchiveSettings = ArchiveSettings(),
-    progress: @escaping (Double) -> Void
+    progress: @escaping @Sendable (Double) -> Void
   ) async throws -> Outcome {
     let manager = FileManager.default
     if action == .zip { return try await settings.pack(urls, root: root, progress: progress) }

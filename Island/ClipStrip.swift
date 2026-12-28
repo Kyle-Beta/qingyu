@@ -14,6 +14,21 @@ extension ClipKind {
 }
 
 struct ClipStrip: View {
+  static func highlight(_ title: String, matching term: String) -> AttributedString {
+    var output = AttributedString()
+    let highlight = ButtonTheme.current.color.opacity(0.22)
+    var value = title[...]
+    while let range = value.localizedStandardRange(of: term), !range.isEmpty {
+      output += AttributedString(value[..<range.lowerBound])
+      var marked = AttributedString(value[range])
+      marked[AttributeScopes.SwiftUIAttributes.BackgroundColorAttribute.self] = highlight
+      output += marked
+      value = value[range.upperBound...]
+    }
+    output += AttributedString(value)
+    return output
+  }
+
   @ObservedObject var state: ClipState
   let session: UUID
   @AppStorage("commands.smart") private var smart = true
@@ -704,17 +719,7 @@ private struct ClipCard: View {
   private func highlighted(_ title: String) -> Text {
     let term = state.searchTerm
     guard !term.isEmpty else { return Text(title) }
-    var output = AttributedString()
-    var value = title
-    while let range = value.localizedStandardRange(of: term), !range.isEmpty {
-      output += AttributedString(value[..<range.lowerBound])
-      var marked = AttributedString(value[range])
-      marked.backgroundColor = ButtonTheme.current.color.opacity(0.22)
-      output += marked
-      value = String(value[range.upperBound...])
-    }
-    output += AttributedString(value)
-    return Text(output)
+    return Text(ClipStrip.highlight(title, matching: term))
   }
 
   private func card(image: NSImage?, showSuggestion: Bool) -> some View {

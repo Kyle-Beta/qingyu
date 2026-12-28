@@ -582,6 +582,9 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
     needsDisplay = true
   }
   private var longCapture = false
+  // A CGImage-backed NSImage can report representation dimensions at the
+  // current screen scale. Record the backing dimensions once per replay.
+  private(set) var longPixelSize: (width: Int, height: Int)?
   private(set) var longPreview: NSImage?
   private struct TranslationLayer {
     let image: CGImage
@@ -637,6 +640,7 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
     longCapture = false
     previewTask?.cancel()
     previewTask = nil
+    longPixelSize = nil
     longPreview = nil
     blurTasks.values.forEach { $0.cancel() }
     blurTasks.removeAll()
@@ -670,13 +674,14 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
   // into the layer can block the main thread on color conversion and scaling.
   // Inspection, OCR, redactions and export always use the original replayImage.
   private func preparePreview(_ image: NSImage, size: CGSize) {
-    guard Self.longRasters.contains(image), size.width.isFinite, size.height.isFinite else { return }
+    guard Self.longRasters.contains(image), image.representations.count == 1,
+      size.width.isFinite, size.height.isFinite,
+      let source = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return }
+    longPixelSize = (source.width, source.height)
     let scale = window?.backingScaleFactor ?? 2
     let width = Int(ceil(size.width * scale))
     let height = Int(ceil(size.height * scale))
-    guard width > 0, height > 0,
-      let source = image.cgImage(forProposedRect: nil, context: nil, hints: nil),
-      source.height >= height * 2, source.colorSpace?.model == .rgb else { return }
+    guard width > 0, height > 0, source.height >= height * 2, source.colorSpace?.model == .rgb else { return }
     previewTask = Task { [weak self, weak image] in
       let preview = await Self.scaledPreview(source, width: width, height: height)
       guard !Task.isCancelled, let self, let image, self.replayImage === image else { return }
@@ -821,8 +826,8 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
     // for arbitrary imports, live screen crops and cursor overlays.
     guard !marks.isEmpty, draft == nil, editingIndex == nil,
       let image = replayImage, Self.longRasters.contains(image), image.representations.count == 1,
-      let pixels = image.cgImage(forProposedRect: nil, context: nil, hints: nil),
-      pixels.width == image.representations[0].pixelsWide, pixels.height == image.representations[0].pixelsHigh
+      let longPixelSize, let pixels = image.cgImage(forProposedRect: nil, context: nil, hints: nil),
+      pixels.width == longPixelSize.width, pixels.height == longPixelSize.height
     else {
       guard let crop = renderedSelection(),
         let pixels = crop.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return nil }
@@ -1573,8 +1578,8 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
     }
     if !editingPin {
       var dimensions = "\(Int(selection.width)) × \(Int(selection.height)) pt"
-      if longCapture, let rep = replayImage?.representations.first {
-        dimensions = "\(rep.pixelsWide) × \(rep.pixelsHigh) px"
+      if longCapture, let longPixelSize {
+        dimensions = "\(longPixelSize.width) × \(longPixelSize.height) px"
       }
       let label = NSAttributedString(
         string: dimensions,
@@ -1857,9 +1862,13 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
     guard !region.isEmpty, !rejectBlocked(region) else { return nil }
     if let replayImage, marks.isEmpty { return replayImage }
     let scale = window?.backingScaleFactor ?? 1
-    let rep = replayImage?.representations.max { $0.pixelsWide < $1.pixelsWide }
-    let width = max(1, (rep?.pixelsWide ?? 0) > 0 ? rep!.pixelsWide : Int(region.width * scale))
-    let height = max(1, (rep?.pixelsHigh ?? 0) > 0 ? rep!.pixelsHigh : Int(region.height * scale))
+    let reps = replayImage?.representations ?? []
+    let rep = reps.max { $0.pixelsWide < $1.pixelsWide }
+    let raster = reps.count == 1 ? longPixelSize : nil
+    let pixelWidth = raster?.width ?? rep?.pixelsWide ?? 0
+    let pixelHeight = raster?.height ?? rep?.pixelsHigh ?? 0
+    let width = max(1, pixelWidth > 0 ? pixelWidth : Int(region.width * scale))
+    let height = max(1, pixelHeight > 0 ? pixelHeight : Int(region.height * scale))
     guard
       let bitmap = NSBitmapImageRep(
         bitmapDataPlanes: nil, pixelsWide: width,

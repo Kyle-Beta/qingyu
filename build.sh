@@ -2,6 +2,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 source Build/signing.sh
+source Build/running.sh
 identity="$(island_identity)"
 app="轻屿.app"
 mkdir -p .build
@@ -24,7 +25,10 @@ if [[ ! -e "$baseline" && ! -L "$baseline" ]]; then baseline="$HOME/Applications
 if [[ ! -e "$baseline" && ! -L "$baseline" ]]; then baseline="$HOME/Applications/万能拖拽岛.app"; fi
 island_verify_update "$baseline" "$candidate" yes
 island_verify_update "$app" "$candidate" yes
-if [[ -d "$app" ]]; then mv "$app" "$work/previous"; fi
+if [[ -d "$app" ]]; then
+  island_check_idle "$PWD/$app"
+  mv "$app" "$work/previous"
+fi
 if ! mv "$candidate" "$app"; then
   if [[ -d "$work/previous" ]]; then
     trap - EXIT

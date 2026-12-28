@@ -1225,7 +1225,8 @@ final class Desktop: NSObject, NSApplicationDelegate {
       if let issue = updateBlocker {
         updateFailure = issue
       } else if !clips.flushBackup() {
-        updateFailure = "剪贴板历史未能保存，已取消更新。"
+        updateFailure = model.clipBackupError == ClipBackup.eraseFailure
+          ? "剪贴板备份未能删除，已取消更新。" : "剪贴板历史未能保存，已取消更新。"
       } else if !recovery.stop(keepObserving: true) {
         updateFailure = "暂存未能保存，已取消更新。原版本仍在运行。"
       } else {
@@ -1249,8 +1250,10 @@ final class Desktop: NSObject, NSApplicationDelegate {
     guard !model.renaming else { return .terminateCancel }
     while !clips.flushBackup() {
       let alert = NSAlert()
-      alert.messageText = "剪贴板历史未能保存"
-      alert.informativeText = model.clipBackupError + " 继续退出会丢失本次未保存的历史。"
+      let deleting = model.clipBackupError == ClipBackup.eraseFailure
+      alert.messageText = deleting ? "剪贴板备份未能删除" : "剪贴板历史未能保存"
+      alert.informativeText = model.clipBackupError + (deleting
+        ? " 下次启动时会重试删除。" : " 继续退出会丢失本次未保存的历史。")
       alert.addButton(withTitle: "取消退出").keyEquivalent = "\u{1b}"
       alert.addButton(withTitle: "重试")
       alert.addButton(withTitle: "仍然退出").hasDestructiveAction = true

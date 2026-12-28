@@ -39,7 +39,7 @@ enum ReleaseUpdates {
   }
 
   enum Result: Equatable {
-    case current, available(String, URL), incompatible, rateLimited, unavailable
+    case current, aheadOfRelease(String), available(String, URL), incompatible, rateLimited, unavailable
   }
 
   static func compare(_ data: Data, installed: String, architecture: String) -> Result {
@@ -47,7 +47,8 @@ enum ReleaseUpdates {
       !release.draft, !release.prerelease,
       let local = Version(installed), let remote = Version(release.tag_name)
     else { return .unavailable }
-    guard remote > local else { return .current }
+    if remote < local { return .aheadOfRelease(remote.label) }
+    if remote == local { return .current }
     guard release.assets.contains(where: {
       $0.state == "uploaded" && $0.name == "qingyu-\(remote.label)-macOS-\(architecture).zip"
     }) else { return .incompatible }

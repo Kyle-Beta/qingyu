@@ -46,13 +46,11 @@ final class Pomodoro: ObservableObject {
       deadline = now.addingTimeInterval(Double(seconds))
       state = .running
       let clock = Timer(timeInterval: 1, repeats: true) { [weak self] timer in
-        MainActor.assumeIsolated {
-          guard let self else {
-            timer.invalidate()
-            return
-          }
-          self.tick(Date())
+        guard let self else {
+          timer.invalidate()
+          return
         }
+        MainActor.assumeIsolated { self.tick(Date()) }
       }
       timer = clock
       RunLoop.main.add(clock, forMode: .common)

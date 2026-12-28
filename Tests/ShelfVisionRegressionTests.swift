@@ -45,6 +45,57 @@ func checkShelfVision(in scratch: URL) async throws {
     case .seconds(let first) = defaults.firstLimit, first == 45 else {
     preconditionFailure("Unexpected shelf OCR budget")
   }
+  // A cancelled search may still be compiling a model on its worker. Further
+  // keystrokes must not consume both workers or all four admission slots.
+  let compiling = ShelfDetector()
+  let search = Task {
+    try await CaptureVision.run(priority: .utility) { _, begin in
+      try begin()
+      return compiling.read([hidden])
+    }
+  }
+  try await wait { compiling.starts == 1 }
+  search.cancel()
+  do {
+    _ = try await search.value
+    preconditionFailure("Cancelled search published a result")
+  } catch is CancellationError {}
+  weak var queuedMasks: CaptureRedactions?
+  for _ in 0..<3 {
+    do {
+      let pending = try CaptureRedactions.restore([hidden.box])
+      queuedMasks = pending
+      _ = try await CaptureVision.run(priority: .utility, timeout: .milliseconds(80)) { _, _ in
+        pending.isEmpty
+      }
+      preconditionFailure("Overlapping searches took the foreground worker")
+    } catch is CaptureVision.Timeout {}
+    precondition(queuedMasks == nil, "Expired search retained its captured input")
+  }
+  try await withThrowingTaskGroup(of: Bool.self) { group in
+    for _ in 0..<3 {
+      group.addTask {
+        do {
+          return try await CaptureVision.run(priority: .utility, timeout: .seconds(5)) { _, _ in
+            preconditionFailure("Cancelled search reached Vision")
+          }
+        } catch is CaptureVision.Busy { return true }
+        catch is CancellationError { return false }
+      }
+    }
+    guard try await group.next() == true else { preconditionFailure("No reserved OCR slot") }
+    capture.recognitionOptions = .init(timeout: .seconds(2)) { _ in [hidden, visible] }
+    capture.receive(url, model: model)
+    try await wait { !capture.reading }
+    precondition(capture.text == "visible" && !compiling.returned)
+    group.cancelAll()
+    for try await busy in group { precondition(!busy) }
+  }
+  compiling.release()
+  let resumed = try await CaptureVision.run(priority: .utility) { _, _ in compiling.returned }
+  precondition(resumed)
+  print("PASS · cancelled and queued searches reserve foreground OCR capacity and recover after release")
+
   // An already expired segment must report a timeout even when the detector
   // throws before the timer runs. Preserve ordinary errors inside the budget.
   for expired in [true, false] {

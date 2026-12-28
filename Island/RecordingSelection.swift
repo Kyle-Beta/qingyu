@@ -1,11 +1,14 @@
 import AppKit
 import ScreenCaptureKit
 
-@MainActor
 final class RecordingWindowPicker: NSObject, SCContentSharingPickerObserver {
-  private var pending: CheckedContinuation<SCContentFilter?, Error>?
+  // Keep the picker-issued filter intact. Callbacks may arrive on any queue,
+  // so publish the first result under lock and resume with a signal only.
+  private let lock = NSLock()
+  private var pending: CheckedContinuation<Void, Never>?
+  private var selection: Result<SCContentFilter?, Error>?
 
-  func select() async throws -> SCContentFilter? {
+  @MainActor func select() async throws -> SCContentFilter? {
     let picker = SCContentSharingPicker.shared
     let previous = picker.defaultConfiguration
     var options = SCContentSharingPickerConfiguration()
@@ -13,38 +16,53 @@ final class RecordingWindowPicker: NSObject, SCContentSharingPickerObserver {
     options.allowsChangingSelectedContent = false
     if let id = Bundle.main.bundleIdentifier { options.excludedBundleIDs = [id] }
     picker.defaultConfiguration = options
-    picker.add(self)
-    picker.isActive = true
     defer {
       picker.remove(self)
       picker.isActive = false
       picker.defaultConfiguration = previous
     }
-    return try await withCheckedThrowingContinuation {
-      pending = $0
+    return try await awaitSelection {
+      picker.add(self)
+      picker.isActive = true
       picker.present(using: .window)
     }
   }
 
+  // Register the continuation before activation can report a startup error.
+  @MainActor func awaitSelection(_ present: () -> Void) async throws -> SCContentFilter? {
+    await withCheckedContinuation { continuation in
+      lock.withLock { pending = continuation }
+      present()
+    }
+    return try lock.withLock {
+      defer { selection = nil }
+      return try selection?.get()
+    }
+  }
+
   private func resolve(_ result: Result<SCContentFilter?, Error>) {
-    let continuation = pending
-    pending = nil
-    continuation?.resume(with: result)
+    let continuation = lock.withLock { () -> CheckedContinuation<Void, Never>? in
+      guard let pending else { return nil }
+      self.pending = nil
+      selection = result
+      return pending
+    }
+    continuation?.resume()
   }
 
-  nonisolated func contentSharingPicker(_ picker: SCContentSharingPicker, didCancelFor stream: SCStream?) {
+  func contentSharingPicker(_ picker: SCContentSharingPicker, didCancelFor stream: SCStream?) {
     guard stream == nil else { return }
-    Task { @MainActor in resolve(.success(nil)) }
+    resolve(.success(nil))
   }
 
-  nonisolated func contentSharingPicker(_ picker: SCContentSharingPicker,
+  func contentSharingPicker(_ picker: SCContentSharingPicker,
     didUpdateWith filter: SCContentFilter, for stream: SCStream?) {
     guard stream == nil else { return }
-    Task { @MainActor in resolve(.success(filter)) }
+    resolve(.success(filter))
   }
 
-  nonisolated func contentSharingPickerStartDidFailWithError(_ error: Error) {
-    Task { @MainActor in resolve(.failure(error)) }
+  func contentSharingPickerStartDidFailWithError(_ error: Error) {
+    resolve(.failure(error))
   }
 }
 
