@@ -325,12 +325,31 @@ final class Model: NSObject, ObservableObject, NSSharingServiceDelegate {
   // Ordered-out panels can keep their SwiftUI rows mounted. A nil request
   // suspends new reads, and each reopen invalidates results from older rows.
   @Published private(set) var previewRequest: UUID?
+  // A newly opened panel may receive AppKit's default keyboard focus even
+  // when it was opened by the pointer. Show the native focus ring only
+  // after an explicit keyboard navigation event, not on initial presentation.
+  @Published private(set) var shelfKeyboardNavigation = false
+  func noteShelfInteraction(_ type: NSEvent.EventType, keyCode: UInt16 = 0,
+                            modifiers: NSEvent.ModifierFlags = [], editingText: Bool = false) {
+    guard previewRequest != nil else { return }
+    switch type {
+    case .leftMouseDown, .rightMouseDown, .otherMouseDown:
+      if shelfKeyboardNavigation { shelfKeyboardNavigation = false }
+    case .keyDown:
+      let flags = modifiers.intersection([.command, .option, .control, .shift])
+      let tab = keyCode == 48 && (flags.isEmpty || flags == .shift)
+      let arrow = (123...126).contains(keyCode) && flags.isEmpty && !editingText
+      if (tab || arrow) && !shelfKeyboardNavigation { shelfKeyboardNavigation = true }
+    default: break
+    }
+  }
   private var shelfRowsVisible: Bool {
     previewRequest != nil && !showingLive && !editing && !busy && outcome == nil && archiveScreen == nil
   }
 
   func setShelfPanelVisible(_ visible: Bool) {
     guard visible != (previewRequest != nil) else { return }
+    if shelfKeyboardNavigation { shelfKeyboardNavigation = false }
     previewRequest = visible ? UUID() : nil
   }
 

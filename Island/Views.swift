@@ -46,7 +46,8 @@ private struct PanelPages: View {
   var body: some View {
     SlidingPicker(title: "面板视图", first: model.busy ? "进度" : "暂存",
                   second: live.attention == nil ? "实时" : "待处理",
-                  isSecond: model.showingLive, duration: model.profile.pageDuration) { next in
+                  isSecond: model.showingLive, duration: model.profile.pageDuration,
+                  showsFocusEffect: model.shelfKeyboardNavigation) { next in
       model.closePreview()
       model.showingLive = next
     }

@@ -63,6 +63,7 @@ struct SlidingPicker<Value: Hashable>: View {
   let selection: Value
   let duration: TimeInterval
   var segmentWidth: CGFloat? = nil
+  var showsFocusEffect = true
   let onSelect: (Value) -> Void
 
   @Environment(\.controlSize) private var size
@@ -106,6 +107,7 @@ struct SlidingPicker<Value: Hashable>: View {
       }
       .frame(width: width, height: height)
       .focusable(true, interactions: .activate)
+      .focusEffectDisabled(!showsFocusEffect)
       .onKeyPress(.leftArrow) { step(-1, from: index) }
       .onKeyPress(.rightArrow) { step(1, from: index) }
       .accessibilityRepresentation {
@@ -150,8 +152,8 @@ struct SlidingPicker<Value: Hashable>: View {
 
 extension SlidingPicker where Value == Bool {
   init(title: String, first: String, second: String, isSecond: Bool, duration: TimeInterval,
-       segmentWidth: CGFloat? = nil, onSelect: @escaping (Bool) -> Void) {
+       segmentWidth: CGFloat? = nil, showsFocusEffect: Bool = true, onSelect: @escaping (Bool) -> Void) {
     self.init(title: title, options: [false, true], label: { $0 ? second : first },
-              selection: isSecond, duration: duration, segmentWidth: segmentWidth, onSelect: onSelect)
+              selection: isSecond, duration: duration, segmentWidth: segmentWidth, showsFocusEffect: showsFocusEffect, onSelect: onSelect)
   }
 }

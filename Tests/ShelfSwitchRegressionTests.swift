@@ -7,6 +7,26 @@ func checkShelfSwitch(in root: URL) async throws {
   let model = Model()
   let original = model.profile
   defer { model.profile = original }
+  model.setShelfPanelVisible(true)
+  precondition(!model.shelfKeyboardNavigation)
+  model.noteShelfInteraction(.leftMouseDown)
+  precondition(!model.shelfKeyboardNavigation)
+  model.noteShelfInteraction(.keyDown, keyCode: 48)
+  precondition(model.shelfKeyboardNavigation)
+  model.noteShelfInteraction(.leftMouseDown)
+  precondition(!model.shelfKeyboardNavigation)
+  model.noteShelfInteraction(.keyDown, keyCode: 123, editingText: true)
+  precondition(!model.shelfKeyboardNavigation)
+  model.noteShelfInteraction(.keyDown, keyCode: 124)
+  precondition(model.shelfKeyboardNavigation)
+  model.setShelfPanelVisible(false)
+  model.setShelfPanelVisible(true)
+  precondition(!model.shelfKeyboardNavigation)
+  model.noteShelfInteraction(.keyDown, keyCode: 48, modifiers: .shift)
+  precondition(model.shelfKeyboardNavigation)
+  model.setShelfPanelVisible(false)
+  precondition(!model.shelfKeyboardNavigation)
+  print("PASS · no default header focus ring on open/reopen; explicit Tab and arrows restore native focus indicator")
   model.profile.adaptive = true
   model.profile.grid = false
   let dir = root.appendingPathComponent("shelf-switch", isDirectory: true)
