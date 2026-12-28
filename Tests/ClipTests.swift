@@ -1096,6 +1096,75 @@ struct ClipTests {
     precondition(board.data(forType: .html) == nil && board.data(forType: .rtf) == nil)
     text(sample)
     precondition(history.items.map(\.id) == [first.id, second.id])
+    // Link and filesystem classification must agree with the suggestion and
+    // backup reconstruction; never rewrite the copied bytes or launch a URL.
+    do {
+      let audit = NSPasteboard.withUniqueName()
+      defer { audit.releaseGlobally() }
+      let watcher = ClipHistory(board: audit)
+      let path = "/Users/Example/Documents/报告 final.pdf"
+      let uri = URL(fileURLWithPath: path).absoluteString
+      let cases: [(String, NSPasteboard.PasteboardType, ClipKind, String?)] = [
+        ("https://example.org/a?x=1#b", .string, .link, "网址"),
+        ("https://example.org/中文\n", .string, .link, "网址"),
+        ("www.example.org/a", .string, .link, "网址"),
+        ("example.com", .string, .link, "网址"),
+        ("http://localhost:8080/api", .string, .link, "网址"),
+        ("ftp://example.org/a", .string, .link, "网址"),
+        ("mailto:user@example.org", .string, .link, "邮箱"),
+        ("https://", .string, .text, nil),
+        ("https://example.org/a 这是说明", .string, .text, nil),
+        ("https://example.org/a\nhttps://example.org/b", .string, .text, nil),
+        ("https://example.org/%zz", .string, .text, nil),
+        ("https://user:secret@example.org/", .string, .text, nil),
+        ("https://example.org:65536", .string, .text, nil),
+        ("https://example..org", .string, .text, nil),
+        ("https://-example.org", .string, .text, nil),
+        ("https://.", .string, .text, nil),
+        ("http://999.999.999.999", .string, .text, nil),
+        ("http://[::1]:8080/a", .string, .link, "网址"),
+        ("https://例子.中国/路径", .string, .link, "网址"),
+        ("report.pdf", .string, .text, nil),
+        ("Islet.app", .string, .text, nil),
+        ("/api/v1/users", .string, .text, nil),
+        ("/abc/gi", .string, .text, nil),
+        ("/usr/bin/grep foo", .string, .text, nil),
+        ("/nonexistent/never/a.txt", .string, .text, nil),
+        (path, .string, .text, "文件路径"),
+        ("\"" + path + "\"", .string, .text, "文件路径"),
+        ("~/Documents", .string, .text, "文件路径"),
+        (uri, .string, .text, "文件路径"),
+        (uri, .URL, .text, "文件路径"),
+        ("file://remote.example.org/Users/a", .string, .text, nil),
+        ("file:///tmp/bad%2Fpath", .string, .text, nil),
+        ("\u{200B}https://example.org", .string, .link, nil),
+        ("htt\tps://example.org", .string, .link, nil),
+      ]
+      for (value, type, kind, category) in cases {
+        let item = NSPasteboardItem()
+        precondition(item.setString(value, forType: type))
+        audit.clearContents()
+        precondition(audit.writeObjects([item]))
+        watcher.poll()
+        let card = watcher.items[0]
+        precondition(card.kind == kind && card.suggestion?.category == category, "classification: \(value)")
+        let restored = ClipRecord(card).item(at: ClipPosition(card))
+        precondition(restored.kind == kind && restored.suggestion == card.suggestion && restored.payload == card.payload)
+        guard case .text(let original, let explicit, _) = restored.payload else { preconditionFailure() }
+        precondition((explicit ?? original).utf8.elementsEqual(value.utf8))
+      }
+      precondition(ClipSuggestion.classify("\"" + path + "\"") == .path(path))
+      precondition(ClipSuggestion.classify(uri) == .path(path))
+      // A prior release may have stored an invalid URL as a link, or bare
+      // domains as text. Recompute the category without changing the payload.
+      let legacy = ClipItem(kind: .link, title: "https://", detail: "链接", searchable: "https://",
+        payload: .text("https://", url: nil, formats: [:]), byteCount: 8)
+      precondition(ClipRecord(legacy).item().kind == .text)
+      let domain = ClipItem(kind: .text, title: "example.com", detail: "", searchable: "example.com",
+        payload: .text("example.com", url: nil, formats: [:]), byteCount: 11)
+      precondition(ClipRecord(domain).item().kind == .link)
+      print("PASS · 34 link/path cases, history reconstruction and exact original bytes")
+    }
     let website = "https://example.org"
     text(website)
     let websiteID = history.items[0].id

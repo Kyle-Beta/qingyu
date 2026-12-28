@@ -665,7 +665,7 @@ private struct ClipCard: View {
     }
     if case .text = item.payload, CommandAI.saved != nil {
       // Only inspect the full text on invocation, never on a menu redraw.
-      let review = item.kind == .link
+      let review = item.needsLinkReview
       Button(review ? "AI 翻译链接地址…" : "AI 翻译为中文") {
         state.requestQuickAI(item, task: "翻译为中文")
       }
