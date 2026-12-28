@@ -14,7 +14,12 @@ struct LargeFileCleanupSettings: View {
   private var requestedFiles: [LargeFileCleanup.File] {
     scan?.files.filter { selected.contains($0.id) } ?? []
   }
-  private var selectedBytes: Int64 { requestedFiles.reduce(0) { $0 + $1.size } }
+  private var selectedBytes: Int64 {
+    requestedFiles.reduce(Int64(0)) { total, file in
+      let (sum, overflow) = total.addingReportingOverflow(file.size)
+      return overflow ? Int64.max : sum
+    }
+  }
   private func size(_ bytes: Int64) -> String {
     ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
   }

@@ -452,6 +452,12 @@ final class Desktop: NSObject, NSApplicationDelegate {
       self?.hide()
       self?.preferences.show(pane: .appearance)
     }
+    model.openDiskCleanup = { [weak self] in
+      guard let self else { return }
+      self.clips.dismiss()
+      self.hide()
+      self.preferences.show(pane: .disk)
+    }
     model.openSettings = { [weak self] in
       guard let self else { return }
       self.clips.dismiss()

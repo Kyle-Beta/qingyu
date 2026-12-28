@@ -41,6 +41,19 @@ func checkMemoryCleanup(in scratch: URL) async throws {
   }
   print("PASS · system memory accounting, bounds, process ranking and memory search commands")
   do {
+    let capacity = DiskCapacity(total: 256_000_000_000, available: 80_000_000_000)!
+    precondition(capacity.used == 176_000_000_000 && capacity.label == "176/256 GB")
+    precondition(DiskCapacity(total: 0, available: 0) == nil &&
+      DiskCapacity(total: 10, available: -1) == nil &&
+      DiskCapacity(total: 10, available: 20)?.used == 0)
+    precondition(DiskCapacity(total: 2_000_000_000_000, available: 500_000_000_000)?.label == "1.5/2.0 TB")
+    precondition(DiskCapacity.sample() != nil)
+    let diskCommands = PaletteItem.search(PaletteItem.catalog, query: "磁盘清理", pinyin: true, preferred: [])
+    precondition(diskCommands.contains(where: { $0.route == .settings(.disk) }))
+    print("PASS · disk capacity used/total, safe bounds and direct disk cleanup entry")
+  }
+
+  do {
     let user: uid_t = 501, pid: pid_t = 42
     let home = "/Users/test"
     func eligible(_ candidate: pid_t = pid, _ owner: uid_t? = user, regular: Bool = true,
