@@ -13,6 +13,40 @@ private final class TestPanel: NSPanel {
 
 @main
 struct CaptureEditorTests {
+  @MainActor private static func checkCaptureDisplays() {
+    let screen = NSScreen.main!.frame
+    let left = CGRect(x: screen.minX + 20, y: screen.minY + 20, width: 120, height: 100)
+    let right = left.offsetBy(dx: 180, dy: 0)
+    func panel(_ frame: CGRect) -> EditorPanel {
+      let p = EditorPanel(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel],
+                          backing: .buffered, defer: false)
+      p.setFrame(frame, display: false)
+      p.alphaValue = 0
+      p.ignoresMouseEvents = true
+      p.contentView = NSView(frame: CGRect(origin: .zero, size: frame.size))
+      return p
+    }
+    let a = panel(left), b = panel(right), router = CaptureDisplayRouter()
+    let panels = [a, b]
+    defer { router.stop(); panels.forEach { $0.orderOut(nil) } }
+    let lp = CGPoint(x: left.midX, y: left.midY), rp = CGPoint(x: right.midX, y: right.midY)
+    precondition(CaptureDisplayRouter.choose(panels, current: nil, at: lp, canSwitch: true, pressed: 0) === a)
+    router.show(a, among: panels)
+    precondition(a.isVisible && !b.isVisible && router.active === a)
+    precondition(CaptureDisplayRouter.choose(panels, current: a, at: rp, canSwitch: true, pressed: 0) === b)
+    precondition(CaptureDisplayRouter.choose(panels, current: a, at: rp, canSwitch: false, pressed: 0) === a)
+    precondition(CaptureDisplayRouter.choose(panels, current: a, at: rp, canSwitch: true, pressed: 1) === a)
+    router.show(b, among: panels)
+    precondition(!a.isVisible && b.isVisible && router.active === b)
+    // Returning from scroll capture or save must likewise re-show only its source.
+    panels.forEach { $0.orderOut(nil) }
+    router.show(b, among: panels)
+    precondition(!a.isVisible && b.isVisible)
+    router.stop()
+    precondition(router.active == nil)
+    print("PASS · two overlay windows: target-only visibility, pointer switching, drag and selection locking")
+  }
+
   @MainActor private static func checkScrollViewports() {
     let point = CGPoint(x: 520, y: 350)
     let outer = CGRect(x: 0, y: 0, width: 1080, height: 700)
@@ -1219,6 +1253,8 @@ struct CaptureEditorTests {
   }
 
   @MainActor static func main() {
+    _ = NSApplication.shared
+    checkCaptureDisplays()
     checkScrollViewports()
     _ = NSApplication.shared
     do {

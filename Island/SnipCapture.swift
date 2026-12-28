@@ -43,6 +43,7 @@ final class SnipCapture: NSObject {
   private let board: NSPasteboard
   private(set) var redactions = CaptureRedactions.empty
   private var panels: [SnipPanel] = []
+  private let displayRouter = CaptureDisplayRouter()
   private var pending: CheckedContinuation<ScreenshotMarkupEditor.Result?, Never>?
   private var keyMonitor: Any?
   private var savePanel: NSSavePanel?
@@ -116,8 +117,9 @@ final class SnipCapture: NSObject {
         panel.acceptsMouseMovedEvents = true
         let overlay = SnipView(snapshot: snapshot, preferPin: preferPin, board: board)
         overlay.onSelect = { [weak self, weak overlay] in
-          guard let self, let overlay else { return }
-          for other in self.panels { if other.contentView !== overlay { (other.contentView as? SnipView)?.resetSelection() } }
+          guard let self, let overlay, let panel = overlay.window as? SnipPanel else { return }
+          self.displayRouter.show(panel, among: self.panels)
+          for other in self.panels where other !== panel { (other.contentView as? SnipView)?.resetSelection() }
         }
         overlay.onFinish = { [weak self, weak overlay] destination in
           if let overlay { self?.submit(overlay, destination) }
@@ -135,10 +137,11 @@ final class SnipCapture: NSObject {
       }
       NotificationCenter.default.addObserver(self, selector: #selector(screenChanged),
         name: NSApplication.didChangeScreenParametersNotification, object: nil)
-      for panel in panels { panel.orderFrontRegardless() }
-      let panel = panels.first { $0.frame.contains(NSEvent.mouseLocation) } ?? panels[0]
-      panel.makeKeyAndOrderFront(nil)
-      panel.makeFirstResponder(panel.contentView)
+      displayRouter.start(panels: { [weak self] in self?.panels ?? [] }, canSwitch: { [weak self] panel in
+        guard let self, self.pending != nil, self.savePanel == nil, self.exporting == nil,
+              let view = panel.contentView as? SnipView else { return false }
+        return view.canSwitchDisplays
+      }, onShow: { panel in (panel.contentView as? SnipView)?.trackCurrentPosition() })
     }
   }
 
@@ -169,8 +172,7 @@ final class SnipCapture: NSObject {
     }
   }
   private func restore(_ view: SnipView) {
-    for window in panels { window.orderFrontRegardless() }
-    view.window?.makeKeyAndOrderFront(nil)
+    if let panel = view.window as? SnipPanel { displayRouter.show(panel, among: panels) }
   }
   private func save(_ view: SnipView) {
     guard savePanel == nil, exporting == nil, view.document != nil else { return }
@@ -200,6 +202,7 @@ final class SnipCapture: NSObject {
     finish(nil)
   }
   private func finish(_ result: ScreenshotMarkupEditor.Result?) {
+    displayRouter.stop()
     exporting?.cancel()
     exporting = nil
     let continuation = pending; pending = nil
@@ -261,6 +264,12 @@ final class SnipView: NSView, NSTextFieldDelegate {
   // The document only contains the last committed crop. During a drag the
   // visible mosaic or its new position exists solely in the preview.
   private var readyForAction: Bool { anchor == nil && ocr == nil }
+  var canSwitchDisplays: Bool { selection == nil && anchor == nil && ocr == nil && textInput == nil }
+  func trackCurrentPosition() {
+    guard canSwitchDisplays, let window else { return }
+    hover = hoveredWindow(window.convertPoint(fromScreen: NSEvent.mouseLocation))
+    needsDisplay = true
+  }
 
   init(snapshot: SnipCapture.Snapshot, preferPin: Bool, board: NSPasteboard = .general) {
     self.snapshot = snapshot; self.preferPin = preferPin; self.board = board

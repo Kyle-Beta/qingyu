@@ -384,6 +384,7 @@ final class CaptureEditor: NSObject {
     return valid
   }
   private var panels: [EditorPanel] = []
+  private let displayRouter = CaptureDisplayRouter()
   private var pending: CheckedContinuation<Result, Never>?
 
   private var scrolling: ScrollSession?
@@ -394,6 +395,7 @@ final class CaptureEditor: NSObject {
     let cursorPosition = NSEvent.mouseLocation
     let cursor = NSCursor.currentSystem ?? .arrow
     defer {
+      displayRouter.stop()
       NotificationCenter.default.removeObserver(self)
       panels.forEach {
         if let host = $0.contentView { CaptureOCRView.current(in: host)?.dismiss() }
@@ -508,10 +510,10 @@ final class CaptureEditor: NSObject {
         }
         session.done = { [weak self, weak canvas] image in
           self?.scrolling = nil
-          self?.panels.forEach { $0.orderFrontRegardless() }
-          canvas?.window?.makeKeyAndOrderFront(nil)
-          canvas?.window?.makeFirstResponder(canvas)
-          if let image { canvas?.installLong(image, inspect: true) }
+          guard let self, let canvas, let panel = canvas.window as? EditorPanel,
+                self.pending != nil else { return }
+          self.displayRouter.show(panel, among: self.panels)
+          if let image { canvas.installLong(image, inspect: true) }
         }
         session.startLive(screen: screen, display: display, rect: rect)
       }
@@ -521,8 +523,12 @@ final class CaptureEditor: NSObject {
         self?.finish(result)
       }
       canvas.begin = { [weak self, weak canvas] in
-        for panel in self?.panels ?? [] where panel.contentView !== canvas {
-          (panel.contentView as? CaptureCanvas)?.clearSelection()
+        guard let self, let canvas, let panel = canvas.window as? EditorPanel else { return }
+        // Defensive: only the chosen screen is ordered even when a selection
+        // is triggered by keyboard rather than a click.
+        self.displayRouter.show(panel, among: self.panels)
+        for other in self.panels where other !== panel {
+          (other.contentView as? CaptureCanvas)?.clearSelection()
         }
       }
       panel.contentView = canvas
@@ -535,22 +541,26 @@ final class CaptureEditor: NSObject {
       name: NSApplication.didChangeScreenParametersNotification, object: nil)
     return await withCheckedContinuation {
       pending = $0
-      panels.forEach { $0.orderFrontRegardless() }
-      let active = panels.first { $0.frame.contains(NSEvent.mouseLocation) } ?? panels[0]
-      active.makeKey()
-      active.makeFirstResponder(active.contentView)
-      (active.contentView as? CaptureCanvas)?.trackCurrentPosition()
+      displayRouter.start(panels: { [weak self] in self?.panels ?? [] }, canSwitch: { [weak self] panel in
+        guard let self, self.pending != nil, self.scrolling == nil,
+              let canvas = panel.contentView as? CaptureCanvas else { return false }
+        return canvas.canSwitchDisplays
+      }, onShow: { panel in
+        (panel.contentView as? CaptureCanvas)?.trackCurrentPosition()
+      })
     }
   }
 
   @objc func cancel() {
+    displayRouter.stop()
     panels.forEach { ($0.contentView as? CaptureCanvas)?.closeColorPanel() }
     finish(.cancel)
   }
   private func finish(_ result: Result) {
-    scrolling?.cancel()
+    displayRouter.stop()
     let continuation = pending
     pending = nil
+    scrolling?.cancel()
     continuation?.resume(returning: result)
   }
 }
@@ -1561,6 +1571,10 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
   override var needsPanelToBecomeKey: Bool { true }
   // Let the text view keep its input session while the canvas handles a drag.
   override var acceptsFirstResponder: Bool { field == nil }
+  var canSwitchDisplays: Bool {
+    region.isEmpty && drag == nil && field == nil && scrollLookup == nil &&
+      !toolsOpen && inspector == nil && CaptureOCRView.current(in: self) == nil
+  }
   override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
   override func updateTrackingAreas() {
     super.updateTrackingAreas()
