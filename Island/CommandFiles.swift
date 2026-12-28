@@ -60,12 +60,12 @@ extension CommandInput.FileOrigin {
 @MainActor
 struct ClipImageTransfer {
   private let positions: [ClipPosition]
-  private let generation: Int
+  let pendingWrite: ClipHistory.PendingWrite
   let images: [CommandImageSource]
 
-  init?(_ items: [ClipItem], model: Model, board: NSPasteboard) {
+  init?(_ items: [ClipItem], model: Model, history: ClipHistory) {
     guard !items.isEmpty else { return nil }
-    generation = board.changeCount
+    pendingWrite = history.pendingWrite()
     positions = items.map(ClipPosition.init)
     var sources: [CommandImageSource] = []
     var kinds = [String: Kind]()
@@ -88,10 +88,9 @@ struct ClipImageTransfer {
     images = sources
   }
 
-  func currentItems(in history: ClipHistory, lifetime: Int, writing: Bool) -> [ClipItem]? {
+  func currentItems(in history: ClipHistory, lifetime: Int) -> [ClipItem]? {
     history.expire(after: lifetime)
-    guard !writing || history.canReplaceObservedCopy(generation),
-      history.board.changeCount == generation,
+    guard !Task.isCancelled, history.board.changeCount == pendingWrite.changeCount,
       let items = ClipItem.ordered(positions.map(\.id), in: history.items),
       zip(items, positions).allSatisfy({ $0.searchRevision == $1.revision && !$0.filePreviewUnavailable })
     else { return nil }
@@ -165,7 +164,8 @@ struct CommandImageSource: Sendable {
   // Never do filesystem work on the main actor or hop back to it per image.
   // An unbound paste needs its path checked before opening. A thumbnail we
   // already showed or a history preview supplies an exact file version.
-  static func validate(_ images: [Self], rendered: ClipImages.FileSource?) async throws -> [URL: Identity] {
+  static func validate(_ images: [Self], rendered: ClipImages.FileSource?,
+                       pendingWrite: ClipHistory.PendingWrite? = nil) async throws -> [URL: Identity] {
     var result = [URL: Identity]()
     let batch = ClipImages.LocalBatch()
     for image in images {
@@ -175,7 +175,14 @@ struct CommandImageSource: Sendable {
       if let previous = result[key], previous.source != verified.source { throw CaptureRedactions.OCRSource.Changed() }
       result[key] = verified
     }
-    if images.count > 1 { try recheck(images, checked: result, batch: batch) }
+    // Reuse the batch's final metadata pass after the propagation window.
+    // Even a single image can be replaced while this task is suspended.
+    if let pendingWrite, pendingWrite.isObserved {
+      try await pendingWrite.waitForPropagation()
+      try recheck(images, checked: result, batch: .init())
+    } else if images.count > 1 {
+      try recheck(images, checked: result, batch: batch)
+    }
     return result
   }
 

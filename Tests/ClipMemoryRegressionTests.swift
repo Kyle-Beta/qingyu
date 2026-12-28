@@ -373,24 +373,58 @@ private func checkClipTransfers(in dir: URL, board: NSPasteboard, original: Data
   try replacement.write(to: file, options: .atomic)
   let generation = board.changeCount
   controller.toggle()
+  guard let panel = NSApp.windows.first(where: { $0.delegate === controller }) else {
+    preconditionFailure("Missing clipboard strip")
+  }
+  // A key-loss notification from an old session may still be queued when
+  // the same panel reopens and starts another image check.
+  let oldSession = state.historySession
+  controller.windowDidResignKey(.init(name: NSWindow.didResignKeyNotification, object: panel))
+  controller.dismiss()
+  controller.toggle()
   state.collect([text, old])
   state.query = ""  // TextField can write back its initial value when it gains focus.
   try await finish()
+  precondition(state.historySession != nil && state.historySession != oldSession)
   precondition(model.empty && presented == 0 && !state.feedback.isEmpty)
   state.commit([old], false, true)
   try await finish()
   precondition(controller.isVisible && board.changeCount == generation && !state.feedback.isEmpty)
 
   let live = try await copyImage()
+  let observed = board.changeCount
+  state.commit([live], false, true)
+  state.history.ignoreCurrent()
+  try await finish()
+  precondition(board.changeCount == observed && controller.isVisible && !state.feedback.isEmpty)
+  _ = copy("Original" as NSString)
+  let current = board.changeCount
+  state.commit([live], false, true)
+  precondition(board.setString("Changed in place", forType: .string))
+  try await finish()
+  precondition(board.changeCount == current && board.string(forType: .string) == "Changed in place")
+  precondition(controller.isVisible && !state.feedback.isEmpty)
+
+  // Force a final update synchronously as the progress message disappears.
+  // The clipboard comparison must still be ahead of us at this point.
+  _ = copy("Read before completion" as NSString)
+  let late = board.changeCount
+  let subscription = state.$feedback.dropFirst().first(where: \.isEmpty).sink { _ in
+    precondition(board.setString("Latest", forType: .string))
+  }
+  state.commit([live], false, true)
+  try await finish()
+  subscription.cancel()
+  precondition(board.changeCount == late && board.string(forType: .string) == "Latest")
+  precondition(controller.isVisible && !state.feedback.isEmpty)
+  print("PASS · reopening ignores an old focus callback, while revocation and in-place changes cancel delayed copies")
+
   state.collect([live])
   state.selectedID = state.selectedID == text.id ? live.id : text.id
   precondition(state.feedback.isEmpty)
   state.collect([live])
   model.switchGroup("Next")
   precondition(state.feedback.isEmpty)
-  guard let panel = NSApp.windows.first(where: { $0.delegate === controller }) else {
-    preconditionFailure("Missing clipboard strip")
-  }
   state.searchEditing = true
   state.collect([live])
   panel.sendEvent(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
@@ -429,6 +463,16 @@ private func checkClipTransfers(in dir: URL, board: NSPasteboard, original: Data
   let folder = dir.appendingPathComponent("folder.png", isDirectory: true)
   try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
   let directory = copy(folder as NSURL)
+  controller.toggle()
+  state.commit([changed, directory], false, true)
+  try await finish()
+  precondition(!controller.isVisible && PasteboardFiles.read(board, matching: [file, folder]) == [file, folder])
+  controller.toggle()
+  state.commit([text], false, true)
+  precondition(!controller.isVisible && board.string(forType: .string) == "Batch")
+  controller.toggle()
+  state.commit([directory], false, true)
+  precondition(!controller.isVisible && PasteboardFiles.read(board, matching: [folder]) == [folder])
   let bitmap = NSPasteboardItem()
   precondition(bitmap.setData(original, forType: .png))
   let pixels = copy(bitmap)

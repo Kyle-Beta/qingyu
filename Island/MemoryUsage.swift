@@ -33,8 +33,11 @@ struct SystemMemory: Equatable {
         host_statistics64(host, HOST_VM_INFO64, $0, &count)
       }
     }
-    guard status == KERN_SUCCESS else { return nil }
-    return Self(total: ProcessInfo.processInfo.physicalMemory, pages: vm, pageSize: UInt32(clamping: vm_kernel_page_size))
+    // The host page size matches HOST_VM_INFO64 even under Rosetta.
+    var pageSize = vm_size_t()
+    guard status == KERN_SUCCESS, host_page_size(host, &pageSize) == KERN_SUCCESS,
+          let size = UInt32(exactly: pageSize) else { return nil }
+    return Self(total: ProcessInfo.processInfo.physicalMemory, pages: vm, pageSize: size)
   }
 
   static func gigabytes(_ bytes: UInt64) -> String {

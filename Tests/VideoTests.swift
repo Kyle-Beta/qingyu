@@ -1,6 +1,7 @@
 // swiftc -swift-version 5 Island/Video.swift Tests/VideoTests.swift -o /tmp/video-tests && /tmp/video-tests
 import AVFoundation
 import ImageIO
+import Synchronization
 
 @main
 struct VideoTests {
@@ -20,8 +21,11 @@ struct VideoTests {
     let mp4 = file("压缩.mp4")
     let gif = file("开头.gif")
     for (mode, output) in [("audio", audio), ("compress", mp4), ("gif", gif)] {
-      var values: [Double] = []
-      try await VideoTool.run(mode, input: source, output: output) { values.append($0) }
+      let progress = Mutex([Double]())
+      try await VideoTool.run(mode, input: source, output: output) { fraction in
+        progress.withLock { $0.append(fraction) }
+      }
+      let values = progress.withLock { $0 }
       precondition(values.first == 0 && values.last == 1 && values == values.sorted())
       print(mode, "OK")
     }
@@ -64,6 +68,25 @@ struct VideoTests {
     } catch { precondition(error.localizedDescription.contains("已存在")) }
     let unchanged = try Data(contentsOf: audio)
     precondition(unchanged == original)
+    // Cancel after creating the real export session, without racing a fast
+    // encoder or depending on the cadence of its progress notifications.
+    let aborted = file("cancel.mp4")
+    let returned = Mutex(false)
+    do {
+      try await Task.detached {
+        let asset = AVURLAsset(url: source)
+        let session = AVAssetExportSession(asset: asset, presetName: AVAssetExportPreset1280x720)!
+        withUnsafeCurrentTask { $0?.cancel() }
+        try await VideoTool.export(session, to: aborted, as: .mp4) { _ in
+          precondition(!returned.withLock { $0 }, "Export progress arrived after cancellation")
+        }
+      }.value
+      preconditionFailure("An interrupted export must throw CancellationError")
+    } catch is CancellationError {}
+    returned.withLock { $0 = true }
+    precondition(!manager.fileExists(atPath: aborted.path))
+    print("Cancelled AVAssetExportSession and terminated progress observation OK")
+
     let cancelled = file("cancel.gif")
     do {
       try await Task.detached {

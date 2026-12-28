@@ -58,7 +58,13 @@ struct ClipManagement: View {
       LabeledContent("图片数据", value: bytes(items.filter { $0.kind == .image }))
       if model.backupClips {
         LabeledContent("最近成功备份", value: model.lastBackup?.formatted() ?? "本次启动尚未写入")
-        Button("立即备份") { feedback = model.backupNow() ? "备份已完成" : "无法完成备份" }
+        Button("立即备份") {
+          if model.backupNow() {
+            feedback = model.lastBackup == nil ? "没有需要备份的内容" : "备份已完成"
+          } else {
+            feedback = "无法完成备份"
+          }
+        }
         if !feedback.isEmpty { Text(feedback) }
       }
     }

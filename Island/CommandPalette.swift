@@ -724,7 +724,7 @@ final class CommandPalette: NSObject, ObservableObject, NSWindowDelegate {
   func copyHistoryItem(_ card: ClipItem) {
     guard fileAction == nil else { return }
     let history = desktop.clips.state.history
-    guard let transfer = ClipImageTransfer([card], model: model, board: history.board) else {
+    guard let transfer = ClipImageTransfer([card], model: model, history: history) else {
       feedback = "无法确认原图，请重新复制"
       return
     }
@@ -732,22 +732,27 @@ final class CommandPalette: NSObject, ObservableObject, NSWindowDelegate {
       if history.write(card) { close() } else { feedback = "复制失败" }
       return
     }
-    checkImages(transfer.images, rendered: nil) { palette, _ in
+    checkImages(transfer.images, rendered: nil, pendingWrite: transfer.pendingWrite) { palette, _ in
       let history = palette.desktop.clips.state.history
-      guard let current = transfer.currentItems(in: history, lifetime: palette.model.clipLifetime, writing: true)?.first else {
+      guard let current = transfer.currentItems(in: history, lifetime: palette.model.clipLifetime) else {
         palette.feedback = "剪贴板已变化，请重新选择"
         return
       }
-      if history.write(current) { palette.close() } else { palette.feedback = "复制失败" }
+      switch history.write(current, pending: transfer.pendingWrite) {
+      case .copied: palette.close()
+      case .changed: palette.feedback = "剪贴板已变化，请重新选择"
+      case .failed: palette.feedback = "复制失败"
+      }
     }
   }
 
   private func checkImages(_ images: [CommandImageSource], rendered: ClipImages.FileSource?,
+                           pendingWrite: ClipHistory.PendingWrite? = nil,
                            then commit: @escaping (CommandPalette, [URL: CommandImageSource.Identity]) -> Void) {
     feedback = ""
     fileAction = Task { [weak self] in
       do {
-        let identities = try await CommandImageSource.validate(images, rendered: rendered)
+        let identities = try await CommandImageSource.validate(images, rendered: rendered, pendingWrite: pendingWrite)
         guard let self, !Task.isCancelled else { return }
         commit(self, identities)
         if !Task.isCancelled { self.fileAction = nil }

@@ -27,10 +27,25 @@ final class RecordingOptionsPanel: NSObject, NSWindowDelegate {
   // Return can confirm the panel while the pointer is on another display.
   // Bind full-screen capture to the display named when the panel opened.
   private let displayID: CGDirectDisplayID?
-  private let displayDescription: String
+  private static func target(_ id: CGDirectDisplayID?) -> (number: Int, screen: NSScreen)? {
+    guard let id, id != kCGNullDirectDisplay,
+      let (index, screen) = NSScreen.screens.enumerated().first(where: { $0.element.displayID == id })
+    else { return nil }
+    return (index + 1, screen)
+  }
+
   static func isAvailable(_ displayID: CGDirectDisplayID?, matching size: CGSize? = nil) -> Bool {
-    guard let displayID else { return false }
-    return NSScreen.screens.contains { $0.displayID == displayID && (size == nil || $0.frame.size == size) }
+    guard let target = target(displayID) else { return false }
+    return size == nil || target.screen.frame.size == size
+  }
+
+  static func displayDescription(number: Int, name: String, size: CGSize) -> String {
+    let title = "将录制显示器 \(number)"
+    let label = name.trimmingCharacters(in: .whitespacesAndNewlines)
+    if !label.isEmpty { return "\(title)「\(label)」" }
+    // Virtual displays may have no localized name. NSScreen frames are
+    // in points, which can differ from the encoded recording resolution.
+    return "\(title)（\(Int(size.width.rounded())) × \(Int(size.height.rounded())) 点）"
   }
 
   private let panel: SetupPanel
@@ -44,8 +59,6 @@ final class RecordingOptionsPanel: NSObject, NSWindowDelegate {
   init(screen: NSScreen, completion: @escaping (Choice?) -> Void) {
     self.completion = completion
     displayID = screen.displayID
-    let number = NSScreen.screens.firstIndex(of: screen).map { " \($0 + 1)" } ?? ""
-    displayDescription = "将录制显示器\(number)「\(screen.localizedName)」"
     let size = CGSize(width: 404, height: 234)
     let center = CGPoint(x: screen.visibleFrame.midX, y: screen.visibleFrame.midY)
     panel = SetupPanel(contentRect: CGRect(x: center.x - size.width / 2, y: center.y - size.height / 2,
@@ -124,6 +137,8 @@ final class RecordingOptionsPanel: NSObject, NSWindowDelegate {
     for (view, frame) in controls { view.frame = frame; root.addSubview(view) }
     panel.contentView = root
     applyTheme()
+    NotificationCenter.default.addObserver(self, selector: #selector(screensChanged(_:)),
+      name: NSApplication.didChangeScreenParametersNotification, object: nil)
     modeChanged()
   }
 
@@ -150,10 +165,22 @@ final class RecordingOptionsPanel: NSObject, NSWindowDelegate {
     let all = ScreenRecorder.Mode.allCases
     return all.indices.contains(modes.selectedSegment) ? all[modes.selectedSegment] : .display
   }
+  @objc private func screensChanged(_ notification: Notification) {
+    // Refresh numbering and size without switching to the panel's new screen.
+    if selectedMode == .display { modeChanged() }
+  }
+
   @objc private func modeChanged() {
+    start.isEnabled = true
     switch selectedMode {
     case .display:
-      detail.stringValue = displayDescription
+      if let target = Self.target(displayID) {
+        detail.stringValue = Self.displayDescription(number: target.number,
+          name: target.screen.localizedName, size: target.screen.frame.size)
+      } else {
+        detail.stringValue = "显示器已断开，请重新选择录屏范围。"
+        start.isEnabled = false
+      }
       start.title = "开始录屏"
     case .region:
       detail.stringValue = "拖动框选范围，松开鼠标开始录制。"
@@ -167,6 +194,10 @@ final class RecordingOptionsPanel: NSObject, NSWindowDelegate {
 
   @objc private func confirm(_ sender: Any?) {
     let mode = selectedMode
+    guard mode != .display || Self.isAvailable(displayID) else {
+      modeChanged()
+      return
+    }
     finish(Choice(mode: mode, audio: audio.enabled, displayID: mode == .display ? displayID : nil))
   }
   @objc func cancel(_ sender: Any?) { finish(nil) }
@@ -175,6 +206,7 @@ final class RecordingOptionsPanel: NSObject, NSWindowDelegate {
   private func finish(_ choice: Choice?, close: Bool = true) {
     guard let callback = completion else { return }
     completion = nil
+    NotificationCenter.default.removeObserver(self, name: NSApplication.didChangeScreenParametersNotification, object: nil)
     panel.orderOut(nil)
     if close { panel.close() }
     callback(choice)

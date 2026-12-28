@@ -1481,14 +1481,24 @@ final class ClipHistory: ObservableObject {
   private var recency: UInt64 = 0
   private var pendingRead: Task<Void, Never>?
   private var pendingScreening: Task<Void, Never>?
+  // A lazy provider can re-enter ignoreCurrent() without changing ownership,
+  // including on the first synchronous read before a task handle exists.
+  private var readRevision: UInt64 = 0
   var isScreening: Bool { pendingScreening != nil }
+  @Published private(set) var pendingChange: Int?
+  private var followOpeningCopy = false
+  private let sharedBoard: Bool
+  nonisolated private static let propagationMilliseconds = 16
   private var previews: [UUID: Task<Void, Never>] = [:]
   private var deferRestoredPreviews = false
   private static let mib = 1_048_576
   nonisolated private static let sourceType = NSPasteboard.PasteboardType("org.nspasteboard.source")
 
-  init(board: NSPasteboard = .general) {
+  // A named board may also be shared with another process. The system
+  // clipboard always has external writers, irrespective of the caller.
+  init(board: NSPasteboard = .general, shared: Bool = false) {
     self.board = board
+    sharedBoard = shared || board.name == .general
     generation = board.changeCount
   }
 
@@ -1500,7 +1510,9 @@ final class ClipHistory: ObservableObject {
   // collection must not extend the lifetime of previous copies.
   func prepareForDisplay(recording: Bool, lifetime: Int, now: Date = Date()) {
     expire(after: lifetime, now: now)
-    if recording { poll() } else { ignoreCurrent() }
+    guard recording else { ignoreCurrent(); return }
+    poll()
+    followOpeningCopy = pendingChange != nil
   }
 
   func expire(after seconds: Int, now: Date = Date(), unpinning id: UUID? = nil) {
@@ -1520,29 +1532,69 @@ final class ClipHistory: ObservableObject {
   func ignoreCurrent() { begin(board.changeCount) }
 
   func cancelPendingRead() {
+    cancelReaders()
+    if pendingChange != nil { pendingChange = nil }
+  }
+
+  private func cancelReaders() {
+    readRevision &+= 1
+    followOpeningCopy = false
     pendingRead?.cancel()
     pendingRead = nil
     pendingScreening?.cancel()
     pendingScreening = nil
   }
 
-  private func begin(_ current: Int) {
+  private func stillReading(_ revision: UInt64) -> Bool {
+    revision == readRevision && !Task.isCancelled
+  }
+
+  private func begin(_ current: Int, collecting: Bool = false) {
     observed = nil
-    cancelPendingRead()
+    cancelReaders()
     generation = current
+    // Replacing an unfinished transaction must not signal that the
+    // opening selection is ready between the two pasteboard owners.
+    if sharedBoard { pendingChange = collecting ? current : nil }
+  }
+
+  private func finishReading() {
+    guard pendingChange != nil, pendingRead == nil, pendingScreening == nil else { return }
+    if board.changeCount == generation {
+      pendingChange = nil
+    } else if followOpeningCopy {
+      // Allow one immediate catch-up for an opening strip. Under continuous
+      // writes, keep the default selection suspended until the normal timer
+      // observes the next owner instead of starting a 16 ms polling loop.
+      poll()
+    }
   }
 
   func poll() {
     let current = board.changeCount
     guard generation != current else { return }
-    begin(current)
+    begin(current, collecting: true)
     let frontmost = board.name == .general ? NSWorkspace.shared.frontmostApplication : nil
-    if let app = frontmost?.bundleIdentifier, excluded(app) { return }
-    guard !capture(current, source: frontmost) else { return }
+    if sharedBoard {
+      // The owner may still be adding the source or a concealed type without
+      // incrementing changeCount. Do not read or publish a provisional value.
+      let permitted = canRead(current, source: frontmost)
+      guard generation == current, pendingChange == current else { return }
+      // If a new owner arrived during the check, let the delayed reader
+      // notice it. Only a refusal for this same owner settles the strip.
+      if !permitted && board.changeCount == current { pendingChange = nil; return }
+    } else if capture(current, source: frontmost) { return }
     // clearContents can advance changeCount before writeObjects supplies data.
     // Retry only that transaction. A new copy, pause, clear or write cancels it.
+    var delays = [60, 140, 300, 550]
+    if sharedBoard { delays.insert(Self.propagationMilliseconds, at: 0) }
     pendingRead = Task { [weak self] in
-      let delays = [60, 140, 300, 550]
+      defer {
+        if !Task.isCancelled {
+          self?.pendingRead = nil
+          self?.finishReading()
+        }
+      }
       for (index, delay) in delays.enumerated() {
         do { try await Task.sleep(for: .milliseconds(delay)) } catch { return }
         guard let self, !Task.isCancelled, self.generation == current,
@@ -1552,7 +1604,6 @@ final class ClipHistory: ObservableObject {
           break
         }
       }
-      self?.pendingRead = nil
     }
   }
 
@@ -1566,10 +1617,27 @@ final class ClipHistory: ObservableObject {
   }
 
   private func allowed(_ entries: [NSPasteboardItem]) -> Bool {
-    guard entries.count <= 1_024, !entries.contains(where: Self.isExcluded) else { return false }
+    guard entries.count <= 1_024 else { return false }
+    let revision = readRevision
+    // Finder commonly repeats the same types on every file. Reuse only the
+    // type-name check within this pass. Source values can differ per item.
+    var previous = [NSPasteboard.PasteboardType]()
+    for entry in entries {
+      let types = entry.types
+      if types != previous {
+        guard !types.contains(where: { Self.isSensitive($0.rawValue) }) else { return false }
+        previous = types
+      }
+      if types.contains(Self.sourceType) {
+        guard entry.string(forType: Self.sourceType).map(Self.isSensitive) != true,
+          stillReading(revision) else { return false }
+      }
+    }
     guard !excludedApps.isEmpty else { return true }
     let types = board.types ?? []
-    return !entries.contains { Self.sourceIdentifier(for: $0, boardTypes: types).map(excluded) == true }
+    return !entries.contains {
+      Self.sourceIdentifier(for: $0, boardTypes: types).map(excluded) == true || !stillReading(revision)
+    }
   }
 
   /// False means the producer has not finished writing the current transaction.
@@ -1577,13 +1645,19 @@ final class ClipHistory: ObservableObject {
     _ current: Int, source frontmost: NSRunningApplication?,
     lastAttempt: Bool = false
   ) -> Bool {
-    guard canRead(current, source: frontmost) else { return true }
-    guard let entries = board.pasteboardItems, let first = entries.first else { return false }
-    guard allowed(entries) else { return true }
+    let revision = readRevision
+    guard !Task.isCancelled, canRead(current, source: frontmost) else { return true }
+    let entries = board.pasteboardItems
+    guard stillReading(revision) else { return true }
+    guard let entries, let first = entries.first else { return false }
+    guard allowed(entries), stillReading(revision) else { return true }
     let originalTypes = first.types
     var waiting = originalTypes.isEmpty
-    guard let snapshot = read(entries, waiting: &waiting, lastAttempt: lastAttempt)
-    else { return !waiting }
+    let snapshot = read(entries, waiting: &waiting, lastAttempt: lastAttempt)
+    // A cancelled fetch must neither queue another attempt for an empty
+    // representation nor start a fresh, uncancelled screening task.
+    guard stillReading(revision) else { return true }
+    guard let snapshot else { return !waiting }
     switch snapshot {
     case .item(let item, let url):
       record(item, types: originalTypes, count: entries.count, url: url, change: current, source: frontmost)
@@ -1592,7 +1666,12 @@ final class ClipHistory: ObservableObject {
       // also enter this path, so keep its cancellation handle independent.
       guard generation == current, board.changeCount == current else { return true }
       pendingScreening = Task { [weak self] in
-        defer { if !Task.isCancelled { self?.pendingScreening = nil } }
+        defer {
+          if !Task.isCancelled {
+            self?.pendingScreening = nil
+            self?.finishReading()
+          }
+        }
         var candidate = copy
         // setString/setData may change the bytes without advancing changeCount.
         // Require a second matching snapshot, including every rich representation.
@@ -1619,9 +1698,9 @@ final class ClipHistory: ObservableObject {
 
   private func liveText(_ current: Int, source: NSRunningApplication?) -> TextCopy? {
     guard canRead(current, source: source), let live = board.pasteboardItems,
-      allowed(live) else { return nil }
+      allowed(live), !Task.isCancelled else { return nil }
     var waiting = false
-    guard case .text(let copy) = read(live, waiting: &waiting, lastAttempt: true),
+    guard case .text(let copy) = read(live, waiting: &waiting, lastAttempt: true), !Task.isCancelled,
       !copy.types.contains(.URL) || copy.url != nil,
       !copy.types.contains(.html) || copy.formats[NSPasteboard.PasteboardType.html.rawValue] != nil,
       !copy.types.contains(.rtf) || copy.formats[NSPasteboard.PasteboardType.rtf.rawValue] != nil
@@ -1633,13 +1712,16 @@ final class ClipHistory: ObservableObject {
     _ item: ClipItem, types: [NSPasteboard.PasteboardType], count: Int? = nil, url: String? = nil,
     change current: Int, source frontmost: NSRunningApplication?
   ) {
+    let revision = readRevision
     guard !Task.isCancelled, canRead(current, source: frontmost),
       let live = board.pasteboardItems, let first = live.first,
-      count == nil || live.count == count, first.types == types, allowed(live) else { return }
+      count == nil || live.count == count, first.types == types, allowed(live), stillReading(revision)
+    else { return }
     var next = item
     if board.name == .general {
       let sourceTypes = next.kind == .files ? board.types ?? [] : []
       let identifier = Self.sourceIdentifier(for: first, boardTypes: sourceTypes)
+      guard stillReading(revision) else { return }
       Self.attachSource(identifier, fallback: frontmost, to: &next)
     }
     // Lazy providers can add an exclusion or change a generic URL to a
@@ -1650,7 +1732,7 @@ final class ClipHistory: ObservableObject {
     } else if case .files(let urls) = item.payload {
       // The original native URLs have already been screened. Require the
       // same bytes in the same order without parsing every address again.
-      guard matchesRecordedFiles(urls) else { return }
+      guard matchesRecordedFiles(urls, revision: revision) else { return }
     }
     guard board.changeCount == current, generation == current else { return }
     var updated = items
@@ -1683,7 +1765,7 @@ final class ClipHistory: ObservableObject {
       else { return }
       bytes -= updated.remove(at: index).byteCount
     }
-    guard !Task.isCancelled, generation == current, board.changeCount == current else { return }
+    guard stillReading(revision), generation == current, board.changeCount == current else { return }
     for id in Array(previews.keys) where !updated.contains(where: { $0.id == id }) {
       previews.removeValue(forKey: id)?.cancel()
     }
@@ -1696,12 +1778,19 @@ final class ClipHistory: ObservableObject {
 
   func remove(_ id: UUID) { remove([id]) }
 
+  private func forgetEvictedCopy(in next: [ClipItem]) {
+    if let revision = observed?.revision, !next.contains(where: { $0.searchRevision == revision }) {
+      observed = nil
+    }
+  }
+
   var willRemove: ((ClipItem) -> Void)?
   func remove(_ ids: Set<UUID>) {
     guard !ids.isEmpty else { return }
     for id in ids { previews.removeValue(forKey: id)?.cancel() }
     items.removeAll { item in
       guard ids.contains(item.id) else { return false }
+      if item.searchRevision == observed?.revision { observed = nil }
       willRemove?(item)
       return true
     }
@@ -1758,6 +1847,7 @@ final class ClipHistory: ObservableObject {
       restored.insert(item.id)
     }
     if !restored.isEmpty {
+      forgetEvictedCopy(in: updated)
       items = updated
       for item in updated where restored.contains(item.id) && item.isPreviewPending {
         loadThumbnail(item)
@@ -1787,20 +1877,62 @@ final class ClipHistory: ObservableObject {
     items = updated
   }
 
-  private func matchesRecordedFiles(_ urls: [URL]) -> Bool {
-    guard let live = board.readObjects(forClasses: [NSURL.self],
-      options: [.urlReadingFileURLsOnly: true]) as? [URL], live.count == urls.count else { return false }
+  private func matchesRecordedFiles(_ urls: [URL], revision: UInt64) -> Bool {
+    // AppKit resolves the whole batch in one call. Recheck cancellation as
+    // soon as it returns, before comparing the files or requesting more data.
+    guard stillReading(revision), let live = board.readObjects(forClasses: [NSURL.self],
+      options: [.urlReadingFileURLsOnly: true]) as? [URL], stillReading(revision),
+      live.count == urls.count else { return false }
     return zip(live, urls).allSatisfy { $0.absoluteString.utf8.elementsEqual($1.absoluteString.utf8) }
   }
 
-  // Owners can replace a representation without advancing changeCount. After
-  // an asynchronous file check compare only representations already recorded
-  // during this transaction. Do not inspect paused, excluded or unknown boards.
-  func canReplaceObservedCopy(_ expected: Int) -> Bool {
-    guard board.changeCount == expected else { return false }
-    guard expected == generation, let receipt = observed,
-      let copy = items.first(where: { $0.searchRevision == receipt.revision }) else { return true }
-    guard canRead(expected, source: nil), let live = board.pasteboardItems, allowed(live) else { return false }
+  // An owner can update a representation in place. The pasteboard server can
+  // still return the old bytes just after the owner's setter has returned.
+  // Allow a short, cancellable propagation window before the final checks.
+  // This is not an atomic compare-and-swap. Never hold pasteboard data here.
+  struct PendingWrite: Sendable, Equatable {
+    let changeCount: Int
+    fileprivate let revision: UUID?
+    // Screen sleep can interrupt an action before its file checks finish
+    // without changing either the pasteboard owner or the stored card.
+    fileprivate let readRevision: UInt64
+    fileprivate let receiving: Bool
+    var isObserved: Bool { revision != nil }
+
+    func waitForPropagation() async throws {
+      if isObserved { try await Task.sleep(for: .milliseconds(ClipHistory.propagationMilliseconds)) }
+    }
+  }
+
+  func pendingWrite() -> PendingWrite {
+    let current = board.changeCount
+    let revision = current == generation ? observed?.revision : nil
+    return PendingWrite(changeCount: current, revision: revision, readRevision: readRevision,
+                        receiving: pendingChange != nil)
+  }
+
+  // Compare only representations already recorded at the start of the action.
+  // Losing that receipt (pause, exclusion, expiry) must abort an in-flight
+  // action, without probing a paused, excluded or otherwise unknown board.
+  func canReplaceObservedCopy(_ pending: PendingWrite) -> Bool {
+    // An in-progress read has no receipt yet. Don't treat it as an unknown
+    // board that the user explicitly chose to supersede.
+    guard !Task.isCancelled, !pending.receiving, pending == pendingWrite() else { return false }
+    guard pending.isObserved else { return true }
+    let expected = pending.changeCount
+    guard let receipt = observed,
+      let copy = items.first(where: { $0.searchRevision == receipt.revision }) else { return false }
+    let revision = readRevision
+    func active() -> Bool {
+      stillReading(revision) && observed?.revision == receipt.revision
+    }
+    func authorizedItems() -> [NSPasteboardItem]? {
+      // Even fetching the source marker can invoke a lazy provider.
+      guard active(), canRead(expected, source: nil), let entries = board.pasteboardItems,
+        active(), allowed(entries), active(), board.changeCount == expected else { return nil }
+      return entries
+    }
+    guard let live = authorizedItems() else { return false }
     guard live.count == receipt.count, let first = live.first, first.types == receipt.types else {
       if observed?.revision == receipt.revision { observed = nil }
       return false
@@ -1815,22 +1947,25 @@ final class ClipHistory: ObservableObject {
         return Data(value.utf8) == Data(expected.utf8)
       }
       let current = link == nil ? nil : first.string(forType: .URL)
+      guard active() else { return false }
       let value = receipt.types.contains(.string) ? first.string(forType: .string) : current
+      guard active() else { return false }
       matches = same(value, text) && (link.map { same(current, $0) } ?? true)
-        && formats.allSatisfy { first.data(forType: .init($0.key)) == $0.value }
+        && formats.allSatisfy { active() && first.data(forType: .init($0.key)) == $0.value }
     case .image(let data, let type):
-      matches = first.data(forType: .init(type)) == data
+      let current = first.data(forType: .init(type))
+      matches = active() && current == data
     case .files(let urls):
       if receipt.types.contains(.fileURL) {
-        matches = matchesRecordedFiles(urls)
+        matches = matchesRecordedFiles(urls, revision: revision)
       } else {
-        matches = first.string(forType: .URL).flatMap(PasteboardFiles.localURL) == urls.first
+        let current = first.string(forType: .URL)
+        matches = active() && current.flatMap(PasteboardFiles.localURL) == urls.first
       }
     }
     // A second, explicit action can supersede a changed copy. Do not adopt
     // the replacement as a new history entry or undo an in-flight pause.
-    guard !Task.isCancelled, canRead(expected, source: nil), observed?.revision == receipt.revision,
-      let final = board.pasteboardItems, allowed(final), board.changeCount == expected else { return false }
+    guard let final = authorizedItems() else { return false }
     let unchanged = matches && final.count == receipt.count && final.first?.types == receipt.types
     if !unchanged { observed = nil }
     return unchanged
@@ -1843,13 +1978,23 @@ final class ClipHistory: ObservableObject {
 
   @discardableResult
   func write(_ items: [ClipItem], plain: Bool = false) -> Bool {
-    let current = board.changeCount
-    guard let objects = Self.objects(for: items, plain: plain), board.changeCount == current else { return false }
+    write(items, plain: plain, pending: nil) == .copied
+  }
+
+  enum WriteResult { case copied, changed, failed }
+
+  func write(_ items: [ClipItem], plain: Bool = false, pending: PendingWrite?) -> WriteResult {
+    let current = pending?.changeCount ?? board.changeCount
+    guard let objects = Self.objects(for: items, plain: plain) else { return .failed }
+    // Do not publish UI changes or build large batches between the final
+    // comparison and clearContents. Either can let a newer copy arrive.
+    if let pending, !canReplaceObservedCopy(pending) { return .changed }
+    guard board.changeCount == current else { return .changed }
     board.clearContents()
     defer { ignoreCurrent() }
-    guard board.writeObjects(objects) else { return false }
+    guard board.writeObjects(objects) else { return .failed }
     promote(items)
-    return true
+    return .copied
   }
 
   private func promote(_ selection: [ClipItem]) {
@@ -1933,12 +2078,6 @@ final class ClipHistory: ObservableObject {
       // Replaying just the image would drop its CaptureRedactions metadata.
       "local.kyle.dropisland.ocrexclusions.v1",
     ].contains(where: lower.contains)
-  }
-
-  private static func isExcluded(_ entry: NSPasteboardItem) -> Bool {
-    if entry.types.contains(where: { isSensitive($0.rawValue) }) { return true }
-    return entry.types.contains(sourceType)
-      && entry.string(forType: sourceType).map(isSensitive) == true
   }
 
   static func sourceIdentifier(
@@ -2053,6 +2192,9 @@ final class ClipHistory: ObservableObject {
     _ entries: [NSPasteboardItem], waiting: inout Bool, lastAttempt: Bool
   ) -> Snapshot? {
     guard let entry = entries.first else { return nil }
+    // Loading one representation can synchronously cancel the collection.
+    // Stop before requesting any other type or file from its provider.
+    let revision = readRevision
     let count = entries.count
     let images = [
       (NSPasteboard.PasteboardType.png, "PNG"), (.init("public.jpeg"), "JPEG"),
@@ -2064,6 +2206,7 @@ final class ClipHistory: ObservableObject {
     let hasFile = entry.types.contains(.fileURL)
     let hasURL = !hasFile && entry.types.contains(.URL)
     let url = hasURL ? entry.string(forType: .URL) : nil
+    guard stillReading(revision) else { return nil }
     let mixed = hasURL && images.contains { entry.types.contains($0.0) }
     if mixed && url?.isEmpty != false {
       waiting = true
@@ -2084,6 +2227,7 @@ final class ClipHistory: ObservableObject {
             waiting = true
             return nil
           }
+          guard stillReading(revision) else { return nil }
           size += raw.utf8.count
           guard size <= Self.mib, let file = ClipPayload.screenedFile(raw) else { return nil }
           expected.append(file)
@@ -2108,7 +2252,9 @@ final class ClipHistory: ObservableObject {
         payload: .files(urls), byteCount: bytes), url: url)
     }
     for (type, name) in images where entry.types.contains(type) {
-      guard let data = entry.data(forType: type), !data.isEmpty else {
+      let data = entry.data(forType: type)
+      guard stillReading(revision) else { return nil }
+      guard let data, !data.isEmpty else {
         waiting = true
         continue
       }
@@ -2129,13 +2275,15 @@ final class ClipHistory: ObservableObject {
     // If both image and text are advertised, a title arriving first should not
     // permanently turn a picture into a text card.
     if waiting && !lastAttempt { return nil }
-    guard let value = entry.string(forType: .string) ?? url, !value.isEmpty,
+    guard let value = entry.string(forType: .string) ?? url, stillReading(revision), !value.isEmpty,
       value.utf8.count <= 2 * Self.mib, (url?.utf8.count ?? 0) <= Self.mib
     else { return nil }
     var bytes = value.utf8.count + (url?.utf8.count ?? 0)
     var formats: [String: Data] = [:]
     for type in [NSPasteboard.PasteboardType.rtf, .html] where entry.types.contains(type) {
-      if let data = entry.data(forType: type), data.count <= 4 * Self.mib {
+      let data = entry.data(forType: type)
+      guard stillReading(revision) else { return nil }
+      if let data, data.count <= 4 * Self.mib {
         formats[type.rawValue] = data
         bytes += data.count
       }
@@ -2232,6 +2380,7 @@ final class ClipHistory: ObservableObject {
       .filter { $0.pinned && liveIDs.contains($0.id) }.map { ($0.id, $0) })
     let freshPins = items.compactMap { livePins[$0.id] }
     let savedPins = merged.filter { $0.pinned && !liveIDs.contains($0.id) }
+    forgetEvictedCopy(in: merged)
     items = freshPins + savedPins + merged.filter { !$0.pinned }
     // Authentication may finish after a cleanup. Do not eagerly refill the
     // entire hidden history in that case. Cards request their own pixels.

@@ -110,9 +110,10 @@ final class SplitController: NSObject, ObservableObject, NSWindowDelegate {
     activation = workspace.notificationCenter.addObserver(
       forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
     ) { [weak self] note in
+      let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
       MainActor.assumeIsolated {
         guard let self else { return }
-        self.track(note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)
+        self.track(app)
         // Leaving System Settings can activate another app before Islet.
         self.watchOption(self.desktop.model.profile.splitWithOption)
       }
@@ -217,8 +218,9 @@ final class SplitController: NSObject, ObservableObject, NSWindowDelegate {
       // Pass short Option combinations (word navigation, accents, etc.)
       // through to the foreground app. Retain the initial pointer position.
       let timer = Timer(timeInterval: 0.22, repeats: false) { [weak self] timer in
+        let identity = ObjectIdentifier(timer)
         MainActor.assumeIsolated {
-          guard let self, self.optionDelay === timer else { return }
+          guard let self, self.optionDelay.map(ObjectIdentifier.init) == identity else { return }
           self.optionDelay = nil
           if app == NSWorkspace.shared.frontmostApplication {
             self.show(holding: .option, at: origin)

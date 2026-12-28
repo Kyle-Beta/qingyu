@@ -9,7 +9,6 @@ enum FileTools {
     var errorDescription: String? { message }
   }
 
-  private static let fm = FileManager.default
   private static let keys: Set<URLResourceKey> = [
     .isSymbolicLinkKey, .isDirectoryKey, .isRegularFileKey, .fileSizeKey,
   ]
@@ -50,18 +49,19 @@ enum FileTools {
     progress: @escaping (Double) -> Void
   ) async throws -> String {
     try Task.checkCancellation()
+    let fm = FileManager()
     guard output.isFileURL, !fm.fileExists(atPath: output.path) else {
       throw Failure("目标文件已存在或路径无效，请换个文件名。")
     }
     let sources = try roots(inputs)
     if mode == "zip" {
-      try await archive(sources, output: output, progress: progress)
+      try await archive(sources, output: output, fm: fm, progress: progress)
       progress(1)
       return "已打包 \(sources.count) 项"
     }
     guard mode == "stats" || mode == "duplicates" else { throw Failure("未知文件操作。") }
     let duplicates = mode == "duplicates"
-    var scan = Scan()
+    var scan = Scan(fm: fm)
     for (index, source) in sources.enumerated() {
       try scan.collect(source)
       progress((duplicates ? 0.25 : 0.9) * Double(index + 1) / Double(sources.count))
@@ -120,6 +120,7 @@ enum FileTools {
   }
 
   private struct Scan {
+    let fm: FileManager
     var files = [FileEntry]()
     var total: Int64 = 0
     var skipped = 0
@@ -132,7 +133,7 @@ enum FileTools {
       if info.isDirectory == true && info.isSymbolicLink != true {
         var failures = 0
         guard
-          let walker = FileTools.fm.enumerator(
+          let walker = fm.enumerator(
             at: root, includingPropertiesForKeys: Array(FileTools.keys),
             options: [],
             errorHandler: { _, _ in
@@ -219,7 +220,7 @@ enum FileTools {
   }
 
   private static func archive(
-    _ inputs: [URL], output: URL,
+    _ inputs: [URL], output: URL, fm: FileManager,
     progress: @escaping (Double) -> Void
   ) async throws {
     // Keep both the archive and any staging files outside the directories being archived.

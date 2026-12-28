@@ -13,7 +13,7 @@ enum VideoTool {
 
   static func run(
     _ mode: String, input: URL, output: URL,
-    progress: @escaping (Double) -> Void
+    progress: @escaping @Sendable (Double) -> Void
   ) async throws {
     let fm = FileManager.default
     try Task.checkCancellation()
@@ -70,7 +70,7 @@ enum VideoTool {
 
   private static func transcode(
     _ asset: AVAsset, to url: URL, type: AVFileType, preset: String,
-    progress: @escaping (Double) -> Void
+    progress: @escaping @Sendable (Double) -> Void
   ) async throws {
     try Task.checkCancellation()
     guard let session = AVAssetExportSession(asset: asset, presetName: preset),
@@ -79,6 +79,15 @@ enum VideoTool {
       throw Failure("系统不支持转换此视频的编码格式。")
     }
     session.shouldOptimizeForNetworkUse = true
+    try await export(session, to: url, as: type, progress: progress)
+  }
+
+  // Join the observer on failure too. A late callback would update the
+  // progress of the next file in a batch after this export has returned.
+  static func export(
+    _ session: AVAssetExportSession, to url: URL, as type: AVFileType,
+    progress: @escaping @Sendable (Double) -> Void
+  ) async throws {
     let updates = session.states(updateInterval: 0.2)
     let observer = Task {
       for await state in updates {
@@ -88,15 +97,20 @@ enum VideoTool {
         }
       }
     }
-    defer { observer.cancel() }
-    try await session.export(to: url, as: type)
+    do {
+      try await session.export(to: url, as: type)
+    } catch {
+      observer.cancel()
+      await observer.value
+      throw error
+    }
     observer.cancel()
     await observer.value
   }
 
   private static func makeGIF(
     _ asset: AVAsset, range: CMTimeRange, to url: URL,
-    progress: @escaping (Double) -> Void
+    progress: @escaping @Sendable (Double) -> Void
   ) async throws {
     guard range.duration.seconds.isFinite, range.duration.seconds > 0 else {
       throw Failure("无法读取视频时长。")

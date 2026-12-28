@@ -12,17 +12,21 @@ struct StorageSettings: View {
   private static let root = URL.applicationSupportDirectory.appendingPathComponent(
     "local.kyle.DropIsland")
 
-  nonisolated private static func measure(_ directory: URL) -> Int64? {
-    let fm = FileManager.default
-    guard fm.fileExists(atPath: directory.path) else { return 0 }
+  nonisolated static func measure(_ directory: URL) -> Int64? {
+    let fm = FileManager()
+    do {
+      let attributes = try fm.attributesOfItem(atPath: directory.path)
+      guard attributes[.type] as? FileAttributeType == .typeDirectory else { return nil }
+    } catch CocoaError.fileReadNoSuchFile { return 0 }
+    catch { return nil }
     do {
       let keys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]
-      guard try directory.resourceValues(forKeys: keys).isSymbolicLink == false else { return nil }
       let files = try fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: Array(keys))
       return try files.reduce(Int64(0)) { count, url in
         let info = try url.resourceValues(forKeys: keys)
         guard info.isRegularFile == true, info.isSymbolicLink == false else { return count }
-        return count + Int64(info.fileSize ?? 0)
+        guard let bytes = info.fileSize else { throw CocoaError(.fileReadUnknown) }
+        return count + Int64(bytes)
       }
     } catch { return nil }
   }

@@ -1,6 +1,7 @@
 import AVFoundation
 import ScreenCaptureKit
 import SwiftUI
+import Synchronization
 
 // Recording delegates and stream completions can arrive in either order.
 // Keep the two asynchronous controls injectable for offline lifecycle tests.
@@ -23,6 +24,21 @@ final class ScreenRecorder: NSObject, ObservableObject, SCRecordingOutputDelegat
   enum Phase { case idle, configuring, starting, recording, saving }
   @Published private(set) var phase: Phase = .idle
   private weak var model: Model?
+
+  // Resolve the weak reference only on the main actor. ScreenCaptureKit may
+  // invoke its callbacks on a background thread after a session has ended.
+  @MainActor private final class StreamReference {
+    weak var stream: RecordingStream?
+    init(_ stream: RecordingStream) { self.stream = stream }
+  }
+
+  // Delegate callbacks only need identity. Include a generation so an old
+  // queued callback cannot match a new output allocated at the same address.
+  private nonisolated let generation = Atomic<UInt>(0)
+  private nonisolated func identity(_ object: AnyObject?) -> (UInt, ObjectIdentifier?) {
+    (generation.load(ordering: .acquiring), object.map(ObjectIdentifier.init))
+  }
+
   private var stream: RecordingStream?
   private var stopConfirmed = false
   private var output: SCRecordingOutput?
@@ -284,13 +300,14 @@ final class ScreenRecorder: NSObject, ObservableObject, SCRecordingOutputDelegat
 
   private func startCapture(_ capture: RecordingStream, recording: SCRecordingOutput, url: URL) {
     target = url
+    generation.wrappingAdd(1, ordering: .releasing)
     stream = capture
     stopConfirmed = false
     output = recording
     watch("录屏启动超时，请重试。")
-    capture.startCapture { [weak self, weak capture] error in
+    capture.startCapture { [weak self, reference = StreamReference(capture)] error in
       Task { @MainActor in
-        guard let capture else { return }
+        guard let capture = reference.stream else { return }
         guard let self, self.stream === capture, !self.stopConfirmed else {
           // A previously timed-out start may have taken effect after stopCapture.
           if error == nil { capture.stopCapture(completionHandler: nil) }
@@ -342,8 +359,9 @@ final class ScreenRecorder: NSObject, ObservableObject, SCRecordingOutputDelegat
   #endif
 
   nonisolated func recordingOutputDidStartRecording(_ recordingOutput: SCRecordingOutput) {
+    let id = identity(recordingOutput)
     Task { @MainActor in
-      guard output === recordingOutput, phase == .starting else { return }
+      guard identity(output) == id, phase == .starting else { return }
       showStop()
     }
   }
@@ -386,9 +404,10 @@ final class ScreenRecorder: NSObject, ObservableObject, SCRecordingOutputDelegat
   }
 
   private func requestStop(_ capture: RecordingStream, request: Task<Void, Never>?) {
-    capture.stopCapture { [weak self, weak capture] error in
+    capture.stopCapture { [weak self, reference = StreamReference(capture)] error in
       Task { @MainActor in
-        guard let self, let capture, self.stream === capture, !self.stopConfirmed else { return }
+        guard let self, let capture = reference.stream, self.stream === capture,
+              !self.stopConfirmed else { return }
         if let error {
           guard let request, self.deadline == request else { return }
           self.showStop(warning: "停止录屏失败，请重试。" + error.localizedDescription)
@@ -403,8 +422,9 @@ final class ScreenRecorder: NSObject, ObservableObject, SCRecordingOutputDelegat
 
   // stopCapture may return before the MP4 has been finalized.
   nonisolated func recordingOutputDidFinishRecording(_ recordingOutput: SCRecordingOutput) {
+    let id = identity(recordingOutput)
     Task { @MainActor in
-      guard output === recordingOutput, let file = target, let finishedStream = stream else { return }
+      guard identity(output) == id, let file = target, let finishedStream = stream else { return }
       clearStopWarning()
       let stopped = phase == .saving
       phase = .saving
@@ -417,18 +437,19 @@ final class ScreenRecorder: NSObject, ObservableObject, SCRecordingOutputDelegat
       watch("录屏文件验证超时，请检查保存目录。")
       do {
         try await Self.validateRecording(file)
-        guard output === recordingOutput else { return }
+        guard identity(output) == id else { return }
         finish(error: nil)
       } catch {
-        guard output === recordingOutput else { return }
+        guard identity(output) == id else { return }
         finish(error: "录屏文件验证失败，" + error.localizedDescription)
       }
     }
   }
 
   nonisolated func recordingOutput(_ recordingOutput: SCRecordingOutput, didFailWithError error: Error) {
+    let id = identity(recordingOutput)
     Task { @MainActor in
-      guard output === recordingOutput, stream != nil else { return }
+      guard identity(output) == id, stream != nil else { return }
       if !stopConfirmed { stream?.stopCapture(completionHandler: nil) }
       stream = nil
       finish(error: "录屏失败，" + error.localizedDescription)
@@ -436,7 +457,11 @@ final class ScreenRecorder: NSObject, ObservableObject, SCRecordingOutputDelegat
   }
 
   nonisolated func stream(_ stream: SCStream, didStopWithError error: Error) {
-    Task { @MainActor in streamStopped(stream, error: error) }
+    let id = identity(stream)
+    Task { @MainActor in
+      guard let current = self.stream, identity(current) == id else { return }
+      streamStopped(current, error: error)
+    }
   }
 
   func streamStopped(_ capture: RecordingStream, error: Error) {

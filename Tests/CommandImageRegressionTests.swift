@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 
 @MainActor
 func checkCommandImages(in scratch: URL) async throws {
@@ -265,8 +266,13 @@ func checkCommandImages(in scratch: URL) async throws {
     board.clearContents()
     precondition(board.setString("Unchanged", forType: .string))
     history.poll()
+    precondition(history.pendingWrite().isObserved)
+    // The two-process tests exercise the receipt directly. Also verify that
+    // both production copy paths actually wait before replacing a known copy.
+    let started = ContinuousClock.now
     search.execute(.clips, key: key, in: palette, process: false)
     await palette.fileAction?.value
+    precondition(started.duration(to: .now) >= .milliseconds(16))
     precondition(PasteboardFiles.read(board, matching: [url]) == [url])
     print("PASS · search checks image copies before writing and preserves newer clipboard data or searches")
     palette.load(CommandInput(replaced))
@@ -347,11 +353,23 @@ func checkCommandImages(in scratch: URL) async throws {
     await copying?.value
     precondition(copying != nil && board.changeCount != before && model.empty)
     clips.toggle()
+    board.clearContents()
+    precondition(board.setString("Before strip write", forType: .string))
+    history.poll()
+    precondition(history.pendingWrite().isObserved)
     let previous = board.changeCount
+    let started = ContinuousClock.now
+    var finished: ContinuousClock.Instant?
+    let subscription = clips.state.$feedback.dropFirst().sink { feedback in
+      if feedback != ClipState.checkingImages && finished == nil { finished = .now }
+    }
     clips.state.commit([card], false, true)
     model.switchGroup(group)
     try await wait { clips.state.feedback != ClipState.checkingImages }
+    subscription.cancel()
+    precondition(finished.map { started.duration(to: $0) >= .milliseconds(16) } == true)
     precondition(!clips.isVisible && board.changeCount != previous && PasteboardFiles.read(board, matching: [url]) == [url])
+    print("PASS · both search and strip wait for propagation before writing an observed clipboard")
     print("PASS · switching groups cancels pending file commands but preserves clipboard-only copies")
   }
 

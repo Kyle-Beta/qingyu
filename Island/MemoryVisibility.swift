@@ -5,7 +5,13 @@ import SwiftUI
 // Keep only suspension reasons across page replacements, never app information.
 @MainActor final class MemorySessionMonitor: NSObject {
   static let shared = MemorySessionMonitor(
-    workspace: NSWorkspace.shared.notificationCenter, screen: DistributedNotificationCenter.default())
+    workspace: NSWorkspace.shared.notificationCenter, screen: DistributedNotificationCenter.default(),
+    initialSession: { currentSession })
+  static var currentSession: (locked: Bool, offConsole: Bool) {
+    let session = CGSessionCopyCurrentDictionary() as NSDictionary?
+    return (session?["CGSSessionScreenIsLocked"] as? Bool == true,
+            session?[kCGSessionOnConsoleKey] as? Bool == false)
+  }
   private static let workspaceEvents = [
     (NSWorkspace.willSleepNotification, NSWorkspace.didWakeNotification),
     (NSWorkspace.screensDidSleepNotification, NSWorkspace.screensDidWakeNotification),
@@ -16,7 +22,8 @@ import SwiftUI
   private var suspended = Set<Notification.Name>()
   @Published private(set) var active = true
 
-  init(workspace: NotificationCenter, screen: NotificationCenter) {
+  init(workspace: NotificationCenter, screen: NotificationCenter,
+       initialSession: () -> (locked: Bool, offConsole: Bool) = { (false, false) }) {
     super.init()
     let update = #selector(receive(_:))
     for (pause, resume) in Self.workspaceEvents {
@@ -33,6 +40,12 @@ import SwiftUI
         screen.addObserver(self, selector: update, name: name, object: nil)
       }
     }
+    // A login item may start after a lock or user switch. Subscribe before
+    // checking once so the next transition cannot be missed.
+    let initial = initialSession()
+    if initial.locked { suspended.insert(lock) }
+    if initial.offConsole { suspended.insert(NSWorkspace.sessionDidResignActiveNotification) }
+    active = suspended.isEmpty
   }
 
   @objc private func receive(_ note: Notification) {

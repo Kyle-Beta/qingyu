@@ -158,7 +158,7 @@ enum SettingsPane: String, CaseIterable {
     case .organizer: ("folder", "文件夹 规则 下载")
     case .permissions: ("hand.raised", "辅助功能 屏幕录制 Chrome 自动化 授权")
     case .data: ("internaldrive", "内存清理 清理内存 释放 缓存 内存概览 高占用应用 memory RAM 容量 空间 导入 导出 配置 重置 默认 备份")
-    case .about: ("info.circle", "版本 检查更新 升级 GitHub")
+    case .about: ("info.circle", "版本 构建标识 运行位置 访达 检查更新 升级 GitHub")
     }
   }
 }
@@ -171,6 +171,7 @@ struct PreferencesView: View {
   @FocusState private var navigating: Bool
   @State private var hoveredPane: SettingsPane?
   @State private var updateResult: ReleaseUpdates.Result?
+  @State private var buildID: String?
   @State private var confirmClips = false
   @State private var confirmShelf = false
   @State private var checkingUpdate = false
@@ -181,6 +182,12 @@ struct PreferencesView: View {
   private static let name = "轻屿"
   private static let version =
     Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
+  private static let versionLabel: String = {
+    guard !version.isEmpty else { return "本地测试" }
+    guard let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String
+    else { return version }
+    return "\(version)（\(build)）"
+  }()
 
   private var matches: [SettingsPane] {
     let query = state.query.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -342,7 +349,22 @@ struct PreferencesView: View {
 
   @ViewBuilder private var about: some View {
     Section {
-      LabeledContent(Self.name, value: "版本 " + Self.version)
+      LabeledContent(Self.name, value: Self.versionLabel)
+        .task {
+          guard buildID == nil, let id = await InstalledUpdate.runningBuildID(),
+            !Task.isCancelled else { return }
+          buildID = id
+        }
+      if let buildID {
+        LabeledContent("构建标识") {
+          Text(verbatim: buildID).monospaced().textSelection(.enabled)
+        }.help("同一版本的不同构建可以通过此标识区分")
+      }
+      LabeledContent("运行位置") {
+        Button("在访达中显示") {
+          NSWorkspace.shared.activateFileViewerSelecting([Bundle.main.bundleURL])
+        }
+      }
     }
     Section("版本更新") {
       HStack {
@@ -383,7 +405,10 @@ struct PreferencesView: View {
           Text(updateMessage).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         }
       case .current:
-        Text("当前已是最新版。").foregroundStyle(.secondary)
+        Text("当前版本号与 GitHub 最新发布版相同。").foregroundStyle(.secondary)
+      case .aheadOfRelease(let version):
+        Text("当前版本号高于 GitHub 最新发布版 \(version)，无需更新。")
+          .foregroundStyle(.secondary)
       case .rateLimited:
         Text("GitHub 暂时限制了查询次数，请稍后重试或打开发布页。")
           .foregroundStyle(.secondary)
@@ -402,7 +427,7 @@ struct PreferencesView: View {
     Section("启动与提醒") {
       Toggle(
         "登录时启动",
-        isOn: Binding(get: { state.status == .enabled }, set: state.setEnabled)
+        isOn: Binding(get: { state.status == .enabled }, set: { state.setEnabled($0) })
       )
 
       if state.status == .requiresApproval {
@@ -527,7 +552,10 @@ struct PreferencesView: View {
         }
       }
       Toggle("本机加密备份，重启后恢复历史和分组", isOn: Binding(
-        get: { model.backupClips }, set: { if $0 { model.backupClips = true } else { confirmClips = true } }))
+        get: { model.backupClips }, set: { enabled in
+          if !enabled { confirmClips = true }
+          else if model.clipBackupError.isEmpty || model.backupNow() { model.backupClips = true }
+        }))
         .alert("删除本机剪贴板备份？", isPresented: $confirmClips) {
           Button("取消", role: .cancel) {}
           Button("关闭并删除备份", role: .destructive) { model.backupClips = false }
@@ -535,6 +563,9 @@ struct PreferencesView: View {
         .help("关闭会删除本机备份，当前历史保留到退出。")
       if !model.clipBackupError.isEmpty {
         Text(model.clipBackupError).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+        if model.clipBackupError == ClipBackup.eraseFailure {
+          Button("重试删除旧备份") { _ = model.backupNow() }
+        }
       }
       if state.readBlocked {
         Text("系统已阻止读取。请在系统设置中允许轻屿从其他 App 粘贴。")

@@ -4,6 +4,14 @@ import Foundation
 struct InstalledUpdateTests {
   @MainActor
   static func main() async throws {
+    let build = await InstalledUpdate.runningBuildID()
+    #if arch(arm64)
+    precondition(build != nil, "The signed test executable should have a build ID")
+    #endif
+    if let build {
+      let repeated = await InstalledUpdate.runningBuildID()
+      precondition(build == repeated && build.count == 12 && build.allSatisfy(\.isHexDigit))
+    }
     let page = ReleaseUpdates.releases.appendingPathComponent("tag/v2.10.6")
     let url = try InstalledUpdate.downloadURL(version: "2.10.6", releaseURL: page)
     precondition(url.path.contains("/download/v2.10.6/qingyu-2.10.6-macOS-"))

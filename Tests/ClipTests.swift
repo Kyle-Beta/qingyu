@@ -21,17 +21,125 @@ struct ClipTests {
   private final class LazyFile: NSObject, NSPasteboardItemDataProvider {
     let file: URL
     let replacement: URL?
+    private(set) var requests = 0
     init(_ file: URL, replacingFirstWith replacement: URL?) {
       self.file = file
       self.replacement = replacement
     }
     func pasteboard(_ board: NSPasteboard?, item: NSPasteboardItem,
                     provideDataForType type: NSPasteboard.PasteboardType) {
+      requests += 1
       if let replacement {
         precondition(board?.setString(replacement.absoluteString, forType: .fileURL) == true)
       }
       precondition(item.setString(file.absoluteString, forType: type))
     }
+  }
+
+  @MainActor private final class InterruptingProvider: NSObject, NSPasteboardItemDataProvider {
+    let supply: @MainActor (NSPasteboard.PasteboardType) -> String
+    private(set) var requests = 0
+    init(_ supply: @escaping @MainActor (NSPasteboard.PasteboardType) -> String) {
+      self.supply = supply
+    }
+    private func answer(_ type: NSPasteboard.PasteboardType) -> String {
+      requests += 1
+      return supply(type)
+    }
+    nonisolated func pasteboard(_ board: NSPasteboard?, item: NSPasteboardItem,
+                                provideDataForType type: NSPasteboard.PasteboardType) {
+      let value = MainActor.assumeIsolated { answer(type) }
+      precondition(item.setString(value, forType: type))
+    }
+    // addTypes(_:owner:) uses the original pasteboard owner callback.
+    @objc func pasteboard(_ board: NSPasteboard, provideDataForType type: NSPasteboard.PasteboardType) {
+      precondition(board.setString(answer(type), forType: type))
+    }
+  }
+
+  private static func checkInterruptedReads(on board: NSPasteboard) async throws {
+    let copies: [(String, [NSPasteboard.PasteboardType])] = [
+      ("test.owner", [.init("org.nspasteboard.source"), .string]),
+      ("https://example.invalid/", [.URL, .string]),
+      ("Synthetic", [.string, .rtf, .html]),
+      (String(repeating: "Synthetic ", count: 18_000), [.string]),
+      ("", [.fileURL]),
+    ]
+    for shared in [false, true] {
+      for ignore in [true, false] {
+        for (value, types) in copies {
+          let history = ClipHistory(board: board, shared: shared)
+          let provider = InterruptingProvider { [weak history] _ in
+            if ignore { history?.ignoreCurrent() } else { history?.cancelPendingRead() }
+            return value
+          }
+          let item = NSPasteboardItem()
+          precondition(item.setDataProvider(provider, forTypes: types))
+          board.clearContents()
+          precondition(board.writeObjects([item]) && provider.requests == 0)
+          let generation = board.changeCount
+          history.poll()
+          let deadline = ContinuousClock.now + .seconds(3)
+          while provider.requests == 0 && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(2))
+          }
+          // The first requested representation cancelled the transaction.
+          // Even other formats declared on this same item must stay unread.
+          precondition(provider.requests == 1 && !history.isScreening && history.pendingChange == nil)
+          if value.isEmpty {
+            // An empty URL would normally schedule a retry after 60 ms.
+            let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            precondition(board.setString(file.absoluteString, forType: .fileURL))
+            try await Task.sleep(for: .milliseconds(150))
+          }
+          history.poll()
+          precondition(board.changeCount == generation && history.items.isEmpty && !history.pendingWrite().isObserved)
+          board.clearContents()
+          precondition(board.setString("Next", forType: .string))
+          history.poll()
+          while history.pendingChange != nil && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(2))
+          }
+          precondition(history.items.map(\.title) == ["Next"])
+        }
+      }
+    }
+    print("PASS · cancelling inside a lazy provider prevents recording, screening and retries for that owner only")
+  }
+
+  private static func checkInterruptedWrites(on board: NSPasteboard) {
+    let values: [NSPasteboard.PasteboardType: String] = [
+      .URL: "https://example.invalid/", .string: "Synthetic",
+      .html: "<p>Synthetic</p>", .rtf: "{\\rtf1\\ansi Synthetic}",
+      .fileURL: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).absoluteString,
+    ]
+    let rich: [NSPasteboard.PasteboardType] = [.URL, .string, .html, .rtf]
+    for ignore in [true, false] {
+      for promised in [rich, Array(rich.dropFirst()), Array(rich.dropFirst(2)), [.fileURL]] {
+        let history = ClipHistory(board: board)
+        let provider = InterruptingProvider { [weak history] type in
+          if ignore { history?.ignoreCurrent() } else { history?.cancelPendingRead() }
+          return values[type]!
+        }
+        board.clearContents()
+        for type in promised == [.fileURL] ? promised : rich {
+          precondition(board.setString(values[type]!, forType: type))
+        }
+        history.poll()
+        let pending = history.pendingWrite()
+        precondition(pending.isObserved && history.canReplaceObservedCopy(pending))
+        // Promise exactly the same bytes and types under the existing owner.
+        // Only the cancellation in the first callback should prevent a write.
+        board.addTypes(promised, owner: provider)
+        precondition(history.write(history.items, pending: pending) == .changed)
+        precondition(provider.requests == 1 && board.changeCount == pending.changeCount)
+        if ignore {
+          let fresh = history.pendingWrite()
+          precondition(!fresh.isObserved && history.canReplaceObservedCopy(fresh) && provider.requests == 1)
+        }
+      }
+    }
+    print("PASS · cancelling a write check stops at the first promised URL, text, rich format or file batch")
   }
 
   private static func checkFileCopies(on board: NSPasteboard, in scratch: URL) async throws {
@@ -76,9 +184,26 @@ struct ClipTests {
 
     let blocked = ClipHistory(board: board)
     let base = other.absoluteString
+    precondition(PasteboardFiles.localURL("file:///") != nil && PasteboardFiles.localURL("file:///a") != nil)
+    // Check controls before Foundation can encode them as filename bytes.
+    for control in ["\0", "\t", "\n", "\u{1f}", "\u{7f}"] {
+      precondition(PasteboardFiles.localURL(base + control) == nil)
+    }
+    for (raw, escaped) in [("\t", "%09"), ("\u{7f}", "%7F")] {
+      board.clearContents()
+      precondition(board.setString(base + raw, forType: .fileURL))
+      blocked.poll()
+      precondition(blocked.items.isEmpty)
+      precondition(PasteboardFiles.localURL(base + escaped)?.lastPathComponent == other.lastPathComponent + raw)
+    }
+    for sequence in ["%00", "%2F", "%2f"] {
+      precondition(PasteboardFiles.localURL(base + sequence) == nil)
+      let literal = base + "%25" + sequence.dropFirst()
+      precondition(PasteboardFiles.localURL(literal)?.lastPathComponent == other.lastPathComponent + sequence)
+    }
     let sensitive = scratch.appendingPathComponent("sk-" + String(repeating: "X", count: 24))
     for raw in ["https://example.invalid/", "file:relative.txt", base + "?query", base + "#fragment",
-                base + "%00.txt", base + "%2Fname", sensitive.absoluteString] {
+                base + "%00.txt", base + "%2Fname", base + "%2fname", sensitive.absoluteString] {
       let invalid = NSPasteboardItem()
       precondition(invalid.setString(raw, forType: .fileURL))
       precondition(invalid.setString("Title", forType: .string))
@@ -217,18 +342,20 @@ struct ClipTests {
     defer { board.releaseGlobally() }
     let staging = NSPasteboard.withUniqueName()
     defer { staging.releaseGlobally() }
+    try await checkInterruptedReads(on: staging)
+    checkInterruptedWrites(on: staging)
     do {
       let watcher = ClipHistory(board: staging)
       staging.clearContents()
       precondition(staging.setData(Data([0xef, 0xbb, 0xbf]) + Data("含字节顺序标记".utf8), forType: .string))
       watcher.poll()
-      precondition(watcher.canReplaceObservedCopy(staging.changeCount))
-      for mode in ["text", "representation", "concealed", "paused", "ignored", "excluded"] {
+      precondition(watcher.canReplaceObservedCopy(watcher.pendingWrite()))
+      for mode in ["text", "representation", "concealed", "paused", "ignored", "excluded", "removed", "expired"] {
         staging.clearContents()
         precondition(staging.setString("原有内容 e\u{301}", forType: .string))
         watcher.poll()
-        let receipt = staging.changeCount
-        precondition(watcher.canReplaceObservedCopy(receipt))
+        let receipt = watcher.pendingWrite()
+        precondition(receipt.isObserved && watcher.canReplaceObservedCopy(receipt))
         switch mode {
         case "representation": precondition(staging.setString("html", forType: .html))
         case "concealed": precondition(staging.setData(Data(), forType: .init("org.nspasteboard.ConcealedType")))
@@ -236,15 +363,98 @@ struct ClipTests {
           if mode == "paused" { watcher.prepareForDisplay(recording: false, lifetime: 0) }
           if mode == "ignored" { watcher.ignoreCurrent() }
           if mode == "excluded" { watcher.excludedApps = ["example.private"] }
+          if mode == "removed" { watcher.remove(watcher.items[0].id) }
+          if mode == "expired" { watcher.expire(before: Date().addingTimeInterval(1)) }
           precondition(staging.setString("原有内容 é", forType: .string))
         }
-        precondition(staging.changeCount == receipt)
-        // After pause or exclusion there is no authorized copy to compare.
-        let skipped = ["paused", "ignored", "excluded"].contains(mode)
-        precondition(watcher.canReplaceObservedCopy(receipt) == skipped)
-        precondition(watcher.canReplaceObservedCopy(receipt) == (mode != "concealed"))
+        precondition(staging.changeCount == receipt.changeCount)
+        precondition(!watcher.canReplaceObservedCopy(receipt))
+        // Only a new explicit action can supersede a changed copy. After a
+        // pause or removal, it must not request the old representation.
+        let next = watcher.pendingWrite()
+        precondition(next.isObserved == (mode == "concealed"))
+        precondition(watcher.canReplaceObservedCopy(next) == (mode != "concealed"))
       }
       print("PASS · delayed copy checks only recorded bytes, blocks late privacy markers and allows explicit reselection")
+    }
+    for mode in ["capacity", "backup", "undo"] {
+      let watcher = ClipHistory(board: staging)
+      staging.clearContents()
+      precondition(staging.setString("Pinned", forType: .string))
+      watcher.poll()
+      watcher.togglePin(watcher.items[0].id)
+      let pinned = watcher.items[0]
+      if mode != "capacity" { watcher.remove(pinned.id) }
+      staging.clearContents()
+      precondition(staging.setString("Current", forType: .string))
+      watcher.poll()
+      let pending = watcher.pendingWrite()
+      precondition(pending.isObserved)
+      watcher.capacity = 1
+      if mode == "backup" { _ = watcher.restoreBackup([pinned], removed: [], lifetime: 0) }
+      if mode == "undo" {
+        let boundary = ClipHistory.BackupBoundary(watcher.items)
+        _ = watcher.restore([(0, pinned)], lifetime: 0, backup: boundary)
+      }
+      precondition(watcher.items.map(\.id) == [pinned.id])
+      precondition(!watcher.canReplaceObservedCopy(pending))
+      let next = watcher.pendingWrite()
+      precondition(!next.isObserved && watcher.canReplaceObservedCopy(next))
+    }
+    print("PASS · eviction during capacity changes, restoration or undo invalidates only an outstanding write")
+    do {
+      let watcher = ClipHistory(board: staging)
+      watcher.excludedApps = ["test.excluded"]
+      for source in ["test.password", "test.excluded", "test.allowed"] {
+        let entries = ["test.first", source].map { identifier in
+          let item = NSPasteboardItem()
+          precondition(item.setString("Synthetic", forType: .string))
+          precondition(item.setString(identifier, forType: .init("org.nspasteboard.source")))
+          return item
+        }
+        staging.clearContents()
+        precondition(staging.writeObjects(entries))
+        watcher.poll()
+        precondition(watcher.pendingWrite().isObserved == (source == "test.allowed"))
+      }
+      print("PASS · entries with identical types still check the source of every item")
+    }
+    do {
+      let watcher = ClipHistory(board: staging)
+      let promised = NSPasteboardItem()
+      let provider = LazyFile(URL(filePath: "/tmp/synthetic.txt"), replacingFirstWith: nil)
+      precondition(promised.setDataProvider(provider, forTypes: [.fileURL]))
+      staging.clearContents()
+      precondition(staging.writeObjects([promised]))
+      let unknown = watcher.pendingWrite()
+      precondition(!unknown.isObserved && watcher.canReplaceObservedCopy(unknown))
+      watcher.prepareForDisplay(recording: false, lifetime: 0)
+      let paused = watcher.pendingWrite()
+      precondition(!paused.isObserved && watcher.canReplaceObservedCopy(paused))
+      precondition(provider.requests == 0)
+
+      staging.clearContents()
+      precondition(staging.setString("Synthetic", forType: .string))
+      watcher.poll()
+      let receipt = watcher.pendingWrite()
+      let cancelled = Task {
+        try await receipt.waitForPropagation()
+        return watcher.write(watcher.items, pending: receipt)
+      }
+      cancelled.cancel()
+      do {
+        _ = try await cancelled.value
+        preconditionFailure("Cancelled confirmation reached the write")
+      } catch is CancellationError {}
+      precondition(staging.changeCount == receipt.changeCount)
+      // A command can be suspended outside ClipHistory when the display
+      // sleeps. Its old receipt must expire even if the owner never changed.
+      watcher.cancelPendingRead()
+      precondition(watcher.write(watcher.items, pending: receipt) == .changed)
+      precondition(staging.changeCount == receipt.changeCount)
+      let resumed = watcher.pendingWrite()
+      precondition(resumed.isObserved && watcher.canReplaceObservedCopy(resumed))
+      print("PASS · unobserved and paused writes skip promised data, cancellation prevents pending writes")
     }
     board.setString("before launch", forType: .string)
     let history = ClipHistory(board: board)
