@@ -24,6 +24,8 @@ struct MemoryOverview: View {
 struct MemoryDetail: View {
   @ObservedObject var model: Model
   let snapshot: MemorySnapshot?
+  @State private var activeRequest: MemoryAppControl.Target?
+  @State private var feedback = ""
 
   var body: some View {
     let cleanup = model.memoryCleanup
@@ -69,7 +71,39 @@ struct MemoryDetail: View {
       } else {
         ProgressView("正在读取内存…").controlSize(.small).frame(maxHeight: .infinity)
       }
+      if !feedback.isEmpty {
+        Text(feedback).font(.caption).foregroundStyle(.secondary)
+          .frame(maxWidth: .infinity, alignment: .leading).lineLimit(2)
+      }
     }.font(.system(size: 12)).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+  }
+
+  private func confirmForce(_ target: MemoryAppControl.Target) {
+    guard model.showingMemory, activeRequest == nil else { return }
+    let alert = NSAlert()
+    alert.alertStyle = .warning
+    alert.messageText = "强制退出「\(target.name)」？"
+    alert.informativeText = "强制退出可能丢失未保存的数据。建议优先正常退出。"
+    alert.addButton(withTitle: "取消").keyEquivalent = "\r"
+    let action = alert.addButton(withTitle: "强制退出")
+    action.hasDestructiveAction = true
+    action.keyEquivalent = ""
+    alert.window.level = .popUpMenu
+    NSApp.activate(ignoringOtherApps: true)
+    if alert.runModal() == .alertSecondButtonReturn {
+      quit(target, mode: .forceConfirmed)
+    }
+  }
+
+  private func quit(_ target: MemoryAppControl.Target, mode: MemoryAppControl.Mode) {
+    guard model.showingMemory, activeRequest == nil else { return }
+    activeRequest = target
+    feedback = "正在请求退出「\(target.name)」…"
+    Task { @MainActor in
+      let result = await MemoryAppControl.request(target, mode: mode)
+      activeRequest = nil
+      feedback = result.text(name: target.name, mode: mode)
+    }
   }
 
   private func breakdown(_ system: SystemMemory) -> some View {
@@ -121,11 +155,29 @@ struct MemoryDetail: View {
         .frame(maxWidth: .infinity, alignment: .leading).help(row.name)
       ProgressView(value: Double(row.bytes), total: Double(largest))
         .progressViewStyle(.linear).controlSize(.small).tint(ButtonTheme.current.color)
-        .frame(width: model.profile.size == .compact ? 90 : 120)
+        .frame(width: model.profile.size == .compact ? 52 : 84)
         .accessibilityHidden(true).help("相对于列表中占用最高的应用")
-      Text(value).monospacedDigit().frame(width: 78, alignment: .trailing)
+      Text(value).monospacedDigit().frame(width: 74, alignment: .trailing)
+      if let target = row.quitTarget {
+        Menu {
+          Button("正常退出") { quit(target, mode: .normal) }
+          Button("强制退出…", role: .destructive) { confirmForce(target) }
+        } label: {
+          Text(activeRequest?.matches(target) == true ? "退出中" : "退出")
+            .font(.system(size: 11, weight: .medium))
+        }
+        .menuStyle(.borderlessButton).menuIndicator(.visible)
+        .fixedSize().disabled(activeRequest != nil || model.memoryCleanup.running)
+        .accessibilityLabel("退出应用 " + row.name)
+        .help("正常退出或确认后强制退出")
+        .frame(width: 56, alignment: .trailing)
+      } else {
+        Text("受保护").font(.system(size: 10)).foregroundStyle(.secondary)
+          .frame(width: 56, alignment: .trailing)
+          .help("仅允许关闭应用程序目录中当前用户运行的普通应用。系统关键应用、后台进程及轻屿不可操作。")
+      }
     }
     .frame(height: 29).padding(.horizontal, 5)
-    .accessibilityElement(children: .combine)
+    .accessibilityElement(children: .contain)
   }
 }
