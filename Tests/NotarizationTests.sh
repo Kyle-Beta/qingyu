@@ -99,7 +99,7 @@ cp Build/Info.plist "$work/reference.plist"
 plutil -replace CFBundleShortVersionString -string 3.0.0 "$work/reference.plist"
 plutil -replace CFBundleVersion -string 45 "$work/reference.plist"
 cp "$work/reference.plist" "$info"
-for item in MacOS/DropIsland Resources/{island-run,island-ai-hook,Islet.icns} _CodeSignature/CodeResources; do
+for item in MacOS/DropIsland Resources/{island-run,island-ai-hook,Islet.icns,install-latest.sh} _CodeSignature/CodeResources; do
   echo fixture > "$app/Contents/$item"
 done
 chmod +x "$app/Contents/MacOS/DropIsland" "$app/Contents/Resources/"island-*

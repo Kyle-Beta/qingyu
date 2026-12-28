@@ -23,6 +23,58 @@ struct InstalledUpdateTests {
     precondition((try? InstalledUpdate.downloadURL(version: "2.10.6",
       releaseURL: URL(string: "https://example.com/tag/v2.10.6")!)) == nil)
 
+    // Exercise the actual system Bash entrypoint with a disposable fixture.
+    // It has no real application identity and only reports its argument list.
+    do {
+      let fm = FileManager.default
+      let root = fm.temporaryDirectory.appendingPathComponent("Islet script QA " + UUID().uuidString)
+      defer { try? fm.removeItem(at: root) }
+      let bundle = root.appendingPathComponent("Islet.app")
+      let resources = bundle.appendingPathComponent("Contents/Resources")
+      let executable = bundle.appendingPathComponent("Contents/MacOS/DropIsland")
+      let stage = root.appendingPathComponent(".qingyu-update-" + UUID().uuidString)
+      try fm.createDirectory(at: resources, withIntermediateDirectories: true)
+      try fm.createDirectory(at: executable.deletingLastPathComponent(), withIntermediateDirectories: true)
+      try fm.createDirectory(at: stage, withIntermediateDirectories: false,
+        attributes: [.posixPermissions: 0o700])
+      let script = resources.appendingPathComponent("install-latest.sh")
+      try fm.copyItem(at: URL(fileURLWithPath: fm.currentDirectoryPath)
+        .appendingPathComponent("install-latest.sh"), to: script)
+      try Data("#!/bin/bash\nprintf '%s\\n' \"$@\"\n".utf8).write(to: executable)
+      precondition(chmod(executable.path, 0o700) == 0)
+      func run(_ args: [String]) throws -> (Int32, String) {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/bash")
+        process.arguments = args
+        process.environment = ["PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL": "en_US.UTF-8"]
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        process.standardError = FileHandle.nullDevice
+        process.standardInput = FileHandle.nullDevice
+        try process.run()
+        process.waitUntilExit()
+        return (process.terminationStatus,
+                String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self))
+      }
+      let arguments = InstalledUpdate.scriptArguments(script: script, pid: getpid(), stage: stage,
+                                                       version: "3.1.1")
+      let valid = try run(arguments)
+      precondition(valid.0 == 0 && valid.1.split(separator: "\n").map(String.init) ==
+        [InstalledUpdate.helperFlag, String(getpid()), stage.path, "3.1.1"])
+      let invalidParent = try run(InstalledUpdate.scriptArguments(script: script, pid: 1, stage: stage,
+                                                       version: "3.1.1"))
+      precondition(invalidParent.0 != 0 && invalidParent.1.isEmpty)
+      let invalidStage = try run(InstalledUpdate.scriptArguments(script: script, pid: getpid(),
+                                                           stage: root, version: "3.1.1"))
+      precondition(invalidStage.0 != 0 && invalidStage.1.isEmpty)
+      let invalidVersion = try run(InstalledUpdate.scriptArguments(script: script, pid: getpid(),
+                                                             stage: stage, version: "not-a-version"))
+      precondition(invalidVersion.0 != 0 && invalidVersion.1.isEmpty)
+      let extraArgument = try run(arguments + ["unexpected"])
+      precondition(extraArgument.0 != 0 && extraArgument.1.isEmpty)
+      print("PASS · bundled script passes exact parent, stage and version to native helper; rejects malformed input")
+    }
+
     let acknowledgement = InstalledUpdate.launchAcknowledgement(pid: 42, version: "3.0.7")
     precondition(InstalledUpdate.launchAcknowledgementMatches(acknowledgement, pid: 42, version: "3.0.7"))
     precondition(!InstalledUpdate.launchAcknowledgementMatches(acknowledgement, pid: 43, version: "3.0.7"))

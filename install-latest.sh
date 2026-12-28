@@ -11,6 +11,23 @@ bundle_id='local.kyle.DropIsland'
 requirement='identifier "local.kyle.DropIsland" and anchor apple generic and certificate leaf[subject.OU] = "52VML775QX"'
 fail() { printf 'Islet: %s\n' "$*" >&2; exit 1; }
 usage() { echo '用法：bash install-latest.sh [--verify-only | --list-apps | --app "/Applications/Islet.app"]'; }
+# Internal application entry. Only dispatch the already prepared transaction
+# to the current signed native updater. This is NOT the interactive CLI
+# installer: no second download, alternative extraction or security fallback.
+# The native helper revalidates the stage, parent, signature, version,
+# Gatekeeper assessment and restart before/after the atomic replacement.
+if [[ "${1:-}" == --prepared-update ]]; then
+  [[ $# == 4 ]] || fail "应用内安装参数无效。"
+  [[ "$2" =~ ^[1-9][0-9]{0,9}$ && "$2" -gt 1 &&
+     ( "$PPID" == "$2" || "$PPID" == 1 ) ]] || fail "应用内安装父进程无效。"
+  [[ "$4" =~ ^(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$ ]] || fail "应用内安装版本无效。"
+  [[ "${BASH_SOURCE[0]}" == /*/Contents/Resources/install-latest.sh ]] || fail "仅支持应用内置安装脚本。"
+  bundle="${BASH_SOURCE[0]%/Contents/Resources/install-latest.sh}"
+  case "${bundle##*/}" in Islet.app|轻屿.app) ;; *) fail "应用路径无效。" ;; esac
+  [[ "$3" == "${bundle%/*}"/.qingyu-update-* && -d "$3" && ! -L "$3" &&
+     -x "$bundle/Contents/MacOS/DropIsland" ]] || fail "应用内暂存目录无效。"
+  exec "$bundle/Contents/MacOS/DropIsland" --qingyu-install-update "$2" "$3" "$4"
+fi
 mode=install
 requested=""
 case "${1:-}" in

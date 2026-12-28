@@ -66,12 +66,30 @@ enum InstalledUpdate {
     func discard() { try? FileManager.default.removeItem(at: stage) }
     func startHelper() throws {
       try InstalledUpdate.validate(stage: stage, beside: target)
+      // The script is sealed inside the running signed application. The
+      // internal entry only dispatches this prepared transaction to the same
+      // native helper, preserving both Gatekeeper checks and restart rollback.
+      try InstalledUpdate.verify(target: target, candidate: candidate, version: version)
+      let script = target.appendingPathComponent("Contents/Resources/install-latest.sh")
+      let resources = try script.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+      guard resources.isRegularFile == true, resources.isSymbolicLink == false,
+        script.resolvingSymlinksInPath().path == script.path
+      else { throw Failure("内置安装脚本不可用。") }
       let process = Process()
-      process.executableURL = target.appendingPathComponent("Contents/MacOS/DropIsland")
-      process.arguments = [helperFlag, String(getpid()), stage.path, version]
+      process.executableURL = URL(fileURLWithPath: "/bin/bash")
+      process.arguments = InstalledUpdate.scriptArguments(script: script, pid: getpid(),
+                                                         stage: stage, version: version)
+      // No inherited shell startup hooks or caller-controlled PATH.
+      process.environment = ["PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
+                             "HOME": FileManager.default.homeDirectoryForCurrentUser.path,
+                             "LC_ALL": "en_US.UTF-8"]
       process.standardInput = FileHandle.nullDevice
       try process.run()
     }
+  }
+
+  static func scriptArguments(script: URL, pid: pid_t, stage: URL, version: String) -> [String] {
+    ["--noprofile", "--norc", script.path, "--prepared-update", String(pid), stage.path, version]
   }
 
   private final class DownloadRedirect: NSObject, URLSessionTaskDelegate {
