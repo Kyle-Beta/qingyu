@@ -21,12 +21,42 @@ struct CaptureEditorTests {
       var viewport = ScrollViewport(at: point)
       viewport.include(inner, scrollable: enabled)
       viewport.include(outer, scrollable: true)
-      precondition(viewport.frame == (enabled ? inner : outer))
+      precondition(viewport.frame == outer)
+      precondition(viewport.nested == (enabled ? [inner] : []))
+      let hit = ScrollHit(frame: outer, nested: viewport.nested)
+      let candidates = hit.candidates(in: outer, preferred: point)
+      precondition(!candidates.isEmpty)
+      if enabled {
+        precondition(candidates.allSatisfy { !inner.insetBy(dx: -3, dy: -3).contains($0) })
+        precondition(hit.target(in: outer, preferred: point) == nil)
+        var verified = hit
+        verified.verifiedPoint = candidates.first
+        precondition(verified.target(in: outer, preferred: point) == candidates.first)
+        precondition(verified.target(in: inner, preferred: point) == nil)
+      } else {
+        precondition(hit.target(in: outer, preferred: point) == point)
+      }
     }
     var clipped = ScrollViewport(at: point)
     clipped.include(inner.offsetBy(dx: 0, dy: -180), scrollable: true)
     clipped.include(outer, scrollable: true)
-    precondition(clipped.frame == inner.offsetBy(dx: 0, dy: -180).intersection(outer))
+    precondition(clipped.frame == outer)
+    var oversizedChild = ScrollViewport(at: point)
+    oversizedChild.include(CGRect(x: 240, y: -2000, width: 640, height: 4000), scrollable: true)
+    oversizedChild.include(outer, scrollable: true)
+    precondition(oversizedChild.frame == outer && oversizedChild.nested == [CGRect(x: 240, y: 0, width: 640, height: 700)])
+    var three = ScrollViewport(at: point)
+    let middle = CGRect(x: 150, y: 30, width: 850, height: 640)
+    three.include(inner, scrollable: true)
+    three.include(middle, scrollable: true)
+    three.include(outer, scrollable: true)
+    three.include(CGRect(x: -50, y: -50, width: 1180, height: 800), scrollable: false)
+    precondition(three.frame == outer && three.nested == [inner, middle])
+    three.pane = inner
+    three.web = outer
+    precondition(three.frame == outer, "Inner landmark cannot reselect the grid")
+    let covered = ScrollHit(frame: outer, nested: [outer])
+    precondition(covered.candidates(in: outer, preferred: point).isEmpty)
     for offset: CGFloat in [0, 137] {
       var page = ScrollViewport(at: point)
       page.include(outer, scrollable: true)
@@ -568,7 +598,7 @@ struct CaptureEditorTests {
     let left = CGRect(x: 100, y: 120, width: 540, height: 320)
     let right = CGRect(x: 640, y: 140, width: 260, height: 280)
     canvas.windows = [window, bounds]
-    canvas.scrollAt = { point, _ in left.contains(point) ? left : right }
+    canvas.scrollAt = { point, _ in ScrollHit(frame: left.contains(point) ? left : right) }
     func pointAtRightPane() {
       canvas.mouseMoved(with: NSEvent.mouseEvent(
         with: .mouseMoved, location: CGPoint(x: 780, y: 270), modifierFlags: [], timestamp: 1,
@@ -594,12 +624,51 @@ struct CaptureEditorTests {
     precondition(scrollRegion == right && canvas.scrollPoint == CGPoint(x: 780, y: 270))
     canvas.clearSelection()
     scrollRegion = nil
-    canvas.scrollAt = { point, _ in left.contains(point) ? left : nil }
+    canvas.scrollAt = { point, _ in left.contains(point) ? ScrollHit(frame: left) : nil }
     mouse(780, 270)
     key(37, "l")
     waitFor { scrollRegion != nil }
     precondition(!canvas.detectedScroll && scrollRegion == window)
     precondition(canvas.scrollPoint == CGPoint(x: 780, y: 270))
+    // The actual L/menu entry must preserve the outer rectangle and use an
+    // independently verified wheel point, not the pointer over the inner list.
+    canvas.clearSelection()
+    scrollRegion = nil
+    let safe = CGPoint(x: 140, y: 270)
+    canvas.scrollAt = { _, _ in ScrollHit(frame: window, nested: [right], verifiedPoint: safe) }
+    mouse(780, 270)
+    key(37, "l")
+    waitFor { scrollRegion != nil }
+    precondition(scrollRegion == window && canvas.outerScrollLocked)
+    precondition(canvas.scrollPoint == safe && canvas.autoScrollTargetAvailable)
+    canvas.clearSelection()
+    scrollRegion = nil
+    canvas.scrollAt = { _, _ in ScrollHit(frame: window, nested: [right]) }
+    mouse(780, 270)
+    key(37, "l")
+    waitFor { scrollRegion != nil }
+    precondition(scrollRegion == window && canvas.outerScrollLocked && !canvas.autoScrollTargetAvailable)
+    // A box drawn inside a nested list is upgraded to the outer pane by
+    // default; explicitly preserving the box remains available with Option.
+    canvas.clearSelection()
+    scrollRegion = nil
+    canvas.scrollAt = { _, _ in ScrollHit(frame: window, nested: [right], verifiedPoint: safe) }
+    mouse(680, 380, to: CGPoint(x: 840, y: 190))
+    pointAtRightPane()
+    key(37, "l")
+    waitFor { scrollRegion != nil }
+    precondition(scrollRegion == window && canvas.scrollPoint == safe)
+    // Exact/manual selection remains a deliberate exception.
+    canvas.clearSelection()
+    scrollRegion = nil
+    mouse(680, 380, to: CGPoint(x: 840, y: 190))
+    click(.tools)
+    key(126)
+    key(36, "\r", .option)
+    waitFor { scrollRegion != nil }
+    precondition(scrollRegion == CGRect(x: 680, y: 190, width: 160, height: 190))
+    precondition(!canvas.outerScrollLocked && canvas.autoScrollTargetAvailable && !canvas.refineScroll)
+    print("PASS · actual scroll entry locks outer pane, verifies wheel target, falls back safely and preserves exact selection")
     canvas.windows = []
     canvas.scrollAt = nil
     canvas.startScroll = nil

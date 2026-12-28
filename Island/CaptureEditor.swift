@@ -4,12 +4,42 @@ import CoreImage
 import ScreenCaptureKit
 import Synchronization
 
-// AX ancestors arrive from the hit outwards. A scroll view with a short document
-// can sit inside a real scroller, and a web document can be taller than either.
+// AX ancestors arrive from the hit outwards. Prefer the outermost enabled
+// scroller; a hit on a nested grid must not turn into a grid-only capture.
+struct ScrollHit: Sendable {
+  let frame: CGRect
+  var nested: [CGRect] = []
+  var verifiedPoint: CGPoint? = nil
+
+  // Try exposed portions of the outer pane, never arbitrary points in the
+  // nested child. If it completely covers the outer viewport, manual scroll
+  // is safer than posting a wheel event into the child.
+  func candidates(in rect: CGRect, preferred: CGPoint) -> [CGPoint] {
+    guard rect.width >= 12, rect.height >= 12 else { return [] }
+    let safe = rect.insetBy(dx: 6, dy: 6)
+    let xs = [safe.minX, safe.midX, safe.maxX]
+    let ys = [safe.minY, safe.midY, safe.maxY]
+    let points = [ScrollSession.targetPoint(preferred, in: rect)] + xs.flatMap { x in
+      ys.map { y in CGPoint(x: x, y: y) }
+    }
+    return points.filter { p in rect.contains(p) && !nested.contains { $0.insetBy(dx: -3, dy: -3).contains(p) } }
+      .sorted { hypot($0.x - preferred.x, $0.y - preferred.y) < hypot($1.x - preferred.x, $1.y - preferred.y) }
+  }
+  func target(in rect: CGRect, preferred: CGPoint) -> CGPoint? {
+    if nested.isEmpty { return ScrollSession.targetPoint(preferred, in: rect) }
+    guard let verifiedPoint, rect.contains(verifiedPoint),
+          !nested.contains(where: { $0.insetBy(dx: -3, dy: -3).contains(verifiedPoint) }) else { return nil }
+    return verifiedPoint
+  }
+}
+
+
 struct ScrollViewport {
   let point: CGPoint
   private var area: CGRect?
   private var confirmed = false
+  private(set) var nested: [CGRect] = []
+  var scrollArea: CGRect? { confirmed ? area : nil }
   var web: CGRect?
   var pane: CGRect?
   var header: CGRect?
@@ -24,13 +54,21 @@ struct ScrollViewport {
 
   mutating func include(_ frame: CGRect, scrollable: Bool) {
     guard usable(frame) else { return }
-    if let area, confirmed || !scrollable {
+    if scrollable {
+      if let previous = area, confirmed {
+        // AX web nodes may expose full content bounds far beyond the viewport.
+        // Compare the visible intersection, not the unbounded content area.
+        let visibleChild = previous.intersection(frame)
+        if usable(visibleChild), visibleChild != frame { nested.append(visibleChild) }
+      }
+      // A non-scrollable outer view can clip the detected pane; another
+      // enabled outer scroll view takes precedence instead.
+      area = frame
+      confirmed = true
+    } else if let area {
       let clipped = area.intersection(frame)
       if usable(clipped) { self.area = clipped }
-    } else {
-      area = frame
-    }
-    confirmed = confirmed || scrollable
+    } else { area = frame }
   }
 
   var frame: CGRect? {
@@ -39,7 +77,7 @@ struct ScrollViewport {
     guard usable(visible) else { return area }
     // A nested HTML scroller may expose only a landmark and no AXScrollArea.
     // Ignore short in-flow navigation groups and never jump to a sibling pane.
-    if let pane {
+    if nested.isEmpty, let pane {
       let part = visible.intersection(pane)
       if usable(part), part.height >= visible.height / 2 { visible = part }
     }
@@ -162,7 +200,9 @@ final class CaptureEditor: NSObject {
   // A hit may be a label several levels under a cell or an entire HTML document.
   // Walk outwards to find the nearest viewport, clipping it to outer scroll views.
   nonisolated static func scrollFrame(
-    _ pid: pid_t, _ point: CGPoint, _ display: CGRect, onPosition: ((Double) -> Void)? = nil
+    _ pid: pid_t, _ point: CGPoint, _ display: CGRect, preferOuter: Bool = true,
+    onPosition: ((Double) -> Void)? = nil, onViewport: ((ScrollViewport) -> Void)? = nil,
+    onElements: ((AXUIElement, AXUIElement) -> Void)? = nil
   ) -> CGRect?
   {
     let app = AXUIElementCreateApplication(pid)
@@ -208,6 +248,9 @@ final class CaptureEditor: NSObject {
     }
     var viewport = ScrollViewport(at: point)
     var webRoot: AXUIElement?
+    var selectedPosition: Double?
+    var nearestElement: AXUIElement?
+    var outerElement: AXUIElement?
     let deadline = ProcessInfo.processInfo.systemUptime + 0.45
     for _ in 0..<40 {
       if Task.isCancelled || ProcessInfo.processInfo.systemUptime > deadline { break }
@@ -237,11 +280,20 @@ final class CaptureEditor: NSObject {
           }
           let scrollable = vertical.map { attr($0, kAXEnabledAttribute) as? Bool != false }
             ?? (content.height > frame.height)
-          if let onPosition, scrollable {
-            if let vertical, let value = attr(vertical, kAXValueAttribute) as? NSNumber {
-              onPosition(value.doubleValue)
+          if scrollable {
+            // Web and native accessibility wrappers can describe the same
+            // scrollbar; prefer its identity over the wrapper identity.
+            let identity = vertical ?? node
+            if nearestElement == nil { nearestElement = identity }
+            outerElement = identity
+            selectedPosition = vertical.flatMap { attr($0, kAXValueAttribute) as? NSNumber }?.doubleValue
+            if !preferOuter {
+              viewport.include(frame, scrollable: true)
+              if let selectedPosition { onPosition?(selectedPosition) }
+              onViewport?(viewport)
+              onElements?(identity, identity)
+              return frame
             }
-            return frame
           }
           // Overlay scrollers still have AX geometry while hidden.
           if let vertical, attr(vertical, "AXHidden") as? Bool != true,
@@ -262,8 +314,10 @@ final class CaptureEditor: NSObject {
             frame.origin.y = bar.maxY
           }
           if role == "AXWebArea" {
-            if webRoot == nil { webRoot = node }
-            viewport.web = viewport.web?.intersection(frame) ?? frame
+            // A nested web area (e.g. iframe) must not clip its outer page.
+            webRoot = node
+            viewport.web = frame
+            if scrollable { viewport.include(frame, scrollable: true) }
           } else if scrollable || horizontal == nil {
             viewport.include(frame, scrollable: scrollable)
           }
@@ -293,7 +347,41 @@ final class CaptureEditor: NSObject {
         }
       }
     }
+    if let selectedPosition { onPosition?(selectedPosition) }
+    onViewport?(viewport)
+    if let nearestElement, let outerElement { onElements?(nearestElement, outerElement) }
     return viewport.frame
+  }
+
+  nonisolated static func scrollHit(_ pid: pid_t, _ point: CGPoint, _ display: CGRect) -> ScrollHit? {
+    var viewport: ScrollViewport?
+    var selectedElement: AXUIElement?
+    guard let frame = scrollFrame(pid, point, display, onViewport: { viewport = $0 },
+                                  onElements: { _, outer in selectedElement = outer }),
+          let viewport else { return nil }
+    var hit = ScrollHit(frame: frame, nested: viewport.nested)
+    guard !hit.nested.isEmpty, let selectedElement else { return hit }
+    // Probe exposed points. Some pages have several sibling scrollable lists:
+    // only send wheel events where the nearest enabled scroller is our chosen
+    // outer area. Bound the extra AX work to two probes.
+    for p in hit.candidates(in: frame.intersection(CGRect(origin: .zero, size: display.size)),
+                            preferred: point).prefix(2) {
+      guard !Task.isCancelled else { return nil }
+      var nearest: AXUIElement?
+      _ = scrollFrame(pid, p, display, preferOuter: false, onElements: { first, _ in nearest = first })
+      if let nearest, CFEqual(nearest, selectedElement) {
+        hit.verifiedPoint = p
+        break
+      }
+    }
+    return hit
+  }
+  nonisolated static func isOuterScrollPoint(_ pid: pid_t, _ point: CGPoint, _ display: CGRect) -> Bool {
+    var valid = false
+    _ = scrollFrame(pid, point, display, onElements: { nearest, outer in
+      valid = CFEqual(nearest, outer)
+    })
+    return valid
   }
   private var panels: [EditorPanel] = []
   private var pending: CheckedContinuation<Result, Never>?
@@ -374,7 +462,7 @@ final class CaptureEditor: NSObject {
         let processes = sources.map(\.owner)
         canvas.scrollAt = { point, index in
           guard index < processes.count, let pid = processes[index] else { return nil }
-          return CaptureEditor.scrollFrame(pid, point, displayBounds)
+          return CaptureEditor.scrollHit(pid, point, displayBounds)
         }
         canvas.controlAt = { point, index in
           guard index < processes.count, let pid = processes[index] else { return nil }
@@ -393,16 +481,23 @@ final class CaptureEditor: NSObject {
         session.detected = canvas.detectedScroll
         session.refineEdges = canvas.refineScroll
         session.scrollPoint = canvas.scrollPoint
-        if let index = canvas.windows.firstIndex(where: {
-          $0.contains(canvas.scrollPoint ?? CGPoint(x: rect.midX, y: rect.midY))
-        }), sources.indices.contains(index) {
+        session.lockOuterViewport = canvas.outerScrollLocked
+        session.autoTargetAvailable = canvas.autoScrollTargetAvailable
+        if let index = canvas.scrollSourceWindowIndex, sources.indices.contains(index) {
           session.sourceWindow = sources[index]
           if trusted, let pid = sources[index].owner {
             let origin = screen.frame.origin
+            let preferOuter = canvas.refineScroll
+            if canvas.outerScrollLocked {
+              session.validateTarget = { target in
+                let anchor = CGPoint(x: target.x - origin.x, y: target.y - origin.y)
+                return CaptureEditor.isOuterScrollPoint(pid, anchor, displayBounds)
+              }
+            }
             session.readPosition = { target in
               let anchor = CGPoint(x: target.x - origin.x, y: target.y - origin.y)
               var position: Double?
-              _ = CaptureEditor.scrollFrame(pid, anchor, displayBounds) { position = $0 }
+              _ = CaptureEditor.scrollFrame(pid, anchor, displayBounds, preferOuter: preferOuter, onPosition: { position = $0 })
               return position
             }
           }
@@ -484,12 +579,15 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
     needsDisplay = true
   }
   var startScroll: ((CGRect) -> Void)?
-  var scrollAt: (@Sendable (CGPoint, Int) -> CGRect?)?
+  var scrollAt: (@Sendable (CGPoint, Int) -> ScrollHit?)?
   private var scrollLookup: Task<Void, Never>?
   private var windowPick: (point: CGPoint, rect: CGRect)?
   private(set) var detectedScroll = false
   private(set) var refineScroll = false
   private(set) var scrollPoint: CGPoint?
+  private(set) var outerScrollLocked = false
+  private(set) var autoScrollTargetAvailable = true
+  private(set) var scrollSourceWindowIndex: Int?
   private func cancelScrollLookup() {
     scrollLookup?.cancel()
     scrollLookup = nil
@@ -524,12 +622,12 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
     message = request ? "正在识别滚动区域…" : ""
     needsDisplay = true
     scrollLookup = Task { [weak self] in
-      var match: CGRect?
+      var match: ScrollHit?
       if request, let index, let provider {
-        let work = Task.detached(priority: .userInitiated) { () -> CGRect? in
-          if let hit = provider(point, index), hit.contains(point) { return hit }
+        let work = Task.detached(priority: .userInitiated) { () -> ScrollHit? in
+          if let hit = provider(point, index), hit.frame.contains(point) { return hit }
           // A second hit can recover a missed label but must stay in the same pane.
-          if probeCenter && !Task.isCancelled, let hit = provider(center, index), hit.contains(point) {
+          if probeCenter && !Task.isCancelled, let hit = provider(center, index), hit.frame.contains(point) {
             return hit
           }
           return nil
@@ -541,7 +639,14 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
       self.scrollLookup = nil
       self.refineScroll = !exact
       self.scrollPoint = nil
-      let candidate = match.map { permitted.intersection($0) } ?? .null
+      self.outerScrollLocked = false
+      self.autoScrollTargetAvailable = true
+      self.scrollSourceWindowIndex = index
+      // Automatic nested mode deliberately takes the outer viewport. Option
+      // + long capture still bypasses AX and preserves the hand-drawn box.
+      let candidate = match.map { hit in
+        (hit.nested.isEmpty ? permitted : windowRect).intersection(hit.frame)
+      } ?? .null
       let valid =
         !candidate.isNull
         && candidate.contains(point)
@@ -567,7 +672,16 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
       self.message = ""
       self.needsDisplay = true
       if !exact && self.region.contains(point) {
-        self.scrollPoint = ScrollSession.targetPoint(point, in: self.region)
+        if valid, let match, !match.nested.isEmpty {
+          self.outerScrollLocked = true
+          self.scrollPoint = match.target(in: self.region, preferred: point)
+          self.autoScrollTargetAvailable = self.scrollPoint.map { safe in
+            self.windows.firstIndex(where: { $0.contains(safe) }) == index
+          } ?? false
+          if !self.autoScrollTargetAvailable { self.scrollPoint = nil }
+        } else {
+          self.scrollPoint = ScrollSession.targetPoint(point, in: self.region)
+        }
       }
       guard !self.rejectBlocked(self.region, anyOverlap: true) else { return }
       self.startScroll?(self.region)

@@ -617,6 +617,7 @@ struct ScrollSource: Sendable {
   private let sizeLabel = NSTextField(labelWithString: "")
   private let statusIcon = NSImageView()
   var readPosition: (@Sendable (CGPoint) -> Double?)?
+  var validateTarget: (@Sendable (CGPoint) -> Bool)?
   private var reachedEdge = false
   private let zoomButton = NSButton()
   private let finishButton = NSButton()
@@ -626,6 +627,8 @@ struct ScrollSource: Sendable {
   var onEscape: (() -> Void)?
   var refineEdges = false
   var detected = false
+  var lockOuterViewport = false
+  var autoTargetAvailable = true
   private var autoRunning = false
   private var autoNotice: String?
   private var target = CGPoint.zero
@@ -643,7 +646,7 @@ struct ScrollSource: Sendable {
     for b in [autoUp, autoDown] {
       let up = b === autoUp
       let selected = up == mosaic.upward
-      b.isEnabled = !finishing && sourceFailure == nil && mosaic.width > 0 && (selected || !mosaic.extended)
+      b.isEnabled = autoTargetAvailable && !finishing && sourceFailure == nil && mosaic.width > 0 && (selected || !mosaic.extended)
       if selected && autoRunning {
         b.title = "暂停"
       } else if selected && manuallyPaused {
@@ -656,7 +659,9 @@ struct ScrollSource: Sendable {
       b.setAccessibilityLabel(b.title)
       b.imagePosition = .imageLeading
       b.bezelColor = autoRunning && selected ? ButtonTheme.current.nsColor : nil
-      if let sourceFailure {
+      if !autoTargetAvailable {
+        b.toolTip = "未找到外层独立滚动位置，请手动拖动最外层滚动条"
+      } else if let sourceFailure {
         b.toolTip = sourceFailure
       } else if mosaic.extended && !selected {
         b.toolTip = "已开始拼接，切换方向请取消后重新开始"
@@ -676,7 +681,7 @@ struct ScrollSource: Sendable {
     updateButtons()
   }
   @objc private func toggleAuto(_ sender: NSButton) {
-    guard !expanded, !finishing, sourceFailure == nil, mosaic.width > 0 else { return }
+    guard autoTargetAvailable, !expanded, !finishing, sourceFailure == nil, mosaic.width > 0 else { return }
     let up = sender === autoUp
     guard !mosaic.extended || up == mosaic.upward else { return }
     if autoRunning && up == mosaic.upward {
@@ -743,9 +748,20 @@ struct ScrollSource: Sendable {
       pause("窗口变化，自动滚动已暂停")
       return
     }
+    // A moving page can expose a new inner list at the original wheel
+    // point. Re-check the nearest scroller before sending another event.
+    if let validateTarget {
+      let point = target
+      let valid = await Task.detached(priority: .utility) { validateTarget(point) }.value
+      guard !Task.isCancelled, autoRunning, !expanded, !finishing, target == point else { return }
+      guard valid, NSWindow.windowNumber(at: point, belowWindowWithWindowNumber: 0) == targetWindow else {
+        pause("外层滚动位置已变化，请手动拖动最外层滚动条")
+        return
+      }
+    }
     // The provisional window can be much taller than the scrollable pane.
     // Keep enough overlap to measure its actual edges on the first step.
-    let step = refineEdges && !mosaic.extended ? min(distance, 48) : distance
+    let step = refineEdges && !lockOuterViewport && !mosaic.extended ? min(distance, 48) : distance
     guard CGPreflightPostEventAccess(),
       let event = CGEvent(
         scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1,
@@ -763,7 +779,7 @@ struct ScrollSource: Sendable {
     guard let position, (0...1).contains(position) else { return false }
     return upward ? position <= 0.00001 : position >= 0.99999
   }
-  static func targetPoint(_ point: CGPoint, in rect: CGRect) -> CGPoint {
+  nonisolated static func targetPoint(_ point: CGPoint, in rect: CGRect) -> CGPoint {
     guard rect.contains(point) else { return CGPoint(x: rect.midX, y: rect.midY) }
     return CGPoint(x: max(rect.minX + 4, min(point.x, rect.maxX - 4)),
                    y: max(rect.minY + 4, min(point.y, rect.maxY - 4)))
@@ -873,7 +889,7 @@ struct ScrollSource: Sendable {
       }
       normal = CGRect(x: x, y: y, width: w, height: h)
     }
-    thumbnail.mosaic.refineEdges = refineEdges
+    thumbnail.mosaic.refineEdges = refineEdges && !lockOuterViewport
     positionMasks(screen: screen, rect: r)
     preparePanel(sample: sample, screen: screen, original: r)
   }
@@ -1030,8 +1046,11 @@ struct ScrollSource: Sendable {
               ? result
               : (self.autoRunning
                 ? "正在自动向" + self.direction + "滚动"
-                : (self.detected && !self.mosaic.extended ? "已识别滚动区 · 向" : "在选区内向") + self.direction
-                  + "滚动"))
+                : (!self.autoTargetAvailable
+                  ? "请手动拖动最外层滚动条"
+                  : (self.lockOuterViewport ? "已锁定外层 · 向"
+                    : self.detected && !self.mosaic.extended ? "已识别滚动区 · 向" : "在选区内向")
+                    + self.direction + "滚动")))
           self.updateStatusIcon(warning: warn)
           self.label.toolTip = self.label.stringValue
           if updated {
