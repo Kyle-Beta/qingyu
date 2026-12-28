@@ -965,15 +965,14 @@ enum ClipSuggestion: Equatable {
         return .color(n >> 16, (n >> 8) & 255, n & 255)
       }
     }
-    if text.utf8.count < 8192, !text.contains(where: { $0.isWhitespace }),
-       let url = URL(string:text,encodingInvalidCharacters:false),
-       ["http","https"].contains(url.scheme?.lowercased() ?? ""),
-       url.host?.isEmpty == false, url.user == nil, url.password == nil { return .web(url) }
-    if text.utf8.count <= 254, text.contains("@"),
-      text.range(of: #"^[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}$"#,options:.regularExpression) != nil,
-      let url = URL(string:"mailto:"+text) { return .mail(url) }
-    if text.utf8.count <= 4096, !text.contains("\n"), !text.hasPrefix("//"),
-      text.hasPrefix("~/") || text.hasPrefix("/") { return .path(text) }
+    let safeTarget = !raw.unicodeScalars.contains { $0.properties.isDefaultIgnorableCodePoint }
+    if safeTarget, let url = webURL(text) { return .web(url) }
+    let explicitMail = text.lowercased().hasPrefix("mailto:")
+    let mailbox = explicitMail ? String(text.dropFirst(7)) : text
+    if safeTarget, mailbox.utf8.count <= 254, mailbox.contains("@"),
+      mailbox.range(of: #"^[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}$"#,options:.regularExpression) != nil,
+      let url = URL(string:"mailto:"+mailbox, encodingInvalidCharacters: false) { return .mail(url) }
+    if safeTarget, let path = localPath(text) { return .path(path) }
     if text.utf8.count <= 100, let result = calculate(text) { return .calculation(result) }
     if text.hasPrefix("{") || text.hasPrefix("["),
       (try? JSONSerialization.jsonObject(with:Data(text.utf8))) != nil { return .json }
@@ -982,6 +981,112 @@ enum ClipSuggestion: Equatable {
     }
     return nil
   }
+  // Normalize only the action target, never the stored clipboard bytes. No DNS
+  // lookup, disk access or URL launch occurs while classifying history.
+  private static func webURL(_ text: String) -> URL? {
+    guard text.utf8.count < 8192, !text.isEmpty,
+      !text.unicodeScalars.contains(where: {
+        $0.properties.isWhitespace || $0.properties.isDefaultIgnorableCodePoint
+          || $0.value < 32 || $0.value == 127 || $0 == "\\"
+      }), text.range(of: #"%(?![0-9A-Fa-f]{2})"#, options: .regularExpression) == nil
+    else { return nil }
+    let lower = text.lowercased()
+    let explicit = ["http://", "https://", "ftp://"].contains { lower.hasPrefix($0) }
+    let target: String
+    if explicit { target = text }
+    else {
+      // Bare hosts need a strong domain signal. Do not turn ordinary filenames,
+      // code identifiers, email addresses or relative routes into browser actions.
+      guard !text.contains("://"), !text.contains("@"),
+        let host = text.split(whereSeparator: { "/?#:".contains($0) }).first,
+        text.first != "/", text.first != ".", text.first != "#",
+        host.range(of: #"^(?:[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?\.)+[A-Za-z]{2,63}$"#,
+                   options: .regularExpression) != nil
+      else { return nil }
+      let suffix = host.split(separator: ".").last?.lowercased() ?? ""
+      // A finite common suffix set is intentional: arbitrary extension-like
+      // strings must not acquire a network action. www is a positive signal.
+      let common = ["com", "org", "net", "edu", "gov", "cn", "uk", "de", "jp", "hk", "io", "ai", "dev", "co", "info", "me", "tech", "xyz", "online", "site"]
+      guard host.lowercased().hasPrefix("www.") || common.contains(suffix) else { return nil }
+      target = "https://" + text
+    }
+    // Foundation encodes international host/path characters; the strict checks
+    // above prevent it from quietly repairing invalid whitespace or credentials.
+    guard let url = URL(string: target), let scheme = url.scheme?.lowercased(),
+      ["http", "https", "ftp"].contains(scheme), let host = url.host, !host.isEmpty,
+      url.user == nil, url.password == nil,
+      url.port.map({ (1...65535).contains($0) }) ?? true,
+      !host.unicodeScalars.contains(where: { $0.properties.isWhitespace || $0.properties.isDefaultIgnorableCodePoint || $0.value < 33 || $0.value == 127 }),
+      !host.contains("%"), validHost(host)
+    else { return nil }
+    return url
+  }
+
+  private static func validHost(_ host: String) -> Bool {
+    if host.contains(":") {
+      var address = in6_addr()
+      return host.withCString { inet_pton(AF_INET6, $0, &address) == 1 }
+    }
+    let name = host.hasSuffix(".") ? String(host.dropLast()) : host
+    guard !name.isEmpty, name.utf8.count <= 253 else { return false }
+    let labels = name.split(separator: ".", omittingEmptySubsequences: false)
+    if labels.count == 4, labels.allSatisfy({ !$0.isEmpty && $0.utf8.allSatisfy { (48...57).contains($0) } }) {
+      var address = in_addr()
+      return name.withCString { inet_pton(AF_INET, $0, &address) == 1 }
+    }
+    func alphaNumeric(_ byte: UInt8) -> Bool { (48...57).contains(byte) || (65...90).contains(byte) || (97...122).contains(byte) }
+    return labels.allSatisfy { label in
+      let bytes = label.utf8
+      guard bytes.count <= 63, let first = bytes.first, let last = bytes.last,
+        alphaNumeric(first), alphaNumeric(last) else { return false }
+      return bytes.allSatisfy { alphaNumeric($0) || $0 == 45 }
+    }
+  }
+
+  private static func localPath(_ text: String) -> String? {
+    guard text.utf8.count <= 4096, !text.isEmpty,
+      !text.unicodeScalars.contains(where: { $0.value < 32 || $0.value == 127 || $0.properties.isDefaultIgnorableCodePoint })
+    else { return nil }
+    var path = text
+    var quoted = false
+    if let first = path.first, first == "\"" || first == "'", path.last == first, path.count > 2 {
+      path = String(path.dropFirst().dropLast())
+      quoted = true
+    }
+    if path.lowercased().hasPrefix("file:") {
+      return PasteboardFiles.localURL(path)?.path
+    }
+    if path.hasPrefix("~/") { return path }
+    guard path.hasPrefix("/"), !path.hasPrefix("//") else { return nil }
+    if path == "/" { return path }
+    // Distinguish explicit macOS filesystem roots from ambiguous routes such
+    // as /api/v1/users or regex literals. Existence is checked on invocation,
+    // not while polling a pasteboard (which may name a network volume).
+    let roots: Set<String> = ["Users", "Volumes", "Applications", "System", "Library", "private", "tmp", "var", "etc", "usr", "bin", "sbin", "opt", "dev", "cores", "home", "mnt"]
+    guard let root = path.split(separator: "/").first, roots.contains(String(root)) else { return nil }
+    // Unquoted executable plus arguments is command text, not a filename.
+    if !quoted, path.contains(" "), ["/bin/", "/sbin/", "/usr/bin/", "/usr/sbin/"].contains(where: { path.hasPrefix($0) }) { return nil }
+    return path
+  }
+
+  // A single source for the card, search and restored history. Suspicious
+  // obfuscated address prefixes retain their existing review-only link label;
+  // malformed plain URLs and multi-line text have no automatic open action.
+  static func details(_ value: String, url: String?) -> (kind: ClipKind, title: String, detail: String, searchable: String, suggestion: Self?) {
+    let address = url ?? value
+    let tip = classify(address)
+    let trimmed = address.utf8.count <= 8192 ? address.trimmingCharacters(in: .whitespacesAndNewlines) : ""
+    let explicit = ["http://", "https://", "ftp://", "mailto:"].contains { trimmed.lowercased().hasPrefix($0) }
+    let suspicious = ClipPayload.hasAddressPrefix(address) && (!explicit || (address.utf8.count <= 8192 && address.unicodeScalars.contains { $0.properties.isDefaultIgnorableCodePoint }))
+    var kind: ClipKind = .text
+    var host: String?
+    if case .web(let target) = tip { kind = .link; host = target.host }
+    else if case .mail = tip, trimmed.lowercased().hasPrefix("mailto:") { kind = .link }
+    else if suspicious { kind = .link }
+    let display = url == nil || kind == .text && tip == nil ? value : address
+    return (kind, String(display.prefix(200)), kind == .link ? (host ?? "链接") : "\(value.count) 个字符", value == address ? value : value + "\n" + address, tip)
+  }
+
   // Accept only decimal arithmetic. Never evaluate pasted text as a script.
   private static func calculate(_ input: String) -> String? {
     guard input.contains(where: { "+-*/".contains($0) }), input.first?.isNumber == true,
@@ -2165,17 +2270,9 @@ final class ClipHistory: ObservableObject {
       guard let safe = ClipPayload.screenedFormats(
         value, url: url, formats: formats, allowPlainCopy: independent
       ) else { return nil }
-      let address = url ?? value
-      let link =
-        address.utf8.count <= 8192 ? URL(string: address, encodingInvalidCharacters: false) : nil
-      let isLink =
-        url != nil || ["http", "https", "ftp", "mailto"].contains(link?.scheme?.lowercased() ?? "")
-        || ClipPayload.hasAddressPrefix(address)
-      return Details(
-        kind: isLink ? .link : .text, title: String((isLink ? address : value).prefix(200)),
-        detail: isLink ? (link?.host ?? "链接") : "\(value.count) 个字符",
-        searchable: value == address ? value : value + "\n" + address,
-        suggestion: ClipSuggestion.classify(isLink ? address : value), formats: safe)
+      let info = ClipSuggestion.details(value, url: url)
+      return Details(kind: info.kind, title: info.title, detail: info.detail,
+        searchable: info.searchable, suggestion: info.suggestion, formats: safe)
     }
 
     @MainActor func item(_ info: Details) -> ClipItem {
@@ -2521,14 +2618,12 @@ struct ClipRecord: Codable {
     var suggestion: ClipSuggestion?
     switch payload {
     case .text(let value, let url, _):
-      let address = url ?? value
-      if kind == .text && (url != nil || ClipPayload.hasAddressPrefix(address)) {
-        kind = .link
-        detail = "链接"
-        title = String(address.prefix(200))
-      }
-      searchable = value == address ? value : value + "\n" + address
-      suggestion = ClipSuggestion.classify(kind == .link ? address : value)
+      let info = ClipSuggestion.details(value, url: url)
+      kind = info.kind
+      title = info.title
+      detail = info.detail
+      searchable = info.searchable
+      suggestion = info.suggestion
     case .files(let urls): searchable = urls.map(\.lastPathComponent).joined(separator: "\n")
     case .image: searchable = "图片 截图 \(detail)"
     }
