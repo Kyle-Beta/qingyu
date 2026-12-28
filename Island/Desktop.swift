@@ -459,7 +459,7 @@ final class Desktop: NSObject, NSApplicationDelegate {
       self.preferences.show()
     }
     model.installUpdate = { [weak self] version, url in
-      guard let self else { return "当前不能自动更新。" }
+      guard let self else { return .init("当前不能自动更新。") }
       return await self.downloadAndInstall(version: version, url: url)
     }
     model.failureReady = { [weak self] in
@@ -1203,22 +1203,35 @@ final class Desktop: NSObject, NSApplicationDelegate {
     return nil
   }
 
-  private func downloadAndInstall(version: String, url: URL) async -> String {
-    if let issue = updateBlocker { return issue }
-    guard !checkingInstall else { return "已在下载更新。" }
+  private func downloadAndInstall(version: String, url: URL) async -> InstalledUpdate.Outcome {
+    if let issue = updateBlocker { return .init(issue) }
+    guard !checkingInstall else { return .init("已在下载更新。") }
     checkingInstall = true
     defer { checkingInstall = false }
     do {
       let staged = try await InstalledUpdate.prepare(version: version, releaseURL: url,
                                                       current: Bundle.main.bundleURL)
-      if let issue = updateBlocker { staged.discard(); return issue }
+      // A signed, verified package is not necessarily approved by Gatekeeper.
+      // Do not exit or replace the running copy simply to discover that later.
+      if !(await InstalledUpdate.automaticRestartAllowed(staged.candidate)) {
+        defer { staged.discard() }
+        guard let downloads = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
+        else { return .init("macOS 未确认新版适合自动安装，请从 GitHub 发布页正常安装。") }
+        do {
+          let saved = try InstalledUpdate.saveManualArchive(staged, in: downloads)
+          return .init("安装包已校验并保存。macOS 未确认新版适合自动重启，当前版本仍在运行。请在访达中正常解压、退出旧版并替换安装，按系统安全提示操作。",
+                       savedArchive: saved)
+        } catch {
+          return .init("无法保存安装包：\(error.localizedDescription)。原版本未退出，请打开 GitHub 发布页正常安装。")
+        }
+      }
+      if let issue = updateBlocker { staged.discard(); return .init(issue) }
       pendingUpdate = staged
       updateFailure = nil
       NSApp.terminate(nil)
-      // terminate() returns only when AppKit did not end the process.
-      return updateFailure ?? "更新重启已取消。"
+      return .init(updateFailure ?? "更新重启已取消。")
     } catch {
-      return "更新未完成：\(error.localizedDescription)"
+      return .init("更新未完成：\(error.localizedDescription)")
     }
   }
 

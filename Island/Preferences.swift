@@ -177,6 +177,7 @@ struct PreferencesView: View {
   @State private var checkingUpdate = false
   @State private var applyingUpdate = false
   @State private var updateMessage = ""
+  @State private var manualArchive: URL?
   let chooseFolder: () -> Void
 
   private static let name = "轻屿"
@@ -372,6 +373,7 @@ struct PreferencesView: View {
           checkingUpdate = true
           updateResult = nil
           updateMessage = ""
+          manualArchive = nil
           let installed = Self.version
           Task {
             let result = await ReleaseUpdates.check(installed: installed)
@@ -388,15 +390,23 @@ struct PreferencesView: View {
         HStack {
           Text("发现新版 \(version)")
           Spacer()
-          Button(applyingUpdate ? "正在下载和验证…" : "下载并重启") {
-            applyingUpdate = true
-            updateMessage = ""
-            Task {
-              updateMessage = await model.installUpdate(version, url)
-              applyingUpdate = false
+          if let manualArchive {
+            Button("在访达中显示") {
+              NSWorkspace.shared.activateFileViewerSelecting([manualArchive])
             }
+          } else {
+            Button(applyingUpdate ? "正在下载和验证…" : "下载更新") {
+              applyingUpdate = true
+              updateMessage = ""
+              Task {
+                let outcome = await model.installUpdate(version, url)
+                updateMessage = outcome.message
+                manualArchive = outcome.savedArchive
+                applyingUpdate = false
+              }
+            }
+            .disabled(applyingUpdate)
           }
-          .disabled(applyingUpdate)
         }
         if !model.backupClips {
           Text("未开启剪贴板备份，重启会清空历史。").foregroundStyle(.secondary)

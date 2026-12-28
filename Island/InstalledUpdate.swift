@@ -40,10 +40,27 @@ enum InstalledUpdate {
     var errorDescription: String? { message }
   }
 
+  struct Outcome {
+    let message: String
+    let savedArchive: URL?
+    init(_ message: String, savedArchive: URL? = nil) {
+      self.message = message
+      self.savedArchive = savedArchive
+    }
+  }
+
   struct Prepared {
     let target: URL
     let stage: URL
     let version: String
+    let metadata: ReleaseUpdates.VerifiedAsset?
+    init(target: URL, stage: URL, version: String, metadata: ReleaseUpdates.VerifiedAsset? = nil) {
+      self.target = target
+      self.stage = stage
+      self.version = version
+      self.metadata = metadata
+    }
+    var archive: URL { stage.appendingPathComponent("update.zip") }
     var candidate: URL { stage.appendingPathComponent(bundleName) }
     var ready: URL { stage.appendingPathComponent("ready") }
     func discard() { try? FileManager.default.removeItem(at: stage) }
@@ -108,11 +125,10 @@ enum InstalledUpdate {
     guard mkdir(stage.path, 0o700) == 0 else {
       throw Failure("应用所在文件夹不可写，请移到「应用程序」或手动安装。")
     }
-    let item = Prepared(target: target, stage: stage, version: version)
+    let item = Prepared(target: target, stage: stage, version: version, metadata: metadata)
     do {
-      let archive = stage.appendingPathComponent("update.zip")
-      try await fetch(asset, into: archive, metadata: metadata)
-      try await unpack(archive, into: stage, target: target, version: version)
+      try await fetch(asset, into: item.archive, metadata: metadata)
+      try await unpack(item.archive, into: stage, target: target, version: version)
       return item
     } catch {
       item.discard()
@@ -261,6 +277,109 @@ enum InstalledUpdate {
     else { throw Failure("新旧签名不同，已取消替换。") }
   }
 
+  // Gatekeeper can translocate a downloaded app or deny its launch. Check
+  // trust *before* exiting or swapping the running app. A Development
+  // certificate is for testing, not unattended distribution.
+  static func hasDistributionSignature(_ candidate: URL) -> Bool {
+    let rule = """
+      identifier "local.kyle.DropIsland" and anchor apple generic and certificate leaf[subject.OU] = "52VML775QX" and certificate leaf[subject.CN] = "Developer ID Application:"*
+      """
+    var requirement: SecRequirement?
+    var code: SecStaticCode?
+    let flags = SecCSFlags(rawValue: kSecCSStrictValidate | kSecCSCheckAllArchitectures | kSecCSCheckNestedCode)
+    return SecRequirementCreateWithString(rule as CFString, [], &requirement) == errSecSuccess
+      && SecStaticCodeCreateWithPath(candidate as CFURL, [], &code) == errSecSuccess
+      && requirement.flatMap { req in code.map { SecStaticCodeCheckValidity($0, flags, req) == errSecSuccess } } == true
+  }
+
+  static func assessmentAccepted(distribution: Bool, status: Int32, output: String) -> Bool {
+    // Fail closed if assessment fails, is unavailable, or does not report
+    // Apple's notarized distribution source. Do not change security settings.
+    distribution && status == 0
+      && output.split(whereSeparator: \.isNewline).contains { $0 == "source=Notarized Developer ID" }
+  }
+
+  static func automaticRestartAllowed(_ candidate: URL) async -> Bool {
+    await Task.detached(priority: .utility) {
+      guard hasDistributionSignature(candidate) else { return false }
+      let process = Process()
+      process.executableURL = URL(fileURLWithPath: "/usr/sbin/spctl")
+      process.arguments = ["--assess", "--type", "execute", "--verbose=2", candidate.path]
+      process.environment = ["LC_ALL": "C", "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"]
+      let pipe = Pipe()
+      process.standardOutput = pipe
+      process.standardError = pipe
+      process.standardInput = FileHandle.nullDevice
+      do { try process.run() } catch { return false }
+      try? pipe.fileHandleForWriting.close()
+      // A network-dependent system assessment must not block the app forever.
+      for _ in 0..<60 {
+        if !process.isRunning {
+          let data = (try? pipe.fileHandleForReading.readToEnd()) ?? Data()
+          let output = String(data: data, encoding: .utf8) ?? ""
+          return assessmentAccepted(distribution: true, status: process.terminationStatus, output: output)
+        }
+        try? await Task.sleep(for: .milliseconds(250))
+      }
+      if process.isRunning { process.terminate() }
+      return false
+    }.value
+  }
+
+  // Preserve the original verified ZIP, including any provenance attributes.
+  // Never open it or install it automatically: the user completes the normal
+  // Finder and macOS security steps. Existing downloads are never replaced.
+  private static func quarantineData(_ url: URL) throws -> Data? {
+    let name = "com.apple.quarantine"
+    let count = getxattr(url.path, name, nil, 0, 0, XATTR_NOFOLLOW)
+    if count < 0 && errno == ENOATTR { return nil }
+    guard count >= 0, count <= 4096 else { throw Failure("无法确认安装包的隔离标记。") }
+    var bytes = Data(count: count)
+    let read = bytes.withUnsafeMutableBytes {
+      getxattr(url.path, name, $0.baseAddress, $0.count, 0, XATTR_NOFOLLOW)
+    }
+    guard read == count else { throw Failure("无法确认安装包的隔离标记。") }
+    return bytes
+  }
+
+  static func saveManualArchive(_ prepared: Prepared, in directory: URL) throws -> URL {
+    try validate(stage: prepared.stage, beside: prepared.target)
+    guard let metadata = prepared.metadata,
+      (try? prepared.archive.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]))
+        .map({ $0.isRegularFile == true && $0.isSymbolicLink == false }) == true
+    else { throw Failure("缺少已验证的安装包。") }
+    var integrity = ArchiveIntegrity(expected: metadata)
+    let file = try FileHandle(forReadingFrom: prepared.archive)
+    defer { try? file.close() }
+    while let data = try file.read(upToCount: 64 << 10), !data.isEmpty { try integrity.append(data) }
+    try integrity.finish()
+    let name = metadata.url.lastPathComponent
+    let base = directory.appendingPathComponent(name)
+    let destination: URL
+    if FileManager.default.fileExists(atPath: base.path) {
+      destination = directory.appendingPathComponent("qingyu-\(prepared.version)-\(UUID().uuidString.prefix(8)).zip")
+    } else { destination = base }
+    let provenance = try quarantineData(prepared.archive)
+    try FileManager.default.copyItem(at: prepared.archive, to: destination)
+    do {
+      // A copy can cross filesystems. Never deliver a downloaded artifact
+      // if an existing quarantine attribute was lost in the process.
+      if let provenance, try quarantineData(destination) != provenance {
+        throw Failure("无法保留安装包的隔离标记。")
+      }
+      var copied = ArchiveIntegrity(expected: metadata)
+      let copyFile = try FileHandle(forReadingFrom: destination)
+      defer { try? copyFile.close() }
+      while let data = try copyFile.read(upToCount: 64 << 10), !data.isEmpty { try copied.append(data) }
+      try copied.finish()
+    } catch {
+      // Delete only the newly created, unverified copy.
+      try? FileManager.default.removeItem(at: destination)
+      throw error
+    }
+    return destination
+  }
+
   static func swap(_ a: URL, _ b: URL) -> Bool {
     renameatx_np(AT_FDCWD, a.path, AT_FDCWD, b.path, UInt32(RENAME_SWAP)) == 0
   }
@@ -277,10 +396,14 @@ enum InstalledUpdate {
       try? await Task.sleep(for: .milliseconds(250))
     }
     guard kill(pid, 0) != 0 && errno == ESRCH else { prepared.discard(); return }
-    // A concurrent second launch can happen while the original is closing.
-    guard !NSRunningApplication.runningApplications(withBundleIdentifier: identifier).contains(where: {
-      $0.processIdentifier != getpid() && !$0.isTerminated && $0.bundleURL?.path == target.path
-    }) else {
+    guard await automaticRestartAllowed(prepared.candidate) else {
+      prepared.discard()
+      if !targetIsRunning(target) { await restoreLaunch(target) }
+      showFailure("macOS 未确认新版适合自动安装，原版本保持不变。请在设置中正常下载安装。")
+      return
+    }
+    // Recheck after the asynchronous assessment, immediately before the swap.
+    guard !targetIsRunning(target) else {
       prepared.discard()
       showFailure("已有一个Islet窗口重新打开，已取消替换。")
       return
@@ -382,7 +505,10 @@ enum InstalledUpdate {
     guard launched.processIdentifier != getpid(),
       launched.bundleURL?.standardizedFileURL.path == prepared.target.standardizedFileURL.path
     else {
-      problem("系统返回的进程并非目标新版。")
+      let isolated = launched.bundleURL?.pathComponents.contains("AppTranslocation") == true
+      problem(isolated ? "macOS 将新版隔离启动；请按系统提示正常安装。"
+                       : "系统返回的进程并非目标新版。")
+      if launched.processIdentifier != getpid() && !launched.isTerminated { return .stillRunning }
       return targetIsRunning(prepared.target) ? .stillRunning : .stopped
     }
     log.info("Launched update PID \(launched.processIdentifier, privacy: .public)")
