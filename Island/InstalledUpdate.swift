@@ -2,6 +2,7 @@ import AppKit
 import CryptoKit
 import Darwin
 import Foundation
+import OSLog
 import Security
 
 enum InstalledUpdate {
@@ -11,6 +12,7 @@ enum InstalledUpdate {
   static let bundleName = "轻屿.app"
   private static let installedBundleNames: Set<String> = [bundleName, "Islet.app"]
   static let identifier = "local.kyle.DropIsland"
+  private static let log = Logger(subsystem: identifier, category: "Updater")
   private static let prefix = ".qingyu-update-"
   private static let maxArchive = 32 << 20
   private static let executables = [
@@ -283,17 +285,21 @@ enum InstalledUpdate {
       showFailure("已有一个Islet窗口重新打开，已取消替换。")
       return
     }
-    switch await transact(prepared, checkLaunch: { await launchAndCheck(prepared) }) {
+    var launchProblem: String?
+    switch await transact(prepared, checkLaunch: {
+      await launchAndCheck(prepared) { launchProblem = $0 }
+    }) {
     case .installed:
-      break
+      log.info("Update completed: \(version, privacy: .public)")
     case .untouched:
-      _ = try? await launch(target)
+      await restoreLaunch(target)
       showFailure("更新未能替换应用，已保留原版本。")
     case .restored:
-      _ = try? await launch(target)
-      showFailure("新版未成功启动，已恢复原版本。")
+      await restoreLaunch(target)
+      showFailure("新版未成功启动，已恢复原版本。" + (launchProblem.map { "\n" + $0 } ?? ""))
     case .retainedBackup:
-      showFailure("没有完成重启。原版本保留在：\n\(prepared.candidate.path)")
+      showFailure("没有完成重启。原版本保留在：\n\(prepared.candidate.path)"
+        + (launchProblem.map { "\n" + $0 } ?? ""))
     }
   }
 
@@ -330,19 +336,72 @@ enum InstalledUpdate {
   }
   #endif
 
+  // Do not expose filenames, arbitrary localized error messages, or user data
+  // in persistent diagnostics. NSError domain and code are sufficient to
+  // distinguish LaunchServices, permission and process failures.
+  static func errorCode(_ error: Error) -> String {
+    let ns = error as NSError
+    let base = "\(ns.domain) (\(ns.code))"
+    if let inner = ns.userInfo[NSUnderlyingErrorKey] as? NSError {
+      return base + " / \(inner.domain) (\(inner.code))"
+    }
+    return base
+  }
+
   @MainActor
-  private static func launchAndCheck(_ prepared: Prepared) async -> LaunchHealth {
-    guard let launched = try? await launch(prepared.target, arguments: [readyFlag, prepared.stage.path])
-    else { return .stopped }
-    // Allow initial restoration and wait for the app's finished-launching acknowledgement.
+  private static func targetIsRunning(_ target: URL) -> Bool {
+    NSRunningApplication.runningApplications(withBundleIdentifier: identifier).contains {
+      $0.processIdentifier != getpid() && !$0.isTerminated
+        && $0.bundleURL?.standardizedFileURL.path == target.standardizedFileURL.path
+    }
+  }
+
+  @MainActor
+  private static func restoreLaunch(_ target: URL) async {
+    do { _ = try await launch(target) }
+    catch { log.error("Old version relaunch failed: \(errorCode(error), privacy: .public)") }
+  }
+
+  @MainActor
+  private static func launchAndCheck(_ prepared: Prepared,
+    onProblem: (String) -> Void = { _ in }
+  ) async -> LaunchHealth {
+    func problem(_ message: String) {
+      log.error("Update \(prepared.version, privacy: .public): \(message, privacy: .public)")
+      onProblem(message)
+    }
+    let launched: NSRunningApplication
+    do {
+      launched = try await launch(prepared.target, arguments: [readyFlag, prepared.stage.path])
+    } catch {
+      problem("系统启动失败：\(errorCode(error))")
+      return targetIsRunning(prepared.target) ? .stillRunning : .stopped
+    }
+    // Never mistake this helper or a different installation for the new app.
+    // A concurrent process must not be terminated or have its bundle replaced.
+    guard launched.processIdentifier != getpid(),
+      launched.bundleURL?.standardizedFileURL.path == prepared.target.standardizedFileURL.path
+    else {
+      problem("系统返回的进程并非目标新版。")
+      return targetIsRunning(prepared.target) ? .stillRunning : .stopped
+    }
+    log.info("Launched update PID \(launched.processIdentifier, privacy: .public)")
+    // Allow initial restoration and wait for this specific app's acknowledgement.
     for _ in 0..<100 {
-      if launched.isTerminated { return .stopped }
-      if FileManager.default.fileExists(atPath: prepared.ready.path) {
+      if launched.isTerminated {
+        problem("新版进程在启动确认前退出。")
+        return targetIsRunning(prepared.target) ? .stillRunning : .stopped
+      }
+      if let data = try? Data(contentsOf: prepared.ready),
+         launchAcknowledgementMatches(data, pid: launched.processIdentifier, version: prepared.version) {
         try? await Task.sleep(for: .seconds(1))
-        return launched.isTerminated ? .stopped : .ready
+        if !launched.isTerminated { return .ready }
+        problem("新版进程在启动确认后退出。")
+        return targetIsRunning(prepared.target) ? .stillRunning : .stopped
       }
       try? await Task.sleep(for: .milliseconds(200))
     }
+    problem("等待新版启动确认超时（20 秒）。")
     if !launched.isTerminated {
       _ = launched.terminate()
       for _ in 0..<40 {
@@ -350,7 +409,15 @@ enum InstalledUpdate {
         try? await Task.sleep(for: .milliseconds(250))
       }
     }
-    return launched.isTerminated ? .stopped : .stillRunning
+    return launched.isTerminated && !targetIsRunning(prepared.target) ? .stopped : .stillRunning
+  }
+
+  static func launchAcknowledgement(pid: pid_t, version: String) -> Data {
+    Data("\(pid)\n\(version)".utf8)
+  }
+
+  static func launchAcknowledgementMatches(_ data: Data, pid: pid_t, version: String) -> Bool {
+    data == launchAcknowledgement(pid: pid, version: version)
   }
 
   @MainActor
@@ -363,12 +430,14 @@ enum InstalledUpdate {
 
   @MainActor
   private static func showFailure(_ message: String) {
+    let app = NSApplication.shared
+    app.setActivationPolicy(.accessory)
     let alert = NSAlert()
     alert.alertStyle = .warning
     alert.messageText = "Islet更新未完成"
     alert.informativeText = message
     alert.addButton(withTitle: "好")
-    NSApp.activate(ignoringOtherApps: true)
+    app.activate(ignoringOtherApps: true)
     alert.runModal()
   }
 
@@ -377,8 +446,11 @@ enum InstalledUpdate {
       let target = try? targetURL(current)
     else { return }
     let stage = URL(fileURLWithPath: args[2])
-    guard (try? validate(stage: stage, beside: target)) != nil else { return }
+    guard (try? validate(stage: stage, beside: target)) != nil,
+      let (version, _) = try? manifest(target) else { return }
     let marker = stage.appendingPathComponent("ready")
-    try? Data().write(to: marker, options: .withoutOverwriting)
+    do {
+      try launchAcknowledgement(pid: getpid(), version: version.label).write(to: marker, options: .withoutOverwriting)
+    } catch { log.error("Could not acknowledge launch: \(errorCode(error), privacy: .public)") }
   }
 }
