@@ -139,7 +139,7 @@ final class PreferencesState: ObservableObject {
 enum SettingsPane: String, CaseIterable {
   case general = "通用", statusMenu = "菜单栏", appearance = "外观与布局", shortcuts = "快捷键"
   case commands = "命令面板", split = "窗口分屏", drag = "拖拽与导出", modes = "场景与提醒", clipboard = "剪贴板", web = "网页接入", organizer = "自动整理"
-  case permissions = "隐私与权限", data = "数据与存储", guide = "上手与诊断", about = "关于"
+  case permissions = "隐私与权限", data = "数据与存储", disk = "磁盘清理", guide = "上手与诊断", about = "关于"
   // Keep the original raw value for restored panes and saved command IDs.
   var title: String { self == .commands ? "统一搜索" : rawValue }
   var details: (String, String) {
@@ -157,7 +157,8 @@ enum SettingsPane: String, CaseIterable {
     case .web: ("globe", "通知 提醒 接口 来源")
     case .organizer: ("folder", "文件夹 规则 下载")
     case .permissions: ("hand.raised", "辅助功能 屏幕录制 Chrome 自动化 授权")
-    case .data: ("internaldrive", "内存清理 清理内存 释放 缓存 内存概览 高占用应用 memory RAM 容量 空间 导入 导出 配置 重置 默认 备份")
+    case .data: ("internaldrive", "内存清理 清理内存 退出应用 强制退出 高占用应用 memory RAM 缓存 容量 存储 导入 导出 配置 重置 默认 备份")
+    case .disk: ("internaldrive.fill", "磁盘 大文件 清理文件 硬盘 已用容量 总容量 可用空间 废纸篓 存储 disk cleanup")
     case .about: ("info.circle", "版本 构建标识 运行位置 访达 检查更新 升级 GitHub")
     }
   }
@@ -318,6 +319,7 @@ struct PreferencesView: View {
           case .commands: CommandSettings()
           case .split: SplitSettings(model: model) { state.pane = .shortcuts }
           case .data: StorageSettings(model: model)
+          case .disk: LargeFileCleanupSettings()
           case .modes: ModeSettings(model: model)
           case .guide: GuideSettings(model: model, state: state)
           case .about: about

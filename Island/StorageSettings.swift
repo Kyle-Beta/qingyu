@@ -59,6 +59,9 @@ struct StorageSettings: View {
 
   var body: some View {
     MemorySettings(model: model)
+    Section("磁盘清理") {
+      Button("打开大文件清理") { model.openDiskCleanup() }
+    }
     Section("本机恢复数据") {
       storageRow("暂存文件与草稿副本", "Shelf", model.restoreShelf)
       storageRow("剪贴板加密备份", "Clipboard", model.backupClips)

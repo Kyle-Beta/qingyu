@@ -59,11 +59,14 @@ struct LiveBoard: View {
             .frame(width: model.profile.size == .compact ? 131 : 146)
             .help("以太网和 Wi-Fi 每秒收发量，K 为 KB，M 为 MB")
           Divider().frame(height: 30)
-          if metrics.battery == "—" {
-            stat("可用", metrics.space, "internaldrive")
-          } else {
-            stat("电量", metrics.battery, "bolt.fill")
+          Button { model.openDiskCleanup() } label: {
+            stat("磁盘", metrics.disk?.label ?? "—", "internaldrive", action: "清理")
+              .frame(height: 54).contentShape(Rectangle())
           }
+          .buttonStyle(.plain)
+          .help((metrics.disk?.detail ?? "暂时无法读取磁盘容量") + "。点击打开磁盘清理。")
+          .accessibilityLabel("磁盘清理")
+          .accessibilityValue(metrics.disk?.detail ?? "磁盘容量暂不可用")
         }
         .frame(height: 66)
         .shelfSurface()

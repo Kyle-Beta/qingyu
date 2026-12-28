@@ -1,11 +1,45 @@
-import IOKit.ps
 import SwiftUI
 
+struct DiskCapacity: Equatable {
+  let total: Int64
+  let available: Int64
+  var used: Int64 { total - available }
+
+  init?(total: Int64, available: Int64) {
+    guard total > 0, available >= 0 else { return nil }
+    self.total = total
+    self.available = min(available, total)
+  }
+
+  static func sample(_ folder: URL = .homeDirectory) -> Self? {
+    guard let info = try? folder.resourceValues(forKeys: [.volumeTotalCapacityKey, .volumeAvailableCapacityKey]),
+      let total = info.volumeTotalCapacity, let available = info.volumeAvailableCapacity else { return nil }
+    return Self(total: Int64(total), available: Int64(available))
+  }
+
+  // Match macOS disk advertising units (decimal GB/TB), with a compact
+  // single-unit used/total label and a more precise accessible description.
+  var label: String {
+    let unit: (divisor: Double, suffix: String, format: String) = total >= 1_000_000_000_000
+      ? (1_000_000_000_000, "TB", "%.1f")
+      : total >= 1_000_000_000 ? (1_000_000_000, "GB", "%.0f") : (1_000_000, "MB", "%.0f")
+    let locale = Locale(identifier: "en_US_POSIX")
+    return String(format: unit.format, locale: locale, Double(used) / unit.divisor)
+      + "/" + String(format: unit.format, locale: locale, Double(total) / unit.divisor) + " " + unit.suffix
+  }
+
+  var detail: String {
+    func size(_ bytes: Int64) -> String { ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file) }
+    return "当前用户所在磁盘：已用约 " + size(used) + "，总计 " + size(total) + "，可用约 " + size(available)
+  }
+}
+
 struct VitalSigns {
-  var space = "—"
+  var disk: DiskCapacity?
+  private var lastDiskSample: Double?
   var ticks: [UInt32] = []
   var traffic: (UInt64, UInt64, Double)?
-  var cpu = "—", memory = "—", network = "—", battery = "—"
+  var cpu = "—", memory = "—", network = "—"
 
   mutating func sample() {
     var count = mach_msg_type_number_t(MemoryLayout<host_cpu_load_info>.size / 4)
@@ -48,21 +82,10 @@ struct VitalSigns {
       }
       traffic = (rx, tx, now)
     }
-    if space == "—",
-      let bytes = try? URL.homeDirectory.resourceValues(forKeys: [.volumeAvailableCapacityKey])
-        .volumeAvailableCapacity
-    {
-      space = ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file)
-    }
-    if let info = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
-      let list = IOPSCopyPowerSourcesList(info)?.takeRetainedValue() as? [CFTypeRef],
-      let source = list.first,
-      let data = IOPSGetPowerSourceDescription(info, source)?.takeUnretainedValue()
-        as? [String: Any],
-      let value = data[kIOPSCurrentCapacityKey] as? Int,
-      let max = data[kIOPSMaxCapacityKey] as? Int, max > 0
-    {
-      battery = "\(value*100/max)%"
+    let now = ProcessInfo.processInfo.systemUptime
+    if lastDiskSample.map({ now - $0 >= 10 }) ?? true {
+      disk = DiskCapacity.sample()
+      lastDiskSample = now
     }
   }
   static func rate(_ bytes: UInt64, _ seconds: Double) -> String {

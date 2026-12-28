@@ -65,6 +65,7 @@ struct MemorySnapshot {
     let name: String
     let bytes: UInt64
     let icon: NSImage?
+    let quitTarget: MemoryAppControl.Target?
   }
 
   let system: SystemMemory?
@@ -187,7 +188,9 @@ actor MemorySampler {
         guard current(app, pid: pid) else { return nil }
       }
       if let icon { nextIcons[pid] = (app, icon) }
-      return .init(id: pid, name: name, bytes: bytes, icon: icon)
+      let quitTarget = MemoryAppControl.target(app, name: name)
+      guard current(app, pid: pid) else { return nil }
+      return .init(id: pid, name: name, bytes: bytes, icon: icon, quitTarget: quitTarget)
     }
     guard !Task.isCancelled else { return nil }
     icons = nextIcons
