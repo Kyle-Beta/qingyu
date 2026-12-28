@@ -31,11 +31,63 @@ enum ReleaseUpdates {
     struct Asset: Decodable {
       let name: String
       let state: String
+      let size: Int?
+      let digest: String?
+      let browser_download_url: URL?
     }
     let tag_name: String
     let draft: Bool
     let prerelease: Bool
     let assets: [Asset]
+  }
+
+  struct VerifiedAsset: Equatable, Sendable {
+    let size: Int
+    let sha256: String
+    let url: URL
+  }
+
+  static func verifiedAsset(_ data: Data, version: String, architecture: String) -> VerifiedAsset? {
+    guard data.count <= 1_048_576,
+      let release = try? JSONDecoder().decode(Release.self, from: data),
+      !release.draft, !release.prerelease,
+      Version(release.tag_name)?.label == version,
+      ["arm64", "x86_64"].contains(architecture)
+    else { return nil }
+    let name = "qingyu-\(version)-macOS-\(architecture).zip"
+    let matches = release.assets.filter { $0.name == name }
+    guard matches.count == 1, let asset = matches.first, asset.state == "uploaded",
+      let size = asset.size, size > 0, size <= 32 << 20,
+      let digest = asset.digest, digest.hasPrefix("sha256:"),
+      let url = asset.browser_download_url,
+      url == releases.appendingPathComponent("download").appendingPathComponent(release.tag_name)
+        .appendingPathComponent(name)
+    else { return nil }
+    let hash = String(digest.dropFirst("sha256:".count))
+    guard hash.utf8.count == 64, hash.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) })
+    else { return nil }
+    return VerifiedAsset(size: size, sha256: hash, url: url)
+  }
+
+  // Re-read Latest immediately before downloading rather than using cached
+  // metadata if a release was replaced or superseded since check-for-update.
+  static func latestAsset(version: String, architecture: String) async -> VerifiedAsset? {
+    let config = URLSessionConfiguration.ephemeral
+    config.timeoutIntervalForRequest = 12
+    config.timeoutIntervalForResource = 15
+    config.httpShouldSetCookies = false
+    config.requestCachePolicy = .reloadIgnoringLocalCacheData
+    config.urlCredentialStorage = nil
+    let session = URLSession(configuration: config)
+    defer { session.finishTasksAndInvalidate() }
+    var request = URLRequest(url: endpoint)
+    request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+    do {
+      let (data, raw) = try await session.data(for: request)
+      guard let response = raw as? HTTPURLResponse, response.url == endpoint, response.statusCode == 200
+      else { return nil }
+      return verifiedAsset(data, version: version, architecture: architecture)
+    } catch { return nil }
   }
 
   enum Result: Equatable {
@@ -49,9 +101,8 @@ enum ReleaseUpdates {
     else { return .unavailable }
     if remote < local { return .aheadOfRelease(remote.label) }
     if remote == local { return .current }
-    guard release.assets.contains(where: {
-      $0.state == "uploaded" && $0.name == "qingyu-\(remote.label)-macOS-\(architecture).zip"
-    }) else { return .incompatible }
+    guard verifiedAsset(data, version: remote.label, architecture: architecture) != nil
+    else { return .incompatible }
     return .available(remote.label, releases.appendingPathComponent("tag").appendingPathComponent(release.tag_name))
   }
 
