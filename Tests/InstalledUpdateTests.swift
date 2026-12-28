@@ -1,4 +1,6 @@
 import Foundation
+import Darwin
+import CryptoKit
 
 @main
 struct InstalledUpdateTests {
@@ -48,6 +50,56 @@ struct InstalledUpdateTests {
     var oversized = InstalledUpdate.ArchiveIntegrity(expected: expected)
     precondition((try? oversized.append(Data("abcd".utf8))) == nil)
     print("PASS · streaming SHA-256 rejects corrupted, truncated and oversized archive before extraction")
+    let approved = "candidate.app: accepted\nsource=Notarized Developer ID\n"
+    precondition(InstalledUpdate.assessmentAccepted(distribution: true, status: 0, output: approved))
+    precondition(!InstalledUpdate.assessmentAccepted(distribution: false, status: 0, output: approved))
+    precondition(!InstalledUpdate.assessmentAccepted(distribution: true, status: 3, output: approved))
+    precondition(!InstalledUpdate.assessmentAccepted(distribution: true, status: 0,
+      output: "candidate.app: accepted\nsource=Developer ID\n"))
+    precondition(!InstalledUpdate.assessmentAccepted(distribution: true, status: 0, output: ""))
+    print("PASS · automatic restart requires Developer ID and successful notarized Gatekeeper assessment")
+
+    // Manual delivery rechecks the exact original ZIP, preserves quarantine,
+    // avoids collisions and never replaces the running or prior installed app.
+    do {
+      let fm = FileManager.default
+      let folder = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+      try fm.createDirectory(at: folder, withIntermediateDirectories: false)
+      defer { try? fm.removeItem(at: folder) }
+      let target = folder.appendingPathComponent("Islet.app")
+      try fm.createDirectory(at: target, withIntermediateDirectories: false)
+      let protected = target.appendingPathComponent("untouched")
+      try Data("old app".utf8).write(to: protected)
+      let downloads = folder.appendingPathComponent("Downloads")
+      try fm.createDirectory(at: downloads, withIntermediateDirectories: false)
+      let existing = downloads.appendingPathComponent(expected.url.lastPathComponent)
+      try Data("existing download".utf8).write(to: existing)
+      let stage = folder.appendingPathComponent(".qingyu-update-" + UUID().uuidString)
+      try fm.createDirectory(at: stage, withIntermediateDirectories: false,
+        attributes: [.posixPermissions: 0o700])
+      let item = InstalledUpdate.Prepared(target: target, stage: stage, version: "2.10.6", metadata: expected)
+      try Data("bad".utf8).write(to: item.archive)
+      precondition((try? InstalledUpdate.saveManualArchive(item, in: downloads)) == nil)
+      try Data("abc".utf8).write(to: item.archive)
+      let quarantine = Data("0081;00000000;IsletTest;".utf8)
+      let marked = quarantine.withUnsafeBytes {
+        setxattr(item.archive.path, "com.apple.quarantine", $0.baseAddress, $0.count, 0, XATTR_NOFOLLOW)
+      }
+      precondition(marked == 0)
+      let output = try InstalledUpdate.saveManualArchive(item, in: downloads)
+      let bytes = try Data(contentsOf: output)
+      let retained = try Data(contentsOf: existing)
+      let untouched = try Data(contentsOf: protected)
+      precondition(output != existing && bytes == Data("abc".utf8))
+      precondition(retained == Data("existing download".utf8) && untouched == Data("old app".utf8))
+      var buffer = [UInt8](repeating: 0, count: 256)
+      let size = getxattr(output.path, "com.apple.quarantine", &buffer, buffer.count, 0, XATTR_NOFOLLOW)
+      precondition(size == quarantine.count && Data(buffer.prefix(size)) == quarantine)
+      item.discard()
+      precondition(fm.fileExists(atPath: output.path) && fm.fileExists(atPath: target.path))
+      print("PASS · manual update preserves verified bytes, quarantine, existing downloads and old app")
+    }
+
 
     if CommandLine.arguments.count == 3 && CommandLine.arguments[1] == "--live" {
       let version = CommandLine.arguments[2]
@@ -90,6 +142,23 @@ struct InstalledUpdateTests {
     }
     let first = try stage()
     try await InstalledUpdate.unpack(archive, into: first.stage, target: target, version: first.version)
+    if !InstalledUpdate.hasDistributionSignature(first.candidate) {
+      let allowed = await InstalledUpdate.automaticRestartAllowed(first.candidate)
+      precondition(!allowed, "Apple Development builds must not trigger unattended replacement")
+      let bytes = try Data(contentsOf: archive)
+      let actualHash = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+      let asset = ReleaseUpdates.VerifiedAsset(size: bytes.count, sha256: actualHash,
+        url: ReleaseUpdates.releases.appendingPathComponent("download/v" + nextVersion + "/qingyu-" + nextVersion + "-macOS-arm64.zip"))
+      let manual = InstalledUpdate.Prepared(target: target, stage: first.stage, version: nextVersion, metadata: asset)
+      try fm.copyItem(at: archive, to: manual.archive)
+      let downloads = folder.appendingPathComponent("ManualDownloads")
+      try fm.createDirectory(at: downloads, withIntermediateDirectories: false)
+      let saved = try InstalledUpdate.saveManualArchive(manual, in: downloads)
+      let savedBytes = try Data(contentsOf: saved)
+      let currentInfo = try Data(contentsOf: target.appendingPathComponent("Contents/Info.plist"))
+      precondition(savedBytes == bytes && currentInfo == oldInfo)
+      print("PASS · actual Apple Development release is routed to verified manual installation without swapping old app")
+    }
     precondition((try? InstalledUpdate.verify(target: first.candidate, candidate: target,
                                               version: oldVersion)) == nil, "Downgrade accepted")
     let failed = await InstalledUpdate.transact(first) {

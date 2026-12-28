@@ -190,7 +190,7 @@ final class Model: NSObject, ObservableObject, NSSharingServiceDelegate {
   var runStatusAction: (StatusAction) -> Void = { _ in }
   var openSettings = {}
   var openAppearance = {}
-  var installUpdate: (String, URL) async -> String = { _, _ in "当前不能自动更新。" }
+  var installUpdate: (String, URL) async -> InstalledUpdate.Outcome = { _, _ in .init("当前不能自动更新。") }
   var togglePreview: (Int) -> Void = { _ in }
   var closePreview = {}
   var refreshCapsule = {}
