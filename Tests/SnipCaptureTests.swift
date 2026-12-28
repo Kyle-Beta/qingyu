@@ -142,7 +142,9 @@ struct SnipCaptureTests {
     }
     print("PASS · selected annotation arrow-key movement in exact pixels, Shift x10, undo")
     let exportedWhileSelected=view.document!.png()!
-    precondition(view.handleKey(esc) && view.selectedMarkID==nil && view.document!.png() == exportedWhileSelected,"Selection UI must not be exported")
+    // Clicking blank space deselects without ending capture; Escape exits.
+    view.mouseDown(with:event(.leftMouseDown,blank));view.mouseUp(with:event(.leftMouseUp,blank))
+    precondition(view.selectedMarkID==nil && view.document!.png() == exportedWhileSelected,"Selection UI must not be exported")
     // Move the same mark again, then undo the movement rather than deleting the mark.
     drag(movedPoint,CGPoint(x:movedPoint.x-15,y:movedPoint.y+5))
     precondition(view.document!.mark(id:textMark.id)!.points != moved.points)
@@ -275,7 +277,8 @@ struct SnipCaptureTests {
     precondition(ev.handleKey(copyKey) && textBoard.string(forType:.string) == ocr.recognizedText)
     precondition(textBoard.types?.contains(.init("org.nspasteboard.TransientType")) == true)
     precondition(textBoard.data(forType:.png) == nil && ew.isVisible)
-    precondition(ev.handleKey(resultEscape) && CaptureOCRView.current(in:ev) == nil)
+    ocr.dismiss()
+    precondition(CaptureOCRView.current(in:ev) == nil)
     precondition(ocr.recognizedText.isEmpty && ev.document === crop && ev.selection == region && ew.firstResponder === ev)
     findButton("撤销 ⌘Z",in:ev)!.performClick(nil)
     precondition(crop.marks.count == 4)
@@ -285,14 +288,22 @@ struct SnipCaptureTests {
     precondition(CaptureOCRView.current(in:ev) == nil && ev.document == nil)
     edrag(CGPoint(x:420,y:20),CGPoint(x:780,y:260))
     precondition(ev.handleKey(ocrKey) && CaptureOCRView.current(in:ev) != nil)
-    editController.abort();let edited=await editSession.value;precondition(edited==nil)
+    precondition(ev.handleKey(resultEscape))
+    let edited=await editSession.value;precondition(edited==nil)
     precondition(CaptureOCRView.current(in:ev) == nil && !ew.isVisible)
     print("PASS · classic OCR filters annotations, edits multiline text with IME, copies selection or full text and restores editing")
     let cancelController=SnipCapture(preferPin:true,folder:folder)
     let cancelled=Task { await cancelController.select([snapshot]) }
-    try await Task.sleep(for:.milliseconds(100));cancelController.abort()
+    try await Task.sleep(for:.milliseconds(100))
+    guard let cancelWindow = NSApp.windows.first(where: { $0.isVisible && $0.contentView is SnipView }) else {
+      fatalError("missing screenshot window")
+    }
+    let beforeSelectionEscape = NSEvent.keyEvent(with:.keyDown,location:.zero,modifierFlags:[],timestamp:0,
+      windowNumber:cancelWindow.windowNumber,context:nil,characters:"\u{1b}",charactersIgnoringModifiers:"\u{1b}",
+      isARepeat:false,keyCode:53)!
+    cancelWindow.sendEvent(beforeSelectionEscape)
     let value=await cancelled.value;precondition(value==nil)
-    print("PASS · cancellation cleans overlay and produces no image")
+    print("PASS · window-level Escape before selection cleans overlay and produces no image")
 
     // Actual classic session with two synthetic display snapshots; the other
     // overlay must be ordered out even before either region is selected.
@@ -314,7 +325,11 @@ struct SnipCaptureTests {
       precondition(active.selection != nil && !active.canSwitchDisplays)
     }
     precondition(NSApp.windows.filter { $0.isVisible && $0.contentView is SnipView }.count == 1)
-    dual.abort()
+    if let win = shown.first {
+      win.sendEvent(NSEvent.keyEvent(with:.keyDown,location:.zero,modifierFlags:[],timestamp:0,
+        windowNumber:win.windowNumber,context:nil,characters:"\u{1b}",charactersIgnoringModifiers:"\u{1b}",
+        isARepeat:false,keyCode:53)!)
+    }
     let dualValue = await dualResult.value
     precondition(dualValue == nil && NSApp.windows.filter { $0.isVisible && $0.contentView is SnipView }.isEmpty)
     print("PASS · actual classic dual-display session orders only its target overlay and cleans up")

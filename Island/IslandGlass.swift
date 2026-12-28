@@ -65,13 +65,12 @@ final class IslandGlass: NSView {
     }
   }
 
-  // Canvas labels are painted in the captured coordinate system. They
-  // must never sample the live desktop or become part of the exported image.
+  // Screenshot chrome must be opaque and rendered at the current device
+  // scale. A frosted material over busy frozen pixels muddles small glyphs.
+  // This path is only used by capture canvases, not the app's main surface.
   static func drawSurface(_ rect: CGRect, shadowed: Bool = false) {
     let radius: CGFloat = rect.height < 30 ? 8 : 12
     let surface = NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius)
-    let solid = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
-      || NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
     NSGraphicsContext.saveGraphicsState()
     if shadowed {
       let shadow = NSShadow()
@@ -80,24 +79,22 @@ final class IslandGlass: NSView {
       shadow.shadowColor = NSColor.black.withAlphaComponent(0.22)
       shadow.set()
     }
-    NSColor.windowBackgroundColor.withAlphaComponent(solid ? 1 : 0.84).setFill()
+    NSColor.windowBackgroundColor.withAlphaComponent(1).setFill()
     surface.fill()
     NSGraphicsContext.restoreGraphicsState()
-    if !solid {
-      let rim = NSGradient(starting: .white.withAlphaComponent(0.55), ending: .white.withAlphaComponent(0.06))
-      NSGraphicsContext.saveGraphicsState()
-      let inner = NSBezierPath(roundedRect: rect.insetBy(dx: 0.8, dy: 0.8),
-                               xRadius: radius - 0.8, yRadius: radius - 0.8)
-      inner.append(surface)
-      inner.windingRule = .evenOdd
-      inner.addClip()
-      rim?.draw(in: rect, angle: -90)
-      NSGraphicsContext.restoreGraphicsState()
-    }
     NSColor.separatorColor.setStroke()
-    surface.lineWidth = 0.6
+    surface.lineWidth = 1
     surface.stroke()
   }
+
+  // Snap glyph origins in device coordinates, including translated palettes
+  // and different-scale external displays. Do not resample the screenshot.
+  static func pixelAligned(_ point: CGPoint, context: CGContext? = NSGraphicsContext.current?.cgContext) -> CGPoint {
+    guard let context else { return point }
+    let pixel = context.convertToDeviceSpace(point)
+    return context.convertToUserSpace(CGPoint(x: pixel.x.rounded(), y: pixel.y.rounded()))
+  }
+
 }
 
 extension NSView {

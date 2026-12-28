@@ -943,7 +943,11 @@ struct ScrollSource: Sendable {
     panel.backgroundColor = .clear
     let body = NSView()
     panel.contentView = body
-    body.addGlass(radius: 17)
+    body.wantsLayer = true
+    body.layer?.cornerRadius = 17
+    body.layer?.cornerCurve = .continuous
+    body.layer?.masksToBounds = true
+    body.layer?.backgroundColor = NSColor.windowBackgroundColor.withAlphaComponent(1).cgColor
     titleLabel.font = .systemFont(ofSize: 14, weight: .semibold)
     sizeLabel.font = .monospacedDigitSystemFont(ofSize: 12, weight: .regular)
     sizeLabel.textColor = .secondaryLabelColor
@@ -1142,7 +1146,7 @@ struct ScrollSource: Sendable {
       accessibilityDescription: nil)
     zoomButton.setAccessibilityLabel(zoomButton.title)
     zoomButton.imagePosition = .imageLeading
-    zoomButton.toolTip = expanded ? "返回小窗  Esc" : (sourceFailure == nil ? "放大预览并暂停滚动" : "放大预览")
+    zoomButton.toolTip = expanded ? "返回小窗" : (sourceFailure == nil ? "放大预览并暂停滚动" : "放大预览")
     let statusY: CGFloat = small ? 17 : expanded ? 23 : 94
     statusIcon.frame = CGRect(x: left, y: statusY, width: 16, height: 18)
     let actionsWidth: CGFloat = small ? 141 : expanded ? 192 : 0
@@ -1182,14 +1186,14 @@ struct ScrollSource: Sendable {
     thumbnail.scroll(CGPoint(x: 0, y: mosaic.upward ? max(0, thumbnail.bounds.height - size.height) : 0))
   }
   func handleEscape() {
-    // The expanded view can remain visible while the final render is in flight.
-    // Once finishing starts, Escape must cancel it, even in that view.
-    if expanded && !finishing {
-      toggleZoom()
-    } else if let exit = onEscape {
+    // A screenshot-owned scrolling session always exits in one Escape,
+    // even in expanded preview or while final composition is in flight.
+    if let exit = onEscape {
       done = nil
       stop(nil)
       exit()
+    } else if expanded && !finishing {
+      toggleZoom()
     } else {
       cancel()
     }
