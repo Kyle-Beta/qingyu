@@ -224,7 +224,7 @@ if ! verify "$target"; then
   mv "$target" "$stage/invalid.app"
   fail "安装后签名校验失败，尝试恢复旧版。"
 fi
-echo "正在启动 Islet $version…"
+echo "正在启动 Islet ${version}…"
 open "$target" || true
 launch_ok=no
 for ((i=0; i<60; i++)); do
@@ -249,4 +249,4 @@ if [[ "$launch_ok" != yes ]]; then
 fi
 committed=yes
 # Retire only the verified previous bundle from this installation transaction.
-echo "已成功安装并启动 Islet $version。"
+echo "已成功安装并启动 Islet ${version}。"

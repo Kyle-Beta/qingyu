@@ -35,6 +35,7 @@ run_board_test() {
 echo "PASS · app compiles to SIL with complete concurrency checking and no warnings"
 bash Tests/NotarizationTests.sh
 bash Tests/InstallIdleTests.sh
+bash Tests/InstallLatestLocaleTests.sh
 "${compile[@]}" Island/PasteboardFiles.swift Island/ButtonTheme.swift Island/IslandGlass.swift Island/CapturePrivacy.swift Island/CaptureOCR.swift Island/CaptureDisplayRouter.swift Island/CaptureEditor.swift Island/CaptureExtras.swift Island/PinnedPictures.swift Tests/CaptureEditorTests.swift -o "$work/capture-editor"
 run_board_test "$work/capture-editor"
 "${compile[@]}" Island/ReleaseUpdates.swift Tests/ReleaseUpdateTests.swift -o "$work/release-update"
