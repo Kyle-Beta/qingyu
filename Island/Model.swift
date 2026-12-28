@@ -396,10 +396,28 @@ final class Model: NSObject, ObservableObject, NSSharingServiceDelegate {
   @Published var editing = false {
     didSet {
       if fileSearch != nil { fileSearch = nil }
-      showingLive = false
+      if showingLive { showingLive = false }
     }
   }
-  @Published var draft = ""
+  // Only the control's thumb animates. Do not animate the incoming native
+  // editor or lazy file list: creating them and moving their layers at the
+  // same time delays the first readable frame and competes with text focus.
+  func selectShelfPage(editing next: Bool) {
+    guard next != editing else { return }
+    closePreview()
+    editing = next
+    if !error.isEmpty { error = "" }
+  }
+  @Published var draft = "" {
+    didSet { cachedDraftRecommendation = nil }
+  }
+  private var cachedDraftRecommendation: ActionRecommendation?
+  var draftRecommendation: ActionRecommendation {
+    if let cachedDraftRecommendation { return cachedDraftRecommendation }
+    let result = ActionRecommendation(kinds: [], draft: draft)
+    cachedDraftRecommendation = result
+    return result
+  }
   @Published var hover = false
   @Published var translating = false
   @Published var pinned = false

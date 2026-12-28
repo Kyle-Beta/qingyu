@@ -293,6 +293,7 @@ struct IslandTests {
     try await checkConcurrencyRegressions(in: scratch)
     try await checkMemoryCleanup(in: scratch)
     try await checkShelfPreviews(in: scratch)
+    try await checkShelfSwitch(in: scratch)
     try await checkMemoryMenu(desktop)
     try await checkMemorySampling()
     try await checkClipIntake(in: scratch)
