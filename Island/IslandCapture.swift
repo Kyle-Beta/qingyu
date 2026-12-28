@@ -491,10 +491,15 @@ struct CaptureActions: View {
           Button("重试") { capture.retryRecognition() }.help("重新在本机识别这张截图")
         }
         if !capture.text.isEmpty {
-          Button(copied ? "已复制" : "复制文字") {
+          Button {
             copied = capture.copyText()
             if !copied { model.error = "未能复制识别文字，请重试。" }
-          }.fontWeight(.medium)
+          } label: {
+            Image(systemName: copied ? "checkmark" : "doc.on.doc")
+              .frame(width: 16)
+          }
+          .accessibilityLabel(copied ? "已复制" : "复制文字")
+          .help(copied ? "已复制" : "复制识别文字")
           .task(id: copied) {
             guard copied else { return }
             do { try await Task.sleep(for: .seconds(2)) } catch { return }
@@ -502,9 +507,13 @@ struct CaptureActions: View {
           }.onChange(of: capture.image) { copied = false }
           Button("追加草稿") { capture.appendText(to: model) }
           if verifiedAI != nil, availability.ready {
-            Button("AI 翻译") {
-              if let reason=model.quickAI(capture.text,"翻译为中文"){model.error=reason}
+            Button {
+              if let reason = model.quickAI(capture.text, "翻译为中文") { model.error = reason }
+            } label: {
+              Image(systemName: "character.bubble")
             }
+            .accessibilityLabel("AI 翻译")
+            .help("AI 翻译 · 识别的文字将发送给 AI 服务")
           }
         }
         Button("压缩截图") { model.start(.jpg, inputs: [url]) }

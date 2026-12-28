@@ -590,11 +590,12 @@ struct CaptureEditorTests {
       precondition(!r.isEmpty && canvas.bounds.contains(r))
       mouse(Int(r.midX), Int(r.midY))
     }
-    func preview(_ name: String) {
+    func preview(_ name: String, area: CGRect? = nil) {
       guard CommandLine.arguments.contains("--preview") else { return }
       canvas.layoutSubtreeIfNeeded()
-      let rep = canvas.bitmapImageRepForCachingDisplay(in: bounds)!
-      canvas.cacheDisplay(in: bounds, to: rep)
+      let rect = area ?? bounds
+      let rep = canvas.bitmapImageRepForCachingDisplay(in: rect)!
+      canvas.cacheDisplay(in: rect, to: rep)
       try! rep.representation(using: .png, properties: [:])!.write(
         to: URL(fileURLWithPath: ".build/\(name).png"))
     }
@@ -612,7 +613,21 @@ struct CaptureEditorTests {
     precondition(canvas.button(.ocr).isEmpty && canvas.button(.scroll).isEmpty)
     preview("CaptureToolbar")
     click(.tools)
+    let readIcon = canvas.button(.ocr), translateIcon = canvas.button(.translate)
+    precondition(readIcon.width >= 32 && readIcon.width <= 40 && readIcon.height >= 32)
+    precondition(readIcon.size == translateIcon.size && readIcon.midY == translateIcon.midY)
+    let scrollIcon = canvas.button(.scroll)
+    precondition(scrollIcon.size == readIcon.size && scrollIcon.midY == readIcon.midY)
+    precondition(readIcon.maxX <= translateIcon.minX && translateIcon.maxX <= scrollIcon.minX)
+    func tip(_ rect: CGRect) -> String {
+      canvas.view(canvas, stringForToolTip: 0, point: CGPoint(x: rect.midX, y: rect.midY), userData: nil)
+    }
+    precondition(tip(readIcon).contains("⇧⌘O") && tip(translateIcon).contains("发送给 AI"))
+    precondition(tip(scrollIcon).contains("截长屏 (L)") && tip(scrollIcon).contains("⌥"))
+    print("PASS · three equal screenshot icons preserve shortcuts and translation disclosure")
     preview("CaptureTools")
+    let strip = readIcon.union(scrollIcon).union(canvas.button(.tools))
+    preview("CaptureToolIcons", area: strip.insetBy(dx: -18, dy: -16).intersection(bounds))
     key(53)
     guard case .cancel = result else { fatalError("Escape must cancel the whole capture from tools") }
     precondition(!canvas.toolsOpen)
@@ -646,6 +661,17 @@ struct CaptureEditorTests {
       RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.02))
     }
     precondition(scrollRegion != nil && !canvas.refineScroll)
+    scrollRegion = nil
+    click(.tools)
+    key(124) // Right selects OCR.
+    key(123) // Left wraps to long capture.
+    key(36, "\r", .option)
+    let arrowLimit = Date(timeIntervalSinceNow: 2)
+    while scrollRegion == nil && Date() < arrowLimit {
+      RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.02))
+    }
+    precondition(scrollRegion != nil && !canvas.refineScroll && sent == nil)
+    print("PASS · horizontal icon navigation wraps without sending a translation")
     let window = CGRect(x: 100, y: 120, width: 800, height: 320)
     let left = CGRect(x: 100, y: 120, width: 540, height: 320)
     let right = CGRect(x: 640, y: 140, width: 260, height: 280)
@@ -831,7 +857,9 @@ struct CaptureEditorTests {
         source.insertText("Edited notice", replacementRange: all)
         precondition(ocr.recognizedText == "Edited notice" && sent == nil)
         let lastCopy = board.changeCount
-        button("AI 翻译", in: ocr).performClick(nil)
+        let translateAction = button("AI 翻译", in: ocr)
+        precondition(translateAction.image == nil && translateAction.frame.width >= translateAction.fittingSize.width)
+        translateAction.performClick(nil)
         waitFor { !ocr.isTranslating }
         precondition(CaptureOCRView.current(in: canvas) === ocr && sent == ["Edited notice"])
         precondition(ocr.translatedText == "修改后的通知" && board.changeCount == lastCopy)
@@ -850,10 +878,18 @@ struct CaptureEditorTests {
         precondition(ocr.translatedText == "新通知")
         key(8, "c", .command)
         precondition(board.string(forType: .string) == "新通知")
-        button("复制", in: source.enclosingScrollView!.superview!).performClick(nil)
+        let originalCopy = button("复制", in: source.enclosingScrollView!.superview!)
+        let translationCopy = button("复制", in: translated.enclosingScrollView!.superview!)
+        let retranslate = button("重新翻译", in: ocr)
+        precondition(retranslate.image == nil && retranslate.frame.width >= retranslate.fittingSize.width)
+        for icon in [originalCopy, translationCopy] {
+          precondition(icon.imagePosition == .imageOnly && icon.image != nil && icon.toolTip != nil)
+          precondition((30...44).contains(icon.frame.width))
+        }
+        originalCopy.performClick(nil)
         precondition(board.string(forType: .string) == "Edited notice")
         translated.setSelectedRange(NSRange(location: 0, length: 1))
-        button("复制", in: translated.enclosingScrollView!.superview!).performClick(nil)
+        translationCopy.performClick(nil)
         precondition(board.string(forType: .string) == "新")
         let apply = button("应用到截图", in: ocr)
         precondition(apply.isEnabled)
@@ -978,6 +1014,10 @@ struct CaptureEditorTests {
         eventNumber: 0, clickCount: 1, pressure: 1)!)
     }
     offlineClick(.tools)
+    let disabledIcon = offline.button(.translate)
+    let disabledTip = offline.view(offline, stringForToolTip: 0,
+      point: CGPoint(x: disabledIcon.midX, y: disabledIcon.midY), userData: nil)
+    precondition(disabledTip.contains("AI 未连接"))
     offlineClick(.translate)
     precondition(offline.toolsOpen)
     offlineClick(.tools)
