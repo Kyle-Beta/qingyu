@@ -35,7 +35,7 @@ run_board_test() {
 echo "PASS · app compiles to SIL with complete concurrency checking and no warnings"
 bash Tests/NotarizationTests.sh
 bash Tests/InstallIdleTests.sh
-"${compile[@]}" Island/PasteboardFiles.swift Island/ButtonTheme.swift Island/IslandGlass.swift Island/CapturePrivacy.swift Island/CaptureOCR.swift Island/CaptureEditor.swift Island/CaptureExtras.swift Island/PinnedPictures.swift Tests/CaptureEditorTests.swift -o "$work/capture-editor"
+"${compile[@]}" Island/PasteboardFiles.swift Island/ButtonTheme.swift Island/IslandGlass.swift Island/CapturePrivacy.swift Island/CaptureOCR.swift Island/CaptureDisplayRouter.swift Island/CaptureEditor.swift Island/CaptureExtras.swift Island/PinnedPictures.swift Tests/CaptureEditorTests.swift -o "$work/capture-editor"
 run_board_test "$work/capture-editor"
 "${compile[@]}" Island/ReleaseUpdates.swift Tests/ReleaseUpdateTests.swift -o "$work/release-update"
 "$work/release-update"
@@ -55,7 +55,7 @@ run_board_test "$work/clips"
 run_board_test "$work/board-propagation"
 "${compile[@]}" Island/PasteboardFiles.swift Island/CapturePrivacy.swift Island/ScreenshotMarkup.swift Tests/ScreenshotMarkupTests.swift -o "$work/markup"
 "$work/markup"
-"${compile[@]}" Island/PasteboardFiles.swift Island/ButtonTheme.swift Island/IslandGlass.swift Island/ScreenshotMarkup.swift Island/CapturePrivacy.swift Island/CaptureOCR.swift Island/SnipCapture.swift Tests/SnipCaptureTests.swift -o "$work/snip"
+"${compile[@]}" Island/PasteboardFiles.swift Island/ButtonTheme.swift Island/IslandGlass.swift Island/ScreenshotMarkup.swift Island/CapturePrivacy.swift Island/CaptureOCR.swift Island/CaptureDisplayRouter.swift Island/SnipCapture.swift Tests/SnipCaptureTests.swift -o "$work/snip"
 "$work/snip"
 for module in File Media Video Archive; do
     source="$module"

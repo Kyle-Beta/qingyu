@@ -294,6 +294,32 @@ struct SnipCaptureTests {
     let value=await cancelled.value;precondition(value==nil)
     print("PASS · cancellation cleans overlay and produces no image")
 
+    // Actual classic session with two synthetic display snapshots; the other
+    // overlay must be ordered out even before either region is selected.
+    let other = SnipCapture.Snapshot(frame: frame.offsetBy(dx: frame.width + 20, dy: 0),
+      image: bitmap.cgImage!, windows: [visibleWindow])
+    let dual = SnipCapture(preferPin: false, folder: folder)
+    let dualResult = Task { await dual.select([snapshot, other]) }
+    try await Task.sleep(for: .milliseconds(150))
+    let shown = NSApp.windows.filter { $0.isVisible && $0.contentView is SnipView }
+    precondition(shown.count == 1, "Only one display overlay should be ordered in")
+    if let active = shown.first?.contentView as? SnipView, let win = active.window {
+      let p = CGPoint(x: 150, y: 100)
+      active.mouseDown(with: NSEvent.mouseEvent(with: .leftMouseDown, location: active.convert(p, to: nil),
+        modifierFlags: [], timestamp: 0, windowNumber: win.windowNumber, context: nil,
+        eventNumber: 1, clickCount: 1, pressure: 1)!)
+      active.mouseUp(with: NSEvent.mouseEvent(with: .leftMouseUp, location: active.convert(p, to: nil),
+        modifierFlags: [], timestamp: 0, windowNumber: win.windowNumber, context: nil,
+        eventNumber: 1, clickCount: 1, pressure: 1)!)
+      precondition(active.selection != nil && !active.canSwitchDisplays)
+    }
+    precondition(NSApp.windows.filter { $0.isVisible && $0.contentView is SnipView }.count == 1)
+    dual.abort()
+    let dualValue = await dualResult.value
+    precondition(dualValue == nil && NSApp.windows.filter { $0.isVisible && $0.contentView is SnipView }.isEmpty)
+    print("PASS · actual classic dual-display session orders only its target overlay and cleans up")
+
+
     let board = NSPasteboard.withUniqueName()
     defer { board.releaseGlobally() }
     for (label, expected) in [("复制 ⌘C", "copy"), ("贴图", "pin"), ("保存", "save")] {
