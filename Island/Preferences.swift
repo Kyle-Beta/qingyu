@@ -146,7 +146,7 @@ enum SettingsPane: String, CaseIterable {
     switch self {
     case .statusMenu: ("menubar.rectangle", "右键菜单 图标 命令面板 剪贴板历史 选择文件 截图上岛 截屏贴图 录屏 贴图组 贴出 隐藏 恢复 关闭")
     case .general: ("gearshape", "登录启动 提醒声音 系统截图 暂存恢复 草稿")
-    case .modes: ("moon", "场景 专注 演示 免打扰 声音 提醒 模块 番茄钟 AI 终端")
+    case .modes: ("moon", "场景 专注 演示 免打扰 声音 提醒 模块 时间管理 倒计时 番茄钟 AI 终端")
     case .guide: ("questionmark.circle", "首次使用 引导 快速上手 诊断 状态")
     case .appearance: ("rectangle.3.group", "主题 按钮主题色 石墨灰 颜色 配色 强调色 跟随系统 深色 浅色 显示器 网格 面板尺寸 顶部工具栏 录屏 固定面板 更多菜单 收起面板 按钮 胶囊 极简 悬停 全屏 动画 隔空投送")
     case .commands: ("magnifyingglass", "命令面板 搜索 推荐 拼音 收藏 最近使用 AI API Key 模型 服务")
@@ -296,6 +296,27 @@ struct PreferencesView: View {
     }
   }
 
+  @ViewBuilder private var paneContents: some View {
+    switch state.pane {
+    case .general: general
+    case .statusMenu: StatusMenuSettings(model: model, recorder: model.screenRecorder)
+    case .drag: dragging
+    case .clipboard: clipboard
+    case .web: WebAlertSettings(alerts: model.live.webAlerts)
+    case .organizer: OrganizerSettings(organizer: model.organizer)
+    case .permissions: PermissionChecks()
+    case .appearance: appearance
+    case .shortcuts: shortcuts
+    case .commands: CommandSettings()
+    case .split: SplitSettings(model: model) { state.pane = .shortcuts }
+    case .data: StorageSettings(model: model)
+    case .disk: LargeFileCleanupSettings()
+    case .modes: ModeSettings(model: model)
+    case .guide: GuideSettings(model: model, state: state)
+    case .about: about
+    }
+  }
+
   var body: some View {
     HStack(spacing: 0) {
       sidebar
@@ -305,26 +326,12 @@ struct PreferencesView: View {
           Spacer()
           SettingsReset(model: model, pane: state.pane).id(state.pane).controlSize(.small)
         }.padding(.horizontal, 22).frame(height: 42)
-        Form {
-          switch state.pane {
-          case .general: general
-          case .statusMenu: StatusMenuSettings(model: model, recorder: model.screenRecorder)
-          case .drag: dragging
-          case .clipboard: clipboard
-          case .web: WebAlertSettings(alerts: model.live.webAlerts)
-          case .organizer: OrganizerSettings(organizer: model.organizer)
-          case .permissions: PermissionChecks()
-          case .appearance: appearance
-          case .shortcuts: shortcuts
-          case .commands: CommandSettings()
-          case .split: SplitSettings(model: model) { state.pane = .shortcuts }
-          case .data: StorageSettings(model: model)
-          case .disk: LargeFileCleanupSettings()
-          case .modes: ModeSettings(model: model)
-          case .guide: GuideSettings(model: model, state: state)
-          case .about: about
-          }
-        }.id(state.pane).formStyle(.grouped).toggleStyle(CompactSwitchStyle())
+        if state.pane == .disk {
+          paneContents
+        } else {
+          Form { paneContents }
+            .id(state.pane).formStyle(.grouped).toggleStyle(CompactSwitchStyle())
+        }
       }
       .tabTransition(SettingsPane.allCases.firstIndex(of: state.pane) ?? 0,
                      duration: model.profile.pageDuration, vertical: true)

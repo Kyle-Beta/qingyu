@@ -156,7 +156,7 @@ struct SettingsStore: Codable, Equatable {
   var speed = 1.0
   var ai = true
   var terminal = true
-  var timer = true
+  var timer = false
   var metrics = true
   var webSound = true
   var aiSound = true

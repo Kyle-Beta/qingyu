@@ -12,7 +12,7 @@ struct SettingsReset: View {
     case .appearance: "恢复面板、按钮主题色、工具栏、显示器、胶囊和动画的默认设置。"
     case .shortcuts: "恢复默认快捷键（含统一搜索、窗口分屏与截屏贴图）并移除额外组合。保留快捷键开关。"
     case .split: "开启 Option（⌥）轮盘和直接拖动贴边，并将窗口间距设为零。"
-    case .modes: "切换为办公模式，开启各项声音和实时模块。保留免打扰应用列表。"
+    case .modes: "切换为办公模式，关闭时间管理并停止当前计时。恢复其他实时模块和声音，保留免打扰应用列表。"
     case .drag: "恢复顶部唤出、摇动和拖出行为。保留导出目录。"
     case .clipboard: "恢复自动粘贴和未固定记录不自动过期的设置。保留容量、记录开关、排除列表和备份。"
     case .web: "关闭网页服务并清除已设置的允许来源。"
@@ -75,7 +75,7 @@ struct SettingsReset: View {
       options.ai = true
       options.terminal = true
       options.metrics = true
-      options.timer = true
+      options.timer = defaults.timer
       options.fileSound = true
       options.aiSound = true
       options.webSound = true
