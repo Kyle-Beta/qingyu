@@ -1632,8 +1632,8 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
       x: max(0, min(bounds.width - width, region.maxX - width)), y: y, width: width, height: 32)
   }
   private var toolsFrame: CGRect {
-    let h = CGFloat(tools.count * 34 + 10)
-    let w = min(222, bounds.width - 12)
+    let h: CGFloat = 44
+    let w = min(CGFloat(tools.count) * 36 + 10, bounds.width - 12)
     let y = bar.minY >= h + 12 ? bar.minY - 6 - h : bar.maxY + 6
     return CGRect(x: max(6, min(bounds.maxX - w - 6, bar.minX)),
                   y: max(6, min(bounds.maxY - h - 6, y)), width: w, height: h)
@@ -1646,7 +1646,9 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
     if let i = tools.firstIndex(of: action) {
       guard toolsOpen else { return .zero }
       let frame = toolsFrame.insetBy(dx: 5, dy: 5)
-      return CGRect(x: frame.minX, y: frame.maxY - CGFloat((i + 1) * 34), width: frame.width, height: 34)
+      let side = frame.width / CGFloat(tools.count)
+      let x = frame.minX + CGFloat(i) * side
+      return CGRect(x: x, y: frame.minY, width: side, height: frame.height)
     }
     guard let i = buttons.firstIndex(of: action) else { return .zero }
     return CGRect(
@@ -1718,15 +1720,21 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
     }
   }
   private func drawStatus() {
-    if !message.isEmpty {
+    // Keyboard navigation has no pointer tooltip. Keep the AI disclosure on hover as well.
+    let hint = toolsOpen ? (focusedTool ?? (hover == .translate ? .translate : nil)) : nil
+    let status = hint?.title ?? message
+    if !status.isEmpty {
       let t = NSAttributedString(
-        string: message,
+        string: status,
         attributes: [
           .foregroundColor: NSColor.labelColor,
           .font: NSFont.systemFont(ofSize: 13, weight: .medium),
         ])
-      let text = CGRect(x: bounds.midX - t.size().width / 2, y: bounds.maxY - 50,
+      var text = CGRect(x: bounds.midX - t.size().width / 2, y: bounds.maxY - 50,
                         width: t.size().width, height: t.size().height)
+      if hint != nil && text.insetBy(dx: -12, dy: -7).intersects(bar.union(toolsFrame)) {
+        text.origin.y = bounds.minY + 24
+      }
       IslandGlass.drawSurface(text.insetBy(dx: -12, dy: -7))
       t.draw(at: IslandGlass.pixelAligned(text.origin))
     }
@@ -1815,34 +1823,16 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
   }
 
   private func drawTools() {
-    // The menu can overlap the selected page. Keep the text legible on busy captures.
+    // The menu can overlap the selected page. Keep the icons legible on busy captures.
     NSColor.windowBackgroundColor.setFill()
     NSBezierPath(roundedRect: toolsFrame, xRadius: 12, yRadius: 12).fill()
     IslandGlass.drawSurface(toolsFrame, shadowed: true)
     for action in tools {
       let r = button(action)
       let available = enabled(action)
-      let title: String, hint: String
-      switch action {
-      case .ocr: (title, hint) = ("识别文字", "本机  ⇧⌘O")
-      case .translate: (title, hint) = ("AI 翻译", available ? "发送文字" : "AI 未连接")
-      case .scroll:
-        title = "截长屏"
-        hint = available ? "L" : (replayImage != nil ? "仅实时截图" : "请先撤销标注")
-      default: continue
-      }
       if available && (focusedTool ?? hover) == action { highlightCell(r, active: false) }
       let ink: NSColor = available ? .labelColor : .disabledControlTextColor
-      drawSymbol(action.symbol, x: r.minX + 18, y: r.midY, color: ink, size: 14)
-      let name = NSAttributedString(string: title, attributes: [
-        .font: NSFont.systemFont(ofSize: 13, weight: .medium), .foregroundColor: ink,
-      ])
-      let info = NSAttributedString(string: hint, attributes: [
-        .font: NSFont.systemFont(ofSize: 12),
-        .foregroundColor: available ? NSColor.secondaryLabelColor : ink,
-      ])
-      name.draw(at: IslandGlass.pixelAligned(CGPoint(x: r.minX + 36, y: r.midY - name.size().height / 2)))
-      info.draw(at: IslandGlass.pixelAligned(CGPoint(x: r.maxX - info.size().width - 11, y: r.midY - info.size().height / 2)))
+      drawSymbol(action.symbol, x: r.midX, y: r.midY, color: ink)
     }
   }
 
@@ -2461,10 +2451,10 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
     if toolsOpen {
       switch event.keyCode {
       case 53: toolsOpen = false; return
-      case 125, 126:
+      case 123, 124, 125, 126:
         hover = nil
         let choices = tools.filter(enabled)
-        let down = event.keyCode == 125
+        let down = event.keyCode == 124 || event.keyCode == 125
         let start = focusedTool.flatMap { choices.firstIndex(of: $0) } ?? (down ? -1 : 0)
         focusedTool = choices[(start + (down ? 1 : -1) + choices.count) % choices.count]
         return
@@ -2805,6 +2795,12 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
     if action(at: point) == .pin {
       if editingPin { return "完成标注" }
       if pinOnReturn { return "置顶贴图（回车或 ⌘T）" }
+    }
+    if let action = action(at: point), !enabled(action) {
+      if action == .translate { return "AI 翻译 · AI 未连接" }
+      if action == .scroll {
+        return editingPin || replayImage != nil ? "截长屏 · 仅实时截图" : "截长屏 · 请先撤销标注"
+      }
     }
     return action(at: point)?.title ?? ""
   }

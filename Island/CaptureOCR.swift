@@ -859,7 +859,7 @@ final class CaptureOCRView: NSView {
       icon.contentTintColor = ButtonTheme.current.nsColor
       copyButton.title = "复制"
       copyButton.image = NSImage(systemSymbolName: "doc.on.doc", accessibilityDescription: nil)
-      copyButton.imagePosition = .imageLeading
+      copyButton.imagePosition = .imageOnly
       copyButton.bezelStyle = .rounded
       copyButton.controlSize = .small
       copyButton.toolTip = "复制所选文字，未选择时复制本栏全文 (⌘C)"
@@ -961,7 +961,7 @@ final class CaptureOCRView: NSView {
       let w = bounds.width, h = bounds.height
       let reserved = owner?.original === self ? 30.0 : 0.0
       icon.frame = NSRect(x: 2, y: h - 30, width: 19, height: 19)
-      copyButton.frame = NSRect(x: w - 75 - reserved, y: h - 34, width: 76, height: 28)
+      copyButton.frame = NSRect(x: w - 36 - reserved, y: h - 34, width: 36, height: 28)
       title.frame = NSRect(x: 27, y: h - 31, width: max(0, copyButton.frame.minX - 31), height: 20)
       scroll?.frame = textFrame
     }
