@@ -37,6 +37,104 @@ struct ScrollFrameGate {
   }
 }
 
+// Detect a scrollbar only when a narrow, otherwise uniform edge contains a
+// coherent thumb moving opposite the document. Keep the original strips so
+// later edge content can veto trimming rather than losing real pixels.
+struct ScrollGutter {
+  private struct Thumb {
+    let width: Int
+    let center: Double
+    let length: Int
+    let documentOffset: Int
+    let polarity: Int
+  }
+  private var safeWidth = Int.max
+  private var candidate: Thumb?
+  private var confirmedWidth = 0
+  var trim: Int { confirmedWidth <= safeWidth ? confirmedWidth : 0 }
+
+  mutating func observe(_ frame: CGImage, offset: Int, upward: Bool) {
+    let h = frame.height
+    let band = min(48, frame.width / 12)
+    guard band >= 4, h >= 100,
+          let edge = frame.cropping(to: CGRect(x: frame.width - band, y: 0, width: band, height: h)),
+          let gray = CGContext(data: nil, width: band, height: h, bitsPerComponent: 8,
+            bytesPerRow: band, space: CGColorSpaceCreateDeviceGray(), bitmapInfo: 0)
+    else { safeWidth = 0; return }
+    gray.interpolationQuality = .none
+    gray.draw(edge, in: CGRect(x: 0, y: 0, width: band, height: h))
+    guard let bytes = gray.data?.assumingMemoryBound(to: UInt8.self) else { safeWidth = 0; return }
+    // A single filled run with a flat track on either side. A document column
+    // with text, multiple shapes or variable background is not a safe gutter.
+    func classify(_ x: Int) -> (flat: Bool, run: Range<Int>?, sign: Int) {
+      var hist = [Int](repeating: 0, count: 256)
+      for y in 0..<h { hist[Int(bytes[y * band + x])] += 1 }
+      let bg = hist.indices.max { hist[$0] < hist[$1] }!
+      var start: Int?, end = 0, count = 0, sign = 0, irregular = false
+      for y in 0..<h {
+        let delta = Int(bytes[y * band + x]) - bg
+        if abs(delta) <= 8 { continue }
+        if abs(delta) < 12 { continue }
+        if start != nil {
+          if y - end > 3 || (delta > 0 ? 1 : -1) != sign { irregular = true }
+        } else { start = y; sign = delta > 0 ? 1 : -1 }
+        end = y + 1
+        count += 1
+      }
+      guard let start else { return (true, nil, 0) }
+      let length = end - start
+      guard !irregular, length >= max(12, band / 2), length <= h * 2 / 3,
+            count >= length * 9 / 10 else { return (false, nil, 0) }
+      return (false, start..<end, sign)
+    }
+    var safe = 0, thumbColumns = 0, thumbWidth = 0
+    var ref: Range<Int>?, polarity = 0
+    for x in stride(from: band - 1, through: 0, by: -1) {
+      let c = classify(x)
+      if c.flat {
+        safe += 1
+        // Do not bridge flat space between unrelated columns.
+        if ref != nil { break }
+        continue
+      }
+      guard let run = c.run else { break }
+      if let ref {
+        let tolerance = max(4, ref.count / 8)
+        guard c.sign == polarity, abs(run.lowerBound - ref.lowerBound) <= tolerance,
+              abs(run.upperBound - ref.upperBound) <= tolerance else { break }
+      } else {
+        // A thumb must touch the edge or lie within a small blank margin.
+        guard safe <= min(16, band / 2) else { break }
+        ref = run
+        polarity = c.sign
+      }
+      safe += 1
+      thumbColumns += 1
+      thumbWidth = safe
+    }
+    safeWidth = min(safeWidth, safe)
+    guard thumbColumns >= 2, let ref, ref.count >= thumbColumns * 3 else { return }
+    let next = Thumb(width: thumbWidth, center: Double(ref.lowerBound + ref.upperBound) / 2,
+                     length: ref.count, documentOffset: offset, polarity: polarity)
+    if let prev = candidate, offset > prev.documentOffset {
+      // Bitmap rows start at the top. Downward scrolling moves
+      // document pixels up but the thumb down (and vice versa).
+      let delta = next.center - prev.center
+      let comparable = next.polarity == prev.polarity
+        && abs(next.width - prev.width) <= 4
+        && abs(next.length - prev.length) <= max(4, prev.length / 8)
+      // Very long pages may move the thumb less than two pixels per step.
+      // Compare against the last meaningful position, not each individual frame.
+      if comparable, abs(delta) < 2 { return }
+      let moved = upward ? delta <= -2 : delta >= 2
+      if comparable, moved, abs(delta) < Double(offset - prev.documentOffset) {
+        confirmedWidth = max(confirmedWidth, next.width, prev.width)
+      }
+    }
+    candidate = next
+  }
+}
+
 // Compare full-height grayscale strips. Reject ambiguous matches rather than adding duplicate rows.
 struct ScrollMosaic {
   private(set) var upward = false
@@ -50,7 +148,9 @@ struct ScrollMosaic {
   // Keep the last viewport intact. Cut only inside the moving overlap on the next match.
   private var viewport: CGImage?
   private var cut = 0
-  var width: Int { viewport?.width ?? 0 }
+  private var gutter = ScrollGutter()
+  private var sourceWidth: Int { viewport?.width ?? 0 }
+  var width: Int { max(0, sourceWidth - gutter.trim) }
   private var last = [UInt8]()
   private(set) var height = 0
   private(set) var segmentCount = 0
@@ -364,6 +464,7 @@ struct ScrollMosaic {
       }
       cut = seam - shift
     }
+    gutter.observe(frame, offset: height + shift, upward: upward)
     viewport = frame
     last = bytes
     height += shift
@@ -385,13 +486,14 @@ struct ScrollMosaic {
     c.saveGState()
     defer { c.restoreGState() }
     c.setShouldAntialias(false)
+    c.clip(to: CGRect(x: 0, y: 0, width: width, height: height))
     let clip = c.boundingBoxOfClipPath
     var y = height
     for part in strips {
       guard !cancelled() else { return false }
       y -= part.height
       let r = CGRect(
-        x: 0, y: upward ? height - y - part.height : y, width: width, height: part.height)
+        x: 0, y: upward ? height - y - part.height : y, width: sourceWidth, height: part.height)
       if clip.intersects(r) { c.draw(part, in: r) }
     }
     guard !cancelled() else { return false }
@@ -400,7 +502,7 @@ struct ScrollMosaic {
     c.draw(
       viewport,
       in: CGRect(
-        x: 0, y: upward ? height - viewport.height : 0, width: width, height: viewport.height))
+        x: 0, y: upward ? height - viewport.height : 0, width: sourceWidth, height: viewport.height))
     c.restoreGState()
     return !cancelled()
   }
@@ -433,11 +535,12 @@ private final class ScrollThumbnail: NSView {
   var mosaic = ScrollMosaic()
   var overview = false
   var showViewport = true
+  var nativeScale: CGFloat?
   override func draw(_ dirtyRect: NSRect) {
     guard mosaic.width > 0, mosaic.height > 0, let c = NSGraphicsContext.current?.cgContext else { return }
     let width = CGFloat(mosaic.width)
     let height = CGFloat(mosaic.height)
-    let ratio = overview ? min(bounds.width / width, bounds.height / height) : bounds.width / width
+    let ratio = nativeScale ?? (overview ? min(bounds.width / width, bounds.height / height) : bounds.width / width)
     let origin = CGPoint(x: (bounds.width - width * ratio) / 2, y: (bounds.height - height * ratio) / 2)
     c.saveGState()
     c.interpolationQuality = .high
@@ -1035,6 +1138,8 @@ struct ScrollSource: Sendable {
     autoUp.frame = CGRect(x: left - 4, y: small ? 51 : 50, width: half + 8, height: 34)
     autoDown.frame = CGRect(x: left + half + 2, y: small ? 51 : 50, width: half + 8, height: 34)
     thumbnail.overview = small
+    thumbnail.nativeScale = expanded ? 1 / scale : nil
+    preview.hasHorizontalScroller = expanded
     thumbnail.showViewport = !expanded
     preview.hasVerticalScroller = !small
     if small {
@@ -1049,8 +1154,10 @@ struct ScrollSource: Sendable {
   private func layoutImage() {
     guard mosaic.width > 0 else { return }
     let size = preview.contentSize
-    let height = ceil(size.width * CGFloat(mosaic.height) / CGFloat(mosaic.width))
-    thumbnail.setFrameSize(CGSize(width: size.width,
+    let width = expanded ? max(size.width, CGFloat(mosaic.width) / scale) : size.width
+    let height = expanded ? ceil(CGFloat(mosaic.height) / scale)
+      : ceil(width * CGFloat(mosaic.height) / CGFloat(mosaic.width))
+    thumbnail.setFrameSize(CGSize(width: width,
       height: thumbnail.overview ? size.height : max(size.height, height)))
     thumbnail.needsDisplay = true
     thumbnail.scroll(CGPoint(x: 0, y: mosaic.upward ? max(0, thumbnail.bounds.height - size.height) : 0))

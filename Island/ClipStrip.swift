@@ -812,6 +812,7 @@ private struct ClipCard: View {
 
 struct ClipImagePreview: View {
   let item: ClipItem
+  @Environment(\.displayScale) private var displayScale
   @ViewState private var loaded: (id: UUID, image: NSImage)? = nil
 
   var body: some View {
@@ -830,7 +831,14 @@ struct ClipImagePreview: View {
       }.lineLimit(1).frame(height: 26).padding(.horizontal, 4)
       ZStack {
         Color.primary.opacity(0.05)
-        if let image {
+        if let image, item.isLongImagePreview, loaded?.id == item.id {
+          ScrollView([.vertical, .horizontal]) {
+            Image(nsImage: image).resizable().interpolation(.none)
+              .frame(width: max(1, image.size.width / displayScale),
+                     height: max(1, image.size.height / displayScale))
+              .accessibilityLabel(item.title)
+          }
+        } else if let image {
           Image(nsImage: image).resizable().interpolation(.high).scaledToFit()
             .accessibilityLabel(item.title)
         } else {

@@ -52,7 +52,7 @@ final class ClipPicturePanel {
     let content: NSView
     if item.isImagePreview, let thumb = item.thumbnail {
       let aspect = thumb.size.width / max(1, thumb.size.height)
-      width = min(display.frame.width - 32, 980, max(390, (height - 62) * aspect + 26))
+      width = min(display.frame.width - 32, 980, item.isLongImagePreview ? 760 : max(390, (height - 62) * aspect + 26))
       viewHeight = min(height, max(180, (width - 26) / max(0.001, aspect) + 62))
       let host = NSHostingView(rootView: ClipImagePreview(item: item))
       host.sizingOptions = []
@@ -98,7 +98,7 @@ final class ClipPicturePanel {
     window.isReleasedWhenClosed = false
     window.isRestorable = false
     window.title = item.isImagePreview ? "剪贴板图片预览" : "剪贴板全文预览"
-    window.dismissOnClick = item.isImagePreview
+    window.dismissOnClick = item.isImagePreview && !item.isLongImagePreview
     window.dismiss = { [weak self] in self?.close() }
     window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
     window.contentView = content

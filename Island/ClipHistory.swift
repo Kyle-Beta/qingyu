@@ -1166,6 +1166,11 @@ struct ClipItem: Identifiable {
   let byteCount: Int
   var suggestion: ClipSuggestion? = nil
 
+  var isLongImagePreview: Bool {
+    guard let size = thumbnail?.size, size.width > 0 else { return false }
+    return size.height / size.width >= 2.5
+  }
+
   @MainActor
   func enlargedImage() async -> NSImage? {
     guard !Task.isCancelled else { return nil }
@@ -1175,7 +1180,7 @@ struct ClipItem: Identifiable {
     // The displayed thumbnail remains a safe fallback when the source was
     // replaced or a different image is now first in a mixed file selection.
     if case .files = payload, previewFile == nil { return nil }
-    guard let result = await ClipImages.shared.load(payload, maxPixel: 1_600, original: previewFile),
+    guard let result = await ClipImages.shared.load(payload, maxPixel: isLongImagePreview ? 32_000 : 1_600, original: previewFile),
       !Task.isCancelled
     else { return nil }
     return NSImage(cgImage: result.image, size: .zero)
@@ -1392,16 +1397,20 @@ actor ClipImages {
       let h = props[kCGImagePropertyPixelHeight] as? Int,
       w > 0, h > 0, w <= 100_000_000 / h, !Task.isCancelled
     else { return nil }
+    // Explicit long-image preview only; retain the small thumbnail and
+    // ordinary preview limits. Stay within the long-capture pixel ceiling.
+    let rotated = (props[kCGImagePropertyOrientation] as? Int ?? 1) >= 5
+    let tall = rotated ? Double(w) >= Double(h) * 2.5 : Double(h) >= Double(w) * 2.5
+    let limit = maxPixel > 1_600 && (!tall || w > 50_000_000 / h) ? 1_600 : maxPixel
     let options: [CFString: Any] = [
       kCGImageSourceCreateThumbnailFromImageAlways: true,
       kCGImageSourceCreateThumbnailWithTransform: true,
-      kCGImageSourceThumbnailMaxPixelSize: maxPixel,
+      kCGImageSourceThumbnailMaxPixelSize: limit,
       kCGImageSourceShouldCacheImmediately: true,
     ]
     guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary),
       !Task.isCancelled
     else { return nil }
-    let rotated = (props[kCGImagePropertyOrientation] as? Int ?? 1) >= 5
     return Preview(
       image: image, dimensions: rotated ? "\(h) × \(w)" : "\(w) × \(h)",
       format: ext == "jpg" ? "JPEG" : ext.uppercased(),
