@@ -74,6 +74,11 @@ struct LargeFileCleanupTests {
     let bounded = try LargeFileCleanup.scan(root, minimumBytes: 100, maxResults: 1, home: base)
     precondition(bounded.files.map(\.id) == ["nested/b.bin"] && bounded.truncated)
     precondition(bounded.filtered(minimumBytes: 100, directOnly: true).fileResultsLimited)
+    // The retained file is 220 bytes, but the largest omitted one is only 160.
+    precondition(bounded.filtered(minimumBytes: 160, directOnly: false).fileResultsLimited)
+    precondition(!bounded.filtered(minimumBytes: 161, directOnly: false).truncated)
+    precondition(!folderBounded.filtered(minimumBytes: groupTotal, directOnly: false).folderResultsLimited)
+    precondition(!folderBounded.filtered(minimumBytes: groupTotal, directOnly: true).folderResultsLimited)
     precondition(!bounded.filtered(minimumBytes: 221, directOnly: true).fileResultsLimited)
     let limited = try LargeFileCleanup.scan(root, minimumBytes: 100, maxEntries: 1, home: base)
     precondition(limited.inspected <= 1 && limited.truncated && limited.traversalPartial)
@@ -114,6 +119,46 @@ struct LargeFileCleanupTests {
     precondition(sparseScan.allocatedBytes == allocated(sparseFile))
     precondition(sparseScan.files.map(\.id) == ["data/sparse.bin"])
     precondition(sparseScan.folders.isEmpty || sparseScan.folders[0].fileCount == 1)
+    // Compare bounded rankings against a complete scan, including equal
+    // sizes, nested paths, a zero limit, and both sides of a threshold.
+    let fixture = base.appendingPathComponent("ranking")
+    for index in 0..<19 {
+      let directory = fixture.appendingPathComponent("目录 #\(index)%2F?/子文件夹")
+      try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+      for file in 0...index % 5 {
+        try write(directory.appendingPathComponent("文件-\(file).txt"), 1 + (index * 37 + file) % 9)
+      }
+    }
+    let full = try LargeFileCleanup.scan(fixture, minimumBytes: 1, home: base)
+    precondition(full.directFolders.count == 19 && full.folders.count == 38 && full.files.count == 55)
+    for file in full.files {
+      precondition(file.url(in: fixture).path == fixture.path + "/" + file.id)
+      precondition(fm.fileExists(atPath: file.url(in: fixture).path))
+    }
+    for folder in full.folders {
+      precondition(folder.url(in: fixture).path == fixture.path + "/" + folder.id)
+      precondition(fm.fileExists(atPath: folder.url(in: fixture).path))
+    }
+    let unit = allocated(full.files[0].url(in: fixture))
+    for cap in [0, 1, 2, 5, 12, 19, 38, 55, 60] {
+      let result = try LargeFileCleanup.scan(fixture, minimumBytes: 1, maxResults: cap, home: base)
+      precondition(!result.traversalPartial && result.allocatedBytes == full.allocatedBytes)
+      for minimum in [1, 3, 9, 10, unit, unit * 3, unit * 5 + 1] {
+        let files = full.files.filter { $0.size >= minimum }
+        let direct = full.directFolders.filter { $0.allocatedBytes >= minimum }
+        for directOnly in [true, false] {
+          let folders = (directOnly ? full.directFolders : full.folders).filter { $0.allocatedBytes >= minimum }
+          let visible = result.filtered(minimumBytes: minimum, directOnly: directOnly)
+          precondition(visible.files == Array(files.prefix(cap)))
+          precondition(visible.folders == Array(folders.prefix(cap)))
+          precondition(visible.directFolders == Array(direct.prefix(cap)))
+          precondition(visible.fileResultsLimited == (files.count > cap))
+          precondition(visible.folderResultsLimited == (folders.count > cap))
+          precondition(visible.directFolderResultsLimited == (direct.count > cap))
+        }
+      }
+    }
+    print("PASS · bounded disk rankings, exact filtered limits and literal URL components")
     print("PASS · folder aggregation, direct-level ranking, instant threshold filtering, progress, safe bounds and explicit file-only Trash selection")
   }
 }
