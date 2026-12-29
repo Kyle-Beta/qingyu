@@ -192,7 +192,7 @@ struct PaletteItem: Identifiable {
     for pane in SettingsPane.allCases {
       items.append(
         .init(
-          .settings(pane), "设置 · " + pane.title, pane.details.0, pane.details.1 + " settings"))
+          .settings(pane), "设置 · " + pane.title, pane.details.0, pane.searchTerms + " settings"))
     }
     return items
   }()

@@ -5,9 +5,6 @@ struct StorageSettings: View {
   @ObservedObject var model: Model
   @State private var usage: [String: Int64] = [:]
   @State private var refresh = 0
-  @State private var message = ""
-  @State private var pending: SettingsStore?
-  @State private var confirm = false
   private static let root = URL.applicationSupportDirectory.appendingPathComponent(
     "local.kyle.DropIsland")
 
@@ -28,32 +25,6 @@ struct StorageSettings: View {
         return count + Int64(bytes)
       }
     } catch { return nil }
-  }
-
-  private func exportProfile() {
-    let panel = NSSavePanel()
-    panel.allowedContentTypes = [.json]
-    panel.nameFieldStringValue = "Islet.json"
-    guard panel.runModal() == .OK, let url = panel.url else { return }
-    do {
-      try JSONEncoder().encode(model.profile).write(to: url, options: .atomic)
-      message = "已导出配置。"
-    } catch { message = error.localizedDescription }
-  }
-
-  private func importProfile() {
-    let panel = NSOpenPanel()
-    panel.allowedContentTypes = [.json]
-    guard panel.runModal() == .OK, let url = panel.url else { return }
-    do {
-      let file = try FileHandle(forReadingFrom: url)
-      defer { try? file.close() }
-      guard let data = try file.read(upToCount: 65537), data.count <= 65536 else {
-        throw CocoaError(.fileReadCorruptFile)
-      }
-      pending = try SettingsStore.decode(data)
-      confirm = true
-    } catch { message = "无法导入，请选择有效的 Islet 配置文件。" }
   }
 
   var body: some View {
@@ -82,7 +53,56 @@ struct StorageSettings: View {
       }.value
       if !Task.isCancelled { usage = values }
     }
-    Section("界面与操作配置") {
+  }
+
+  private func storageRow(_ label: String, _ key: String, _ enabled: Bool) -> some View {
+    LabeledContent(label) {
+      Text(enabled ? "已开启" : "已关闭").foregroundStyle(.secondary)
+      if let bytes = usage[key] {
+        Text(
+          bytes < 0 ? "无法读取" : bytes == 0 ? "0 KB"
+            : ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file))
+      } else {
+        ProgressView().controlSize(.small)
+      }
+    }
+  }
+}
+
+struct ProfileSettings: View {
+  @ObservedObject var model: Model
+  @State private var message = ""
+  @State private var pending: SettingsStore?
+  @State private var confirm = false
+
+  private func exportProfile() {
+    let panel = NSSavePanel()
+    panel.allowedContentTypes = [.json]
+    panel.nameFieldStringValue = "Islet.json"
+    guard panel.runModal() == .OK, let url = panel.url else { return }
+    do {
+      try JSONEncoder().encode(model.profile).write(to: url, options: .atomic)
+      message = "已导出配置。"
+    } catch { message = error.localizedDescription }
+  }
+
+  private func importProfile() {
+    let panel = NSOpenPanel()
+    panel.allowedContentTypes = [.json]
+    guard panel.runModal() == .OK, let url = panel.url else { return }
+    do {
+      let file = try FileHandle(forReadingFrom: url)
+      defer { try? file.close() }
+      guard let data = try file.read(upToCount: 65537), data.count <= 65536 else {
+        throw CocoaError(.fileReadCorruptFile)
+      }
+      pending = try SettingsStore.decode(data)
+      confirm = true
+    } catch { message = "无法导入，请选择有效的 Islet 配置文件。" }
+  }
+
+  var body: some View {
+    Section("界面与操作偏好") {
       Text("包含布局、场景、模块、分来源声音、拖拽和快捷键组合。不会更改快捷键开关、隐私设置、文件路径或历史记录。")
         .foregroundStyle(.secondary)
       HStack {
@@ -103,19 +123,6 @@ struct StorageSettings: View {
       }
     } message: {
       Text("将替换当前界面和操作偏好，保留所有暂存内容与剪贴板记录。")
-    }
-  }
-
-  private func storageRow(_ label: String, _ key: String, _ enabled: Bool) -> some View {
-    LabeledContent(label) {
-      Text(enabled ? "已开启" : "已关闭").foregroundStyle(.secondary)
-      if let bytes = usage[key] {
-        Text(
-          bytes < 0 ? "无法读取" : bytes == 0 ? "0 KB"
-            : ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file))
-      } else {
-        ProgressView().controlSize(.small)
-      }
     }
   }
 }

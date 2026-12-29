@@ -49,9 +49,10 @@ enum WorkspaceRegressionTests {
     precondition(model.settings.secret == nil)
     print("PASS · blocked clearing during modal operations and isolated passwords by group and batch")
 
-    let panes = SettingsPane.allCases
-    let commands = panes.firstIndex(of: .commands)!
-    precondition(Array(panes[commands...].prefix(3)) == [.commands, .split, .drag])
+    let panes = SettingsPane.sidebarItems(matching: "")
+    precondition(panes == [.general, .appearance, .statusMenu, .shortcuts, .commands,
+                           .clipboard, .drag, .modes, .permissions, .about])
+    precondition(SettingsPane.split.root == .shortcuts)
     for display in [CGRect(x: 0, y: 0, width: 1440, height: 900),
                     CGRect(x: -1280, y: -50, width: 1280, height: 720)] {
       let center = CGPoint(x: display.midX, y: display.midY)

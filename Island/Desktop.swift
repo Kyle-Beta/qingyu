@@ -460,10 +460,10 @@ final class Desktop: NSObject, NSApplicationDelegate {
       }
       self.runStatusAction(action)
     }
-    model.openAppearance = { [weak self] in
+    model.openToolbarSettings = { [weak self] in
       self?.clips.dismiss()
       self?.hide()
-      self?.preferences.show(pane: .appearance)
+      self?.preferences.show(pane: .toolbar)
     }
     model.openDiskCleanup = { [weak self] in
       guard let self else { return }

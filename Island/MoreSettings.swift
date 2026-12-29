@@ -34,31 +34,6 @@ struct LayoutSettings: View {
       Toggle("使用文件网格", isOn: $model.profile.grid)
       Toggle("随暂存文件数量增加高度", isOn: $model.profile.adaptive)
     }
-    Section("顶部工具栏") {
-      Toggle("显示顶部工具栏", isOn: $model.profile.showToolbar)
-      Text("控制「实时」右侧的按钮。右键点按面板顶部，可恢复工具栏或使用隐藏的功能。")
-        .foregroundStyle(.secondary)
-      ForEach(model.profile.order, id: \.self) { tool in
-        HStack {
-          Toggle(tool.rawValue, isOn: visibility(tool))
-          Button {
-            move(tool, by: -1)
-          } label: {
-            IslandToolGlyph(symbol: "chevron.up")
-          }
-          .buttonStyle(.plain).disabled(model.profile.order.first == tool)
-          .accessibilityLabel("前移" + tool.rawValue).help("前移" + tool.rawValue)
-          Button {
-            move(tool, by: 1)
-          } label: {
-            IslandToolGlyph(symbol: "chevron.down")
-          }
-          .buttonStyle(.plain).disabled(model.profile.order.last == tool)
-          .accessibilityLabel("后移" + tool.rawValue).help("后移" + tool.rawValue)
-        }
-      }
-      .disabled(!model.profile.showToolbar)
-    }
     Section {
       DisclosureGroup("高级外观设置") {
         Picker("动画速度", selection: $model.profile.speed) {
@@ -89,56 +64,25 @@ struct LayoutSettings: View {
       }
     }
   }
-  private func visibility(_ tool: ToolItem) -> Binding<Bool> {
-    Binding(get: { model.profile.toolEnabled(tool) },
-            set: { model.profile.setTool(tool, enabled: $0) })
-  }
-  private func move(_ tool: ToolItem, by delta: Int) {
-    guard let i = model.profile.order.firstIndex(of: tool),
-      model.profile.order.indices.contains(i + delta)
-    else { return }
-    model.profile.order.swapAt(i, i + delta)
-  }
 }
 
 struct ModeSettings: View {
   @ObservedObject var model: Model
   @AppStorage("reminderSound") private var sound = true
   var body: some View {
-    Section("场景") {
+    Section {
       Picker("当前模式", selection: $model.profile.scene) {
         ForEach(SceneMode.allCases, id: \.self) { Text($0.rawValue).tag($0) }
       }.pickerStyle(.segmented)
-      Text("办公使用常规提醒。专注只显示待处理胶囊，演示隐藏全部胶囊。专注和演示都会静音，仍可手动展开。")
-        .foregroundStyle(.secondary)
+    } header: { Text("场景") } footer: {
+      Text("专注时仅提示待处理事项，演示时隐藏胶囊。两种模式均静音，仍可手动展开。")
     }
-    Section("实时模块") {
+    Section {
       Toggle("接收 AI 会话事件", isOn: $model.profile.ai)
       Toggle("接收新终端任务", isOn: $model.profile.terminal)
       Toggle("系统状态", isOn: $model.profile.metrics)
-      Text("已接收的任务可继续处理。截图、网页和剪贴板可在各自设置中关闭。").foregroundStyle(.secondary)
-    }
-    Section("前台应用免打扰") {
-      Button("选择应用…") {
-        let panel = NSOpenPanel()
-        panel.allowedContentTypes = [.applicationBundle]
-        panel.allowsMultipleSelection = true
-        panel.directoryURL = URL(fileURLWithPath: "/Applications")
-        guard panel.runModal() == .OK else { return }
-        for url in panel.urls {
-          if let id = Bundle(url: url)?.bundleIdentifier {
-            model.quietApps[id] = url.deletingPathExtension().lastPathComponent
-          }
-        }
-      }
-      ForEach(model.quietApps.keys.sorted(), id: \.self) { id in
-        HStack {
-          Text(model.quietApps[id] ?? id)
-          Spacer()
-          Button("移除") { model.quietApps[id] = nil }
-        }
-      }
-      Text("这些应用在前台时暂停声音并隐藏自动提示。").foregroundStyle(.secondary)
+    } header: { Text("实时模块") } footer: {
+      Text("关闭接收后，已有任务仍可继续处理。")
     }
     Section("提醒声音") {
       HStack {
@@ -148,12 +92,34 @@ struct ModeSettings: View {
         Toggle("允许提醒声音", isOn: $sound).labelsHidden()
           .help("网页和任务提醒在 1.5 秒内只响一次。")
       }
-      Group {
+      DisclosureGroup("分来源声音") {
         Toggle("网页", isOn: $model.profile.webSound)
         Toggle("AI 会话", isOn: $model.profile.aiSound)
         Toggle("终端任务", isOn: $model.profile.taskSound)
         Toggle("文件处理与整理", isOn: $model.profile.fileSound)
       }.disabled(!sound)
+      DisclosureGroup(model.quietApps.isEmpty ? "前台应用免打扰" : "前台应用免打扰（\(model.quietApps.count)）") {
+        Button("选择应用…") {
+          let panel = NSOpenPanel()
+          panel.allowedContentTypes = [.applicationBundle]
+          panel.allowsMultipleSelection = true
+          panel.directoryURL = URL(fileURLWithPath: "/Applications")
+          guard panel.runModal() == .OK else { return }
+          for url in panel.urls {
+            if let id = Bundle(url: url)?.bundleIdentifier {
+              model.quietApps[id] = url.deletingPathExtension().lastPathComponent
+            }
+          }
+        }
+        ForEach(model.quietApps.keys.sorted(), id: \.self) { id in
+          HStack {
+            Text(model.quietApps[id] ?? id)
+            Spacer()
+            Button("移除") { model.quietApps[id] = nil }
+          }
+        }
+        Text("这些应用在前台时暂停声音并隐藏自动提示。").foregroundStyle(.secondary)
+      }
     }
   }
 }
@@ -175,8 +141,7 @@ struct GuideSettings: View {
         Label("按住 Option（⌥）打开分屏轮盘，移动指针选布局，松键应用。", systemImage: "rectangle.split.2x1")
       }
       Button("检查粘贴与截图权限…") {
-        state.query = ""
-        state.pane = .permissions
+        state.navigate(to: .permissions)
       }
       Button("打开暂存") {
         NSApp.keyWindow?.performClose(nil)

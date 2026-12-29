@@ -100,7 +100,10 @@ struct CommandView: View {
       }
       .help("点按或拖动切换范围。「全部」只查已有的识别文字。要识别新图片，请选择「截图文字」或「贴图」。")
       if state.service == nil {
-        Button("设置 OpenAI", action: settings).isletLink().fixedSize()
+        Button("配置 AI 服务") {
+          state.close()
+          state.desktop.preferences.show(pane: .aiService)
+        }.isletLink().fixedSize()
       }
     }
     .padding(.horizontal, 16).frame(height: Layout.scopes, alignment: .top)

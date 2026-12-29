@@ -90,6 +90,14 @@ final class PreferencesState: ObservableObject {
       #endif
     }
   }
+  var filtering: Bool { !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+  var selection: SettingsPane { filtering ? pane : pane.root }
+
+  func navigate(to destination: SettingsPane) {
+    query = ""
+    pane = destination
+  }
+
   @Published var pasteAccess = false
   @Published var readBlocked = false
   @Published private(set) var status: SMAppService.Status = .notRegistered
@@ -134,50 +142,6 @@ final class PreferencesState: ObservableObject {
   }
 }
 
-enum SettingsPane: String, CaseIterable {
-  case general = "通用", statusMenu = "菜单栏", appearance = "外观与布局", shortcuts = "快捷键"
-  case commands = "命令面板", split = "窗口分屏", drag = "拖拽与导出", modes = "场景与提醒", clipboard = "剪贴板", web = "网页接入", organizer = "自动整理"
-  case permissions = "隐私与权限", data = "数据与存储", disk = "磁盘清理", guide = "上手与诊断", about = "关于"
-  // Keep the original raw value for restored panes and saved command IDs.
-  var title: String {
-    switch self {
-    case .commands: "统一搜索"
-    case .organizer: "文件整理"
-    default: rawValue
-    }
-  }
-
-  // Disk cleanup remains directly searchable and can be opened from Live.
-  // In the regular sidebar it belongs under Data & Storage.
-  static func sidebarItems(matching query: String) -> [Self] {
-    let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
-    return allCases.filter { item in
-      term.isEmpty ? item != .disk : (item.title + " " + item.details.1).localizedCaseInsensitiveContains(term)
-    }
-  }
-
-  var details: (String, String) {
-    switch self {
-    case .statusMenu: ("menubar.rectangle", "右键菜单 图标 命令面板 剪贴板历史 选择文件 截图上岛 截屏贴图 录屏 贴图组 贴出 隐藏 恢复 关闭")
-    case .general: ("gearshape", "登录启动 系统截图 暂存恢复 草稿")
-    case .modes: ("moon", "场景 专注 演示 免打扰 提醒声音 试听 模块 AI 终端")
-    case .guide: ("questionmark.circle", "首次使用 引导 快速上手 诊断 状态")
-    case .appearance: ("rectangle.3.group", "主题 按钮主题色 石墨灰 颜色 配色 强调色 跟随系统 深色 浅色 显示器 网格 面板尺寸 顶部工具栏 录屏 固定面板 更多菜单 收起面板 按钮 胶囊 极简 悬停 全屏 高级 动画速度 尺寸 宽度 高度 位置 隔空投送")
-    case .commands: ("magnifyingglass", "命令面板 搜索 推荐 拼音 收藏 最近使用 AI API Key 模型 服务")
-    case .split: ("rectangle.split.2x1", "窗口分屏 轮盘 贴边 拖动 间距 布局 Loop Option ⌥ 触发键")
-    case .shortcuts: ("keyboard", "组合键 热键 截屏贴图 截图上岛 快捷方式 剪贴板历史")
-    case .drag: ("arrow.up.doc", "摇动 摇晃 唤出 保存位置 文件夹 接收 移除")
-    case .clipboard: ("doc.on.clipboard", "历史 分组 备份 自动粘贴 保留时间 忽略应用 隐私 清理 容量 颜色 暂停")
-    case .web: ("globe", "通知 提醒 接口 来源")
-    case .organizer: ("folder", "文件夹 规则 下载 手动 预览 移动")
-    case .permissions: ("hand.raised", "辅助功能 屏幕录制 授权")
-    case .data: ("internaldrive", "内存清理 清理内存 高占用应用 memory RAM 缓存 容量 存储 导入 导出 配置 重置 默认 备份")
-    case .disk: ("internaldrive.fill", "磁盘 大文件 清理文件 硬盘 已用容量 总容量 可用空间 废纸篓 存储 disk cleanup")
-    case .about: ("info.circle", "版本 构建标识 运行位置 访达 检查更新 高级 在终端更新 安装脚本 升级 GitHub")
-    }
-  }
-}
-
 struct PreferencesView: View {
   @ObservedObject var model: Model
   @ObservedObject var state: PreferencesState
@@ -208,11 +172,6 @@ struct PreferencesView: View {
 
   private var matches: [SettingsPane] {
     SettingsPane.sidebarItems(matching: state.query)
-  }
-
-  private var sidebarSelection: SettingsPane {
-    state.pane == .disk && state.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-      ? .data : state.pane
   }
 
   private var sidebar: some View {
@@ -249,24 +208,27 @@ struct PreferencesView: View {
         Text("没有匹配的设置").foregroundStyle(.secondary).padding(.top, 12)
         Spacer()
       } else {
-        ScrollViewReader { proxy in
-          // The native sidebar selection uses the desktop accent even when
-          // the enclosing window has its own tint. Draw only the row highlight.
-          ScrollView {
-            VStack(alignment: .leading, spacing: 1) {
-              paneRows(items)
-            }.padding(.horizontal, 9).padding(.vertical, 8)
+        GeometryReader { bounds in
+          let compact = bounds.size.height < 436
+          ScrollViewReader { proxy in
+            // The native sidebar selection uses the desktop accent even when
+            // the enclosing window has its own tint. Draw only the row highlight.
+            ScrollView {
+              VStack(alignment: .leading, spacing: 1) {
+                paneRows(items, compact: compact)
+              }.padding(.horizontal, 9).padding(.vertical, compact ? 4 : 8)
+            }
+            .focusable().focused($navigating).focusEffectDisabled()
+            .onMoveCommand { direction in
+              guard let index = items.firstIndex(of: state.selection),
+                    direction == .up || direction == .down else { return }
+              let next = index + (direction == .down ? 1 : -1)
+              if items.indices.contains(next) { state.pane = items[next] }
+            }
+            .onAppear { proxy.scrollTo(state.selection) }
+            .onChange(of: state.pane) { proxy.scrollTo(state.selection) }
+            .onChange(of: state.query) { if !state.filtering { proxy.scrollTo(state.selection) } }
           }
-          .focusable().focused($navigating).focusEffectDisabled()
-          .onMoveCommand { direction in
-            guard let index = items.firstIndex(of: sidebarSelection),
-                  direction == .up || direction == .down else { return }
-            let next = index + (direction == .down ? 1 : -1)
-            if items.indices.contains(next) { state.pane = items[next] }
-          }
-          .onAppear { proxy.scrollTo(sidebarSelection) }
-          .onChange(of: state.pane) { proxy.scrollTo(sidebarSelection) }
-          .onChange(of: state.query) { if state.query.isEmpty { proxy.scrollTo(sidebarSelection) } }
         }
       }
     }
@@ -275,19 +237,20 @@ struct PreferencesView: View {
     .padding(.leading, 8).padding(.vertical, 8)
   }
 
-  private func sidebarHeading(_ title: String) -> some View {
+  private func sidebarHeading(_ title: String, top: CGFloat) -> some View {
     Text(title).font(.caption.weight(.medium)).foregroundStyle(.secondary)
-      .padding(.leading, 8).padding(.top, 13).padding(.bottom, 4)
+      .padding(.leading, 8).padding(.top, top).padding(.bottom, 4)
       .accessibilityAddTraits(.isHeader)
   }
 
-  private func paneRows(_ items: [SettingsPane]) -> some View {
+  private func paneRows(_ items: [SettingsPane], compact: Bool) -> some View {
     ForEach(items, id: \.self) { item in
-      if state.query.isEmpty {
-        if item == .commands { sidebarHeading("功能") }
-        if item == .permissions { sidebarHeading("管理与支持") }
+      if !state.filtering {
+        if item == .general { sidebarHeading("基础", top: compact ? 1 : 8) }
+        if item == .commands { sidebarHeading("功能", top: compact ? 6 : 13) }
+        if item == .permissions { sidebarHeading("管理", top: compact ? 6 : 13) }
       }
-      let selected = sidebarSelection == item
+      let selected = state.selection == item
       let theme = ButtonTheme.current
       Button {
         navigating = true
@@ -303,7 +266,7 @@ struct PreferencesView: View {
               .accessibilityLabel("需要检查权限")
           }
         }
-        .lineLimit(1).padding(.horizontal, 8).frame(height: 31)
+        .lineLimit(1).padding(.horizontal, 8).frame(height: compact ? 30 : 31)
         .foregroundStyle(selected ? Color(nsColor: theme.selectedInk) : .primary)
         .background(selected ? theme.color : Color.primary.opacity(hoveredPane == item ? 0.07 : 0),
                     in: RoundedRectangle(cornerRadius: 9, style: .continuous))
@@ -319,6 +282,7 @@ struct PreferencesView: View {
     switch state.pane {
     case .general: general
     case .statusMenu: StatusMenuSettings(model: model)
+    case .toolbar: ToolbarSettings(model: model)
     case .drag: dragging
     case .clipboard: clipboard
     case .web: WebAlertSettings(alerts: model.live.webAlerts)
@@ -326,34 +290,73 @@ struct PreferencesView: View {
     case .permissions: PermissionChecks()
     case .appearance: appearance
     case .shortcuts: shortcuts
-    case .commands: CommandSettings()
-    case .split: SplitSettings(model: model) { state.pane = .shortcuts }
-    case .data: StorageSettings(model: model)
+    case .commands:
+      CommandSettings()
+      Section {
+        navigationRow(.aiService, title: CommandAI.saved == nil ? "配置 AI 服务" : "管理 AI 服务")
+      }
+    case .aiService: AIServiceSettings()
+    case .split: SplitSettings(model: model) { state.navigate(to: .shortcuts) }
+    case .data:
+      StorageSettings(model: model)
+      Section("高级设置") {
+        navigationRow(.configuration, title: "导入、导出与重置配置")
+      }
+    case .configuration: ProfileSettings(model: model)
     case .disk: LargeFileCleanupSettings()
-    case .modes: ModeSettings(model: model)
+    case .modes:
+      ModeSettings(model: model)
+      Section {
+        DisclosureGroup {
+          navigationRow(.web)
+        } label: {
+          AdvancedAlertsLabel(alerts: model.live.webAlerts)
+        }
+      }
     case .guide: GuideSettings(model: model, state: state)
     case .about: about
     }
+  }
+
+  private func navigationRow(_ pane: SettingsPane, title: String? = nil) -> some View {
+    Button { state.navigate(to: pane) } label: {
+      HStack {
+        Label(title ?? pane.title, systemImage: pane.details.0)
+        Spacer()
+        Image(systemName: "chevron.right").foregroundStyle(.tertiary).accessibilityHidden(true)
+      }
+      .contentShape(Rectangle())
+    }.buttonStyle(.plain)
+  }
+
+  private var header: some View {
+    let pane = state.pane
+    return HStack(spacing: 12) {
+      if let parent = pane.parent {
+        Button { state.navigate(to: parent) } label: {
+          Label(parent.title, systemImage: "chevron.left")
+        }.isletLink().help("返回" + parent.title)
+        Divider().frame(height: 16)
+      }
+      Text(pane.parent == nil ? pane.root.title : pane.title).font(.title2.weight(.semibold))
+      if pane.parent == nil && pane.tabs.count > 1 {
+        Picker("设置分类", selection: Binding(get: { state.pane }, set: { state.navigate(to: $0) })) {
+          ForEach(pane.tabs, id: \.self) { tab in
+            Text(tab.tabTitle).tag(tab)
+          }
+        }.labelsHidden().pickerStyle(.segmented).fixedSize()
+      }
+      Spacer(minLength: 0)
+      SettingsReset(model: model, pane: pane).id(pane).controlSize(.small)
+    }
+    .padding(.horizontal, 22).frame(height: 44)
   }
 
   var body: some View {
     HStack(spacing: 0) {
       sidebar
       VStack(alignment: .leading, spacing: 0) {
-        HStack {
-          if state.pane == .disk {
-            Button {
-              state.query = ""
-              state.pane = .data
-            } label: {
-              Label("数据与存储", systemImage: "chevron.left")
-            }.isletLink().help("返回数据与存储")
-            Divider().frame(height: 16)
-          }
-          Text(state.pane.title).font(.title2.weight(.semibold))
-          Spacer()
-          SettingsReset(model: model, pane: state.pane).id(state.pane).controlSize(.small)
-        }.padding(.horizontal, 22).frame(height: 42)
+        header
         if state.pane == .disk {
           paneContents
         } else {
@@ -373,7 +376,7 @@ struct PreferencesView: View {
       return .handled
     }
     .onChange(of: state.query) {
-      if !matches.contains(sidebarSelection), let first = matches.first { state.pane = first }
+      if state.filtering, let first = matches.first { state.pane = first }
     }
     .onChange(of: state.pane) { model.recording = nil; model.shortcutMessage = "" }
     .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { _ in
@@ -721,6 +724,21 @@ struct PreferencesView: View {
         .help(model.outputRoot.path)
         Spacer()
         Button("更改…", action: chooseFolder)
+      }
+    }
+  }
+}
+
+/// Keep an active listener visible even when its configuration is collapsed.
+private struct AdvancedAlertsLabel: View {
+  @ObservedObject var alerts: WebAlerts
+
+  var body: some View {
+    HStack {
+      Text("高级设置")
+      if alerts.listener != nil {
+        Spacer()
+        Label("网页提醒已开启", systemImage: "globe").foregroundStyle(.secondary)
       }
     }
   }

@@ -189,7 +189,7 @@ final class Model: NSObject, ObservableObject, NSSharingServiceDelegate {
   var openCommands: (CommandInput?) -> Void = { _ in }
   var runStatusAction: (StatusAction) -> Void = { _ in }
   var openSettings = {}
-  var openAppearance = {}
+  var openToolbarSettings = {}
   var openDiskCleanup = {}
   var installUpdate: (String, URL) async -> InstalledUpdate.Outcome = { _, _ in .init("当前不能自动更新。") }
   var openTerminalUpdate: () async -> String = { "当前不能启动终端更新。" }

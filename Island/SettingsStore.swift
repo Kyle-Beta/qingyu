@@ -184,6 +184,15 @@ struct SettingsStore: Codable, Equatable {
     if enabled { hidden.remove(tool) } else { hidden.insert(tool) }
     hiddenTools = hidden.isEmpty ? nil : hidden
   }
+  func reordering(_ tool: ToolItem, to index: Int) -> [ToolItem]? {
+    guard showToolbar, let source = order.firstIndex(of: tool),
+      source != index, order.indices.contains(index) else { return nil }
+    var result = order
+    result.remove(at: source)
+    result.insert(tool, at: index)
+    return result
+  }
+
   mutating func resetToolbar() {
     order = ToolItem.allCases
     hiddenTools = Self.defaultHiddenTools

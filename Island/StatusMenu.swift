@@ -6,6 +6,7 @@ enum StatusAction: String, CaseIterable, Codable {
     closeAll, split, cleanMemory
 
   static let standard: Set<Self> = [.commands, .clipboard]
+  static let pictureActions: [Self] = [.groups, .visibility, .restore, .closeAll]
 
   var label: (String, String) {
     switch self {
@@ -54,9 +55,12 @@ extension Desktop {
     add("打开轻屿", #selector(openPanel))
     let visible = model.profile.statusActions ?? StatusAction.standard
     let phase = model.screenRecorder.phase
+    let pictures = NSMenu(title: "贴图管理")
+    pictures.autoenablesItems = false
     for action in StatusAction.allCases {
       guard visible.contains(action) || (action == .recording && phase != .idle) else { continue }
-      let item = menu.addItem(
+      let target = StatusAction.pictureActions.contains(action) ? pictures : menu
+      let item = target.addItem(
         withTitle: action.title(phase), action: #selector(selectStatusAction(_:)), keyEquivalent: ""
       )
       item.target = self
@@ -67,6 +71,9 @@ extension Desktop {
         item.isEnabled = false
       }
       if action == .groups { item.submenu = model.capture.pictures.groupMenu() }
+    }
+    if pictures.numberOfItems > 0 {
+      menu.addItem(withTitle: pictures.title, action: nil, keyEquivalent: "").submenu = pictures
     }
     menu.addItem(.separator())
     if model.capture.pictures.windows.contains(where: { $0.ignoresMouseEvents }) {
@@ -135,14 +142,16 @@ struct StatusMenuSettings: View {
       Text("常用操作")
     }
     Section {
-      rows([.capture, .pin, .recording])
+      rows([.capture, .pin, .paste, .recording])
     } header: {
       Text("截图与录屏")
     } footer: {
       Text("录屏期间，右键菜单始终显示停止录屏的入口。")
     }
-    Section("贴图管理") {
-      rows([.paste, .groups, .visibility, .restore, .closeAll])
+    Section {
+      DisclosureGroup("贴图管理子菜单") {
+        rows(StatusAction.pictureActions)
+      }
     }
     .alert("关闭所有分组的贴图？", isPresented: $confirmClose) {
       Button("取消", role: .cancel) {}
