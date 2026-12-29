@@ -75,7 +75,7 @@ final class SortFolder: @unchecked Sendable {
   }
 
   let url: URL
-  let fd: Int32
+  private let fd: Int32
   private static let flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
   private static let temporary: Set<String> = [
     "part", "partial", "download", "crdownload", "tmp", "temp", "filepart", "icloud", "opdownload",

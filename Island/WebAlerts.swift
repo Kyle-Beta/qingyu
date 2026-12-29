@@ -1,4 +1,3 @@
-import Carbon
 import Network
 import SwiftUI
 
@@ -16,18 +15,6 @@ final class WebAlerts: ObservableObject {
   private var clients: [ObjectIdentifier: NWConnection] = [:]
   private var lastDelivery: TimeInterval = -.infinity
   var deliver: (String, Bool, URL?) -> Void = { _, _, _ in }
-
-  nonisolated static var chromeTarget: NSAppleEventDescriptor {
-    NSAppleEventDescriptor(bundleIdentifier: "com.google.Chrome")
-  }
-  nonisolated static func chromeAllowed(prompt: Bool) -> Bool {
-    chromePermission(prompt: prompt) == noErr
-  }
-  nonisolated static func chromePermission(prompt: Bool) -> OSStatus? {
-    guard !NSRunningApplication.runningApplications(withBundleIdentifier: "com.google.Chrome").isEmpty
-    else { return nil }
-    return AEDeterminePermissionToAutomateTarget(chromeTarget.aeDesc, typeWildCard, typeWildCard, prompt)
-  }
 
   static func page(_ raw: String?, origin: String) -> URL? {
     let value = raw ?? origin + "/"
@@ -213,7 +200,6 @@ final class WebAlerts: ObservableObject {
 struct WebAlertSettings: View {
   @ObservedObject var alerts: WebAlerts
   @State private var copied = false
-  @State private var chromeStatus = ""
   var body: some View {
     Section("本机网页提醒") {
       TextField("允许来源", text: $alerts.source, prompt: Text(verbatim: "https://example.com"))
@@ -242,18 +228,8 @@ struct WebAlertSettings: View {
         do { try await Task.sleep(for: .seconds(2)) } catch { return }
         copied = false
       }
-    }
-    Section {
-      Button("定位已打开的 Chrome 标签页…") {
-        Task {
-          let allowed = await Task.detached { WebAlerts.chromeAllowed(prompt: true) }.value
-          chromeStatus = allowed
-          ? "已允许定位现有标签" : "请打开 Chrome 并允许自动化，否则用默认浏览器打开"
-        }
-      }
-      if !chromeStatus.isEmpty { Text(chromeStatus).font(.caption) }
       Text(
-        "填写可信网页的 location.origin，例如 http://localhost:3000。示例会发送当前网址，点击提醒即可返回。请勿发送含密钥的网址。默认使用系统浏览器，授权后优先定位 Chrome 标签。"
+        "填写可信网页的 location.origin，例如 http://localhost:3000。示例会发送当前网址，点击提醒后会在默认浏览器中打开该网页。请勿发送含密钥的网址。"
       )
       .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
     }

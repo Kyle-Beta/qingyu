@@ -64,37 +64,6 @@ func checkMemoryCleanup(in scratch: URL) async throws {
   }
 
   do {
-    let user: uid_t = 501, pid: pid_t = 42
-    let home = "/Users/test"
-    func eligible(_ candidate: pid_t = pid, _ owner: uid_t? = user, regular: Bool = true,
-                  bundle: String = "org.example.App", path: String = "/Applications/Example.app") -> Bool {
-      MemoryAppControl.eligible(pid: candidate, ownPID: 99, owner: owner, user: user,
-        regular: regular, bundleID: bundle, bundlePath: path, home: home)
-    }
-    precondition(eligible() && eligible(path: home + "/Applications/Example.app"))
-    precondition(eligible(bundle: "com.apple.dt.Xcode", path: "/Applications/Xcode.app"))
-    precondition(!eligible(99) && !eligible(1) && !eligible(pid, 0) && !eligible(pid, nil))
-    precondition(!eligible(regular: false) && !eligible(bundle: "local.kyle.DropIsland"))
-    precondition(!eligible(bundle: "com.apple.finder") && !eligible(path: "/System/Applications/Example.app"))
-    precondition(!eligible(path: "/Applications-other/Example.app") &&
-                 !eligible(path: "/Applications/Example.app/Contents/Library/Helper.app"))
-    let date = Date(timeIntervalSince1970: 1)
-    let first = MemoryAppControl.Target(pid: pid, bundleID: "org.example.App",
-      bundlePath: "/Applications/Example.app", launchedAt: date, name: "Example")
-    let reused = MemoryAppControl.Target(pid: pid, bundleID: first.bundleID,
-      bundlePath: first.bundlePath, launchedAt: date.addingTimeInterval(1), name: first.name)
-    let moved = MemoryAppControl.Target(pid: pid, bundleID: first.bundleID,
-      bundlePath: "/Applications/Other.app", launchedAt: date, name: first.name)
-    precondition(first.matches(first) && !first.matches(reused) && !first.matches(moved))
-    let current = MemoryAppControl.Target(pid: getpid(), bundleID: first.bundleID,
-      bundlePath: first.bundlePath, launchedAt: date, name: first.name)
-    let blocked = await MemoryAppControl.request(current, mode: .forceConfirmed)
-    precondition(blocked == .unavailable, "Never permit quitting the current process")
-    print("PASS · memory app exit protects self, system and non-user processes and rejects PID reuse")
-  }
-
-
-  do {
     let model = Model()
     let panel = IslandPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
                             backing: .buffered, defer: false)

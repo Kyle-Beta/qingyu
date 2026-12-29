@@ -124,12 +124,11 @@ extension Desktop {
 
 struct StatusMenuSettings: View {
   @ObservedObject var model: Model
-  @ObservedObject var recorder: ScreenRecorder
   @State private var confirmClose = false
 
   var body: some View {
     Section {
-      Text("打开开关，将操作加入菜单栏图标的右键菜单。也可以在此直接使用。")
+      Text("选择要在菜单栏图标的右键菜单中显示的操作。")
         .foregroundStyle(.secondary)
       rows([.commands, .split, .clipboard, .files, .cleanMemory])
     } header: {
@@ -153,16 +152,18 @@ struct StatusMenuSettings: View {
 
   private func rows(_ actions: [StatusAction]) -> some View {
     ForEach(actions, id: \.self) { action in
-      let title = action.title(recorder.phase)
+      let title = action.label.0
       HStack(spacing: 12) {
         Image(systemName: action.label.1).frame(width: 18).foregroundStyle(.secondary)
         Text(title)
         Spacer()
-        Button(action == .groups ? "选择…" : action == .closeAll ? "关闭…" : "使用") {
-          if action == .closeAll { confirmClose = true } else { model.runStatusAction(action) }
+        if action == .groups {
+          Button("选择…") { model.runStatusAction(.groups) }
+            .accessibilityLabel("选择和管理贴图组")
+        } else if action == .closeAll {
+          Button("关闭…") { confirmClose = true }
+            .accessibilityLabel("关闭全部贴图")
         }
-        .disabled(!action.enabled(recorder.phase) || (action == .cleanMemory && model.memoryCleanup.running))
-        .accessibilityLabel("使用" + title)
         Toggle(
           "在右键菜单显示" + action.label.0,
           isOn: Binding(

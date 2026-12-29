@@ -107,6 +107,36 @@ done
 [[ "$match" == 1 && "$size" =~ ^[1-9][0-9]{0,7}$ && "$size" -le 33554432 &&
    "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || fail "没有唯一、可校验的正式安装包。"
 printf '最新正式版：%s\n' "$version"
+verify() {
+  [[ -d "$1" && ! -L "$1" && "$(plutil -extract CFBundleIdentifier raw "$1/Contents/Info.plist")" == "$bundle_id" &&
+     "$(plutil -extract CFBundleExecutable raw "$1/Contents/Info.plist")" == DropIsland ]] &&
+    codesign --verify --strict --deep -R="$requirement" "$1"
+}
+require_newer() {
+  local installed a b c x y z
+  installed=$(plutil -extract CFBundleShortVersionString raw "$1/Contents/Info.plist")
+  [[ "$installed" =~ ^(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$ ]] || fail "已安装版本不可识别"
+  if [[ "$installed" == "$version" ]]; then
+    if [[ "${BASH_SOURCE[0]}" == "$1/Contents/Resources/install-latest.sh" ]]; then
+      echo "已经是最新版本，无需下载。"
+    else
+      echo "已经是最新版本，正在打开。"
+      open "$1"
+    fi
+    exit 0
+  fi
+  # Compare bounded canonical numeric components, not lexicographic strings.
+  IFS=. read -r a b c <<< "$installed"
+  IFS=. read -r x y z <<< "$version"
+  if (( a > x || (a == x && b > y) || (a == x && b == y && c > z) )); then fail "本机版本比 Latest 更新，拒绝降级。"; fi
+}
+# The button runs the bundled installer against this exact copy. Avoid a ZIP
+# download for current/ahead builds. Recheck again before any replacement.
+if [[ -n "$requested" && "${BASH_SOURCE[0]}" == "$requested/Contents/Resources/install-latest.sh" ]]; then
+  verify "$requested" || fail "无法确认当前应用身份。"
+  require_newer "$requested"
+fi
+
 curl "${curl_args[@]}" --location --max-filesize "$size" "$url" -o "$work/Islet.zip" || fail "下载安装包失败。"
 [[ "$(stat -f '%z' "$work/Islet.zip")" == "$size" ]] || fail "安装包大小不符"
 actual=$(shasum -a 256 "$work/Islet.zip" | awk '{print $1}')
@@ -132,11 +162,6 @@ unpacked=$(printf '%s\n' "$stats" | awk '/bytes uncompressed/{gsub(/,/, "", $3);
 mkdir "$work/extract"
 ditto -x -k "$work/Islet.zip" "$work/extract"
 candidate="$work/extract/轻屿.app"
-verify() {
-  [[ -d "$1" && ! -L "$1" && "$(plutil -extract CFBundleIdentifier raw "$1/Contents/Info.plist")" == "$bundle_id" &&
-     "$(plutil -extract CFBundleExecutable raw "$1/Contents/Info.plist")" == DropIsland ]] &&
-    codesign --verify --strict --deep -R="$requirement" "$1"
-}
 verify "$candidate" || fail "签名身份验证失败"
 [[ "$(plutil -extract CFBundleShortVersionString raw "$candidate/Contents/Info.plist")" == "$version" ]] || fail "应用版本与 Release 不符"
 [[ "$(/usr/bin/file -b "$candidate/Contents/MacOS/DropIsland")" == "Mach-O 64-bit executable arm64"* ]] || fail "安装包架构不符"
@@ -190,13 +215,13 @@ mkdir -p "$parent"
 if [[ -e "$target" || -L "$target" ]]; then
   verify "$target" || fail "已安装应用身份不一致，保留原版。"
   previous=yes
-  installed=$(plutil -extract CFBundleShortVersionString raw "$target/Contents/Info.plist")
-  [[ "$installed" =~ ^(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$ ]] || fail "已安装版本不可识别"
-  if [[ "$installed" == "$version" ]]; then echo "已经是最新版本，正在打开。"; open "$target"; exit 0; fi
-  # Compare bounded canonical numeric components, not lexicographic strings.
-  IFS=. read -r a b c <<< "$installed"
-  IFS=. read -r x y z <<< "$version"
-  if (( a > x || (a == x && b > y) || (a == x && b == y && c > z) )); then fail "本机版本比 Latest 更新，拒绝降级。"; fi
+  require_newer "$target"
+  # Match the native updater's monotonic build check without signed arithmetic.
+  old_build=$(plutil -extract CFBundleVersion raw "$target/Contents/Info.plist")
+  new_build=$(plutil -extract CFBundleVersion raw "$candidate/Contents/Info.plist")
+  [[ "$old_build" =~ ^[1-9][0-9]{0,19}$ && "$new_build" =~ ^[1-9][0-9]{0,19}$ &&
+     ( ${#new_build} -gt ${#old_build} || ( ${#new_build} -eq ${#old_build} && "$new_build" > "$old_build" ) ) ]] ||
+    fail "构建号没有递增，保留原版。"
   old_rule=$(codesign -d -r- "$target" 2>&1 | sed -n 's/^designated => //p')
   new_rule=$(codesign -d -r- "$candidate" 2>&1 | sed -n 's/^designated => //p')
   [[ -n "$old_rule" && -n "$new_rule" ]] &&

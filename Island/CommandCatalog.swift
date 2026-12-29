@@ -103,7 +103,7 @@ enum CommandRoute: Hashable {
   case split(WindowLayout?)
   case local(SearchScope, String)
   case clips, capture, pin, pinClipboard, pictures, restore, manage, record, live, shelf, draft,
-    pick, rename, share, pause, timer, group, folder, ocr, memoryOverview, cleanMemory
+    pick, rename, share, pause, group, folder, ocr, memoryOverview, cleanMemory
   case process(Action)
   case settings(SettingsPane)
   case scene(SceneMode)
@@ -154,7 +154,6 @@ struct PaletteItem: Identifiable {
       .init(.capture, "截图识别文字", "text.viewfinder", "ocr screenshot 截屏 标注 打码 马赛克"),
       .init(.draft, "新建文字", "square.and.pencil", "草稿 笔记 速记 note"),
       .init(.pick, "选择文件", "folder", "添加文件 open file"),
-      .init(.timer, "番茄钟", "timer", "timer pomodoro 时间管理 开始专注 暂停 倒计时"),
       .init(.rename, "批量重命名", "pencil.line", "改名字 批量改名 rename"),
       .init(.shelf, "打开暂存区", "tray", "shelf"),
       .init(.live, "实时任务", "waveform.path.ecg", "live 进度"),
@@ -421,7 +420,7 @@ struct PaletteItem: Identifiable {
     result += routes.compactMap { route in catalog.first { $0.route == route } }
     result.append(.init(.collect, "添加到暂存区", "tray.and.arrow.down", "保存到岛上"))
     if let source, checked?.matches(source) == true {
-      for (task, _) in CommandAI.samples {
+      for task in CommandAI.tasks {
         result.append(.init(.ai(task), "AI " + task, "sparkles"))
       }
     }

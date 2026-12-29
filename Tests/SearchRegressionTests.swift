@@ -192,6 +192,27 @@ func checkSearchRegression(in screenshots: URL) async throws {
   desktop.clips = ClipboardController(model: desktop.model, board: board)
   let search = UnifiedSearch()
   do {
+    for kind: Kind in [.image, .text, .archive, .movie, .pdf, .other] {
+      let options = Action.options(for: [kind])
+      precondition(!options.contains(.stats) && !options.contains(.duplicates))
+      precondition(Action.options(for: [kind, kind]).contains(.duplicates))
+    }
+    let folder = Action.options(for: [.folder])
+    precondition(folder.contains(.stats) && folder.contains(.duplicates))
+    precondition(!Action.options(for: [.pdf]).contains(.pdf))
+    for kinds: [Kind] in [[.image], [.image, .pdf], [.pdf, .pdf]] {
+      precondition(Action.options(for: kinds).contains(.pdf))
+    }
+    for smart in [true, false] {
+      let (_, items) = PaletteItem.context(.files([URL(fileURLWithPath: "/sample.pdf", isDirectory: false)]),
+                                           smart: smart, ai: false)
+      let routes = items.map(\.route)
+      precondition(routes.contains(.process(.split)) && !routes.contains(.process(.pdf)))
+      precondition(!routes.contains(.process(.stats)) && !routes.contains(.process(.duplicates)))
+    }
+    print("PASS · file actions respect single files, folders and mixed PDF inputs")
+  }
+  do {
     // Two blocked detector calls and two pending operations exhaust the bound.
     // A fifth attempt must fail without retaining any more private images.
     let blocked = DispatchSemaphore(value: 0)
@@ -400,6 +421,32 @@ func checkSearchRegression(in screenshots: URL) async throws {
     defer { pins.closeAll(); palette.close() }
     precondition(pins.pin(image))
     let pin = pins.windows[0]
+    let cold = UnifiedSearch()
+    let term = UUID().uuidString
+    // Test scope selection separately from the system Vision model's cold start.
+    // The shelf tests below also run the real detector on this screenshot.
+    let unexpectedRead: UnifiedSearch.Reader = { _, _ in
+      preconditionFailure("General searches should not start OCR")
+    }
+    var hits = [PaletteItem]()
+    await cold.find(term, scope: .all, desktop: desktop, using: unexpectedRead) { hits = $0 }
+    precondition(hits.isEmpty)
+    await cold.find(term, scope: .pins, desktop: desktop, using: { _, exclusions in
+      precondition(!exclusions.isEmpty)
+      return [CaptureLine(text: term, box: .zero)]
+    }) { hits = $0 }
+    let route = CommandRoute.local(.pins, pin.searchID.uuidString)
+    precondition(hits.map(\.route) == [route] && hits.first?.title == term)
+    hits.removeAll()
+    await cold.find(term, scope: .all, desktop: desktop, using: unexpectedRead) { hits = $0 }
+    precondition(hits.map(\.route) == [route] && hits.first?.title == term)
+    print("PASS · general search reuses OCR without starting a read, pin search recognizes new images")
+    // A cold Vision model can take longer than the 12-second queue timeout.
+    // One explicit request must finish without making the user repeat it.
+    precondition(cold.releaseRecognitions() == 1)
+    await cold.find(term, scope: .pins, desktop: desktop) { _ in }
+    precondition(cold.releaseRecognitions() == 1, "Pin search failed to complete a real OCR request")
+    print("PASS · pin search caches real Vision results on the first explicit request")
     search.execute(.pins, key: pin.searchID.uuidString, in: palette, process: true)
     precondition(palette.input?.stageImage(on: board) == true)
     precondition(board.types?.contains(.init("org.nspasteboard.TransientType")) == true)

@@ -500,6 +500,10 @@ struct ClipTests {
       put([value as NSString])
     }
     do {
+      for text in ["2026-12-29", "1/2", "2+3*4"] {
+        let info = ClipSuggestion.details(text, url: nil)
+        precondition(info.kind == .text && info.title == text && info.suggestion == nil)
+      }
       precondition(ClipSuggestion.classify("head\n\n\t let value = 7") == .code)
       precondition(ClipSuggestion.classify("head\r\n  SELECT a FROM b") == .code)
       precondition(ClipSuggestion.classify("head\nlet value\n= 7") == .code)

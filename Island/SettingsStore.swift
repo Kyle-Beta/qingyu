@@ -156,13 +156,11 @@ struct SettingsStore: Codable, Equatable {
   var speed = 1.0
   var ai = true
   var terminal = true
-  var timer = false
   var metrics = true
   var webSound = true
   var aiSound = true
   var taskSound = true
   var fileSound = true
-  var timerSound = true
   private static let key = "Islet.interface.v1"
   var version = 1
   var size = PanelSize.standard
@@ -171,7 +169,10 @@ struct SettingsStore: Codable, Equatable {
   private var showClipboard: Bool?
   private var showAirDrop: Bool?
   private var toolbarHidden: Bool?
-  private var hiddenTools: Set<ToolItem>?
+  // Fresh profiles and explicit resets use a shorter toolbar. Synthesized
+  // decoding keeps a missing legacy key nil (all buttons were visible).
+  private static let defaultHiddenTools: Set<ToolItem> = [.recording, .share]
+  private var hiddenTools: Set<ToolItem>? = defaultHiddenTools
   var showToolbar: Bool {
     get { toolbarHidden != true }
     set { toolbarHidden = newValue ? nil : true }
@@ -185,7 +186,7 @@ struct SettingsStore: Codable, Equatable {
   }
   mutating func resetToolbar() {
     order = ToolItem.allCases
-    hiddenTools = nil
+    hiddenTools = Self.defaultHiddenTools
     toolbarHidden = nil
   }
   var hoverExpand = true
@@ -196,10 +197,11 @@ struct SettingsStore: Codable, Equatable {
   var shakeEnabled = true
   var shortcuts = Shortcuts()
   private var windowSpacing: Int?
-  private var disableEdgeSnap: Bool?
-  private var plainSnap: Bool?
-  // Keep the original Codable key so previous wheel opt-outs survive the trigger change.
-  private var globeWheel: Bool?
+  // Opt in on a new install. In existing profiles nil still means enabled,
+  // including explicit opt-ins which were encoded by omitting the key.
+  private var disableEdgeSnap: Bool? = true
+  private var plainSnap: Bool? = false
+  private var globeWheel: Bool? = false
   var snapWithoutShift: Bool {
     get { plainSnap ?? true }
     set { plainSnap = newValue ? nil : false }

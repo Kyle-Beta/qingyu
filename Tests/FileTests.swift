@@ -8,15 +8,6 @@ enum FileTests {
     if try !ok() { fatalError(info) }
   }
 
-  static func restore(_ zip: URL, to folder: URL) throws {
-    let p = Process()
-    p.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
-    p.arguments = ["-x", "-k", zip.path, folder.path]
-    try p.run()
-    p.waitUntilExit()
-    try check(p.terminationStatus == 0, "无法解包")
-  }
-
   static func main() async throws {
     let dir = fm.temporaryDirectory.appendingPathComponent("FileTests-\(UUID().uuidString)")
     let group = dir.appendingPathComponent("🌱 测试")
@@ -46,7 +37,7 @@ enum FileTests {
       items.contains("发现 1 组") && items.contains(a.lastPathComponent)
         && items.contains("b.bin") && !items.contains("子目录/a"), items)
     let saved = try Data(contentsOf: stats)
-    for mode in ["stats", "duplicates", "zip"] {
+    for mode in ["stats", "duplicates"] {
       do {
         _ = try await FileTools.run(mode, inputs: [a], output: stats) { _ in }
         fatalError("覆盖了现有文件")
@@ -59,40 +50,6 @@ enum FileTests {
       ) { _ in }
       fatalError("应拒绝符号链接作为输入")
     } catch {}
-    let zip = group.appendingPathComponent("test.zip")
-    print(try await FileTools.run("zip", inputs: [group], output: zip) { _ in })
-    let unpacked = dir.appendingPathComponent("out")
-    try restore(zip, to: unpacked)
-    let decoded = unpacked.appendingPathComponent(group.lastPathComponent)
-    try check(
-      try Data(contentsOf: decoded.appendingPathComponent(a.lastPathComponent)) == Data([1, 2, 3]),
-      "中文名、空格或特殊字符损坏")
-    try check(try fm.contentsOfDirectory(atPath: decoded.path).count == 3, "压缩时包含了临时文件或丢失文件")
-    let two = dir.appendingPathComponent("multi.zip")
-    print(try await FileTools.run("zip", inputs: [a, b, c], output: two) { _ in })
-    let more = dir.appendingPathComponent("more")
-    try restore(two, to: more)
-    try check(
-      try Data(contentsOf: more.appendingPathComponent("a[ ]? (2).bin")) == Data([1, 2, 4]),
-      "同名文件被覆盖")
-    let race = dir.appendingPathComponent("race.zip")
-    do {
-      _ = try await FileTools.run("zip", inputs: [b], output: race) { n in
-        if n == 0.95 { try! Data([7]).write(to: race, options: .withoutOverwriting) }
-      }
-      fatalError("不应替换处理过程中新增的文件")
-    } catch {}
-    try check(try Data(contentsOf: race) == Data([7]), "覆盖了新建文件")
-    let cancelled = dir.appendingPathComponent("cancelled.zip")
-    let task = Task {
-      try await FileTools.run("zip", inputs: [group], output: cancelled) { _ in }
-    }
-    task.cancel()
-    do {
-      _ = try await task.value
-      fatalError("取消失效")
-    } catch is CancellationError {}
-    try check(!fm.fileExists(atPath: cancelled.path), "留下半成品")
     try check(try Data(contentsOf: b) == Data([1, 2, 3]), "原件改变")
     print("FileTools tests passed")
   }

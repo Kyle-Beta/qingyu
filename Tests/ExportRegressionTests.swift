@@ -6,13 +6,12 @@ func checkExportRegression(in scratch: URL) async throws {
     space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
   context.setFillColor(CGColor(gray: 1, alpha: 1))
   context.fill(CGRect(x: 0, y: 0, width: 640, height: 320))
-  let frame = CGRect(x: 0, y: 0, width: 320, height: 160)
-  let snapshot = SnipCapture.Snapshot(frame: frame, image: context.makeImage()!, windows: [])
-  let document = snapshot.document(frame)!
-  document.append(.init(tool: .rectangle, points: [.init(x: 20, y: 20), .init(x: 100, y: 100)],
-                        color: .red))
-  let pixels = document.renderedImage()!
-  let size = document.logicalSize
+  let size = CGSize(width: 320, height: 160)
+  let source = context.makeImage()!
+  context.setStrokeColor(red: 1, green: 0, blue: 0, alpha: 1)
+  context.setLineWidth(4)
+  context.stroke(CGRect(x: 20, y: 20, width: 80, height: 80))
+  let pixels = context.makeImage()!
   let copy = await ScreenshotMarkup.encode(pixels, size: size, forCopy: true)!
   let board = NSPasteboard.withUniqueName()
   defer { board.releaseGlobally() }
@@ -41,7 +40,7 @@ func checkExportRegression(in scratch: URL) async throws {
   precondition((try? Data(contentsOf: shelf)) == output.png)
   let attributes = try FileManager.default.attributesOfItem(atPath: shelf.deletingLastPathComponent().path)
   precondition(attributes[.posixPermissions] as? Int == 0o700)
-  let plain = await ScreenshotMarkup.encode(document.source, size: size, forCopy: false)!
+  let plain = await ScreenshotMarkup.encode(source, size: size, forCopy: false)!
   precondition(plain.png != output.png)
   try await IslandCapture.write(plain.png, to: quick, action: .save)
   precondition((try? Data(contentsOf: quick)) == plain.png)

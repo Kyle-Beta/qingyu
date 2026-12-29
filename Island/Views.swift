@@ -198,9 +198,6 @@ struct IslandView: View {
         model.error = ""
       }.disabled(model.busy || model.archiveScreen != nil)
     }
-    if model.canRenameFiles {
-      Button("批量重命名…") { model.renameFiles() }
-    }
     if !model.profile.toolVisible(.search) { Button("统一搜索     ⌘K") { model.openCommands(nil) } }
     if !model.profile.toolVisible(.recording) && model.screenRecorder.phase == .idle {
       Button("录屏…") { model.screenRecorder.configure(model) }.disabled(!ScreenRecorder.canImport(model))
@@ -374,7 +371,9 @@ struct IslandView: View {
           tool("magnifyingglass", "查找暂存文件  ⌘F") { model.findFile() }
         }
       }
-      tool("plus", "添加文件或文件夹  ⌘O") { model.choose() }
+      if files || model.editing {
+        tool("plus", "添加文件或文件夹  ⌘O") { model.choose() }
+      }
       tool("doc.on.clipboard", "粘贴  ⌘V") { model.accept(.general) }
       tool("trash", clear) { model.clearPage() }
         .disabled(!model.canClearPage)

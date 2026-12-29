@@ -43,7 +43,6 @@ final class IslandCapture: ObservableObject {
   }
   private let captureEditor = CaptureEditor()
   var recentImages:[NSImage] {captureEditor.recent}
-  private var editor: SnipCapture?
 
   #if INTEGRATION
   let pictures = PinnedPictures(defaults: .standard)
@@ -61,7 +60,7 @@ final class IslandCapture: ObservableObject {
     model.hide()
   }
 
-  func start(_ model: Model, pin: Bool = false, classic: Bool = false) {
+  func start(_ model: Model, pin: Bool = false) {
     guard !selecting, !model.busy, !model.isChoosing, !model.sharing, !model.translating,
       model.archiveScreen == nil else { return }
     guard CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess() else {
@@ -79,7 +78,6 @@ final class IslandCapture: ObservableObject {
       guard let model else { return }
       var showPanel = true
       defer {
-        editor = nil
         selection = nil
         selecting = false
         model.isChoosing = false
@@ -87,96 +85,53 @@ final class IslandCapture: ObservableObject {
       }
       do {
         try await Task.sleep(for: .milliseconds(180))
-        if !classic {
-          let result = try await captureEditor.select(pin: pin)
-          try Task.checkCancellation()
-          guard case .finish(let image, let action) = result else {
-            showPanel = false
-            return
-          }
-          if action == .pin {
-            showPanel = !pictures.pin(image)
-            if !showPanel { captureEditor.remember(image) }
-            if showPanel { model.error = "未能贴出截图，请重试。" }
-            return
-          }
-          var destination = target
-          if action == .save {
-            let panel = NSSavePanel()
-            panel.directoryURL = model.outputRoot
-            panel.allowedContentTypes = [.png]
-            panel.nameFieldStringValue = target.lastPathComponent
-            NSApp.activate(ignoringOtherApps: true)
-            guard panel.runModal() == .OK, let url = panel.url else { showPanel = false; return }
-            destination = url
-          } else if action == .quickSave {
-            destination = model.outputRoot.appendingPathComponent(target.lastPathComponent)
-          }
-          guard let pixels = image.cgImage(forProposedRect: nil, context: nil, hints: nil),
-                let encoded = await ScreenshotMarkup.encode(pixels, size: image.size, forCopy: action == .copy)
-          else {
-            throw IslandError("无法生成截图。")
-          }
-          try Task.checkCancellation()
-          if action == .copy {
-            guard Self.copy(png: encoded.png, tiff: encoded.tiff, generation: captureEditor.copyGeneration,
-                            to: .general, model: model, redactions: .of(image)) else {
-              captureEditor.remember(image)
-              return
-            }
-          } else {
-            try await Self.write(encoded.png, to: destination, action: action, redactions: .of(image))
-            try Task.checkCancellation()
-          }
-          if action == .shelf {
-            model.outcome = nil
-            receive(target, model: model)
-            model.showingLive = false
-          }
-          captureEditor.remember(image)
-          showPanel = action == .shelf
-          return
-        }
-        let picker = SnipCapture(preferPin: pin, folder: model.outputRoot)
-        editor = picker
-        guard let edited = try await picker.capture() else {
+        let result = try await captureEditor.select(pin: pin)
+        try Task.checkCancellation()
+        guard case .finish(let image, let action) = result else {
           showPanel = false
           return
         }
+        if action == .pin {
+          showPanel = !pictures.pin(image)
+          if !showPanel { captureEditor.remember(image) }
+          if showPanel { model.error = "未能贴出截图，请重试。" }
+          return
+        }
+        var destination = target
+        if action == .save {
+          let panel = NSSavePanel()
+          panel.directoryURL = model.outputRoot
+          panel.allowedContentTypes = [.png]
+          panel.nameFieldStringValue = target.lastPathComponent
+          NSApp.activate(ignoringOtherApps: true)
+          guard panel.runModal() == .OK, let url = panel.url else { showPanel = false; return }
+          destination = url
+        } else if action == .quickSave {
+          destination = model.outputRoot.appendingPathComponent(target.lastPathComponent)
+        }
+        guard let pixels = image.cgImage(forProposedRect: nil, context: nil, hints: nil),
+              let encoded = await ScreenshotMarkup.encode(pixels, size: image.size, forCopy: action == .copy)
+        else {
+          throw IslandError("无法生成截图。")
+        }
         try Task.checkCancellation()
-        switch edited.destination {
-        case .shelf:
-          try await Self.write(edited.data, to: target, action: .shelf, redactions: picker.redactions)
+        if action == .copy {
+          guard Self.copy(png: encoded.png, tiff: encoded.tiff, generation: captureEditor.copyGeneration,
+                          to: .general, model: model, redactions: .of(image)) else {
+            captureEditor.remember(image)
+            return
+          }
+        } else {
+          try await Self.write(encoded.png, to: destination, action: action, redactions: .of(image))
           try Task.checkCancellation()
-          // Dismiss a previous export only on success, keeping its source entries.
+        }
+        if action == .shelf {
           model.outcome = nil
           receive(target, model: model)
           model.showingLive = false
-        case .pin:
-          defer { try? FileManager.default.removeItem(at: target) }
-          let image = NSImage(data: edited.data)
-          if let image { picker.redactions.attach(to: image) }
-          guard let image, pictures.pin(image) else {
-            model.error = "未能贴出截图，请重试。"
-            return
-          }
-          showPanel = false
-        case .copy:
-          defer { try? FileManager.default.removeItem(at: target) }
-          guard Self.copy(png: edited.data, tiff: edited.tiff, generation: edited.copyGeneration,
-                          to: .general, model: model, redactions: picker.redactions) else {
-            if let image = NSImage(data: edited.data) {
-              picker.redactions.attach(to: image)
-              captureEditor.remember(image)
-            }
-            return
-          }
-          showPanel = false
-        case .save(let url):
-          try await Self.write(edited.data, to: url, action: .save)
-          try? FileManager.default.removeItem(at: target)
-          showPanel = false
         }
+        captureEditor.remember(image)
+        showPanel = action == .shelf
       } catch {
         try? FileManager.default.removeItem(at: target)
         if !Task.isCancelled { model.error = "截图失败，" + error.localizedDescription }
@@ -449,7 +404,6 @@ final class IslandCapture: ObservableObject {
     pictures.closeAll()
     selection?.cancel()
     captureEditor.cancel()
-    editor?.abort()
     resetOCR()
   }
 }
@@ -464,7 +418,6 @@ struct CaptureButton: View {
       .contextMenu {
         Button("截屏贴图") { capture.start(model, pin: true) }
         Button("贴出剪贴板内容") { capture.pinClipboard(model) }
-        Button("经典截图") { capture.start(model, classic: true) }
       }
       .help("截图上岛 "+(model.captureKey ? model.profile.shortcuts.capture.title : "")+" · 拖动框选或点击窗口，回车复制，⌘↩ 上岛，Esc 取消 · 右键贴图")
       .disabled(capture.selecting || model.busy || model.outcome != nil || model.archiveScreen != nil)

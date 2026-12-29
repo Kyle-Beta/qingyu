@@ -39,8 +39,6 @@ final class CommandPalette: NSObject, ObservableObject, NSWindowDelegate {
   private var previewFile: ClipImages.FileSource?
   @Published var thumbnail: NSImage?
   private var picking = false
-  private var timerUpdates: AnyCancellable?
-  private static let withoutTimer = PaletteItem.catalog.filter { $0.route != .timer }
   private var available = PaletteItem.catalog
   private var label = ""
   private var frame = NSRect.zero
@@ -80,13 +78,7 @@ final class CommandPalette: NSObject, ObservableObject, NSWindowDelegate {
   init(_ desktop: Desktop) {
     self.desktop = desktop
     super.init()
-    Self.removeLegacyAppReferences(from: .standard)
-    timerUpdates = desktop.model.$profile.map(\.timer).removeDuplicates().dropFirst().sink { [weak self] enabled in
-      guard let self, window != nil, input == nil, scope == .all || scope == .commands else { return }
-      // @Published sends before the profile is updated. Never run a replacement row on Return.
-      refresh(timerEnabled: enabled)
-      index = -1
-    }
+    Self.removeRetiredCommands(from: .standard)
     desktop.model.releaseIdleSearchCache = { [weak self] in
       // A visible OCR row still needs the original result ID to resolve Return.
       guard let self, self.window == nil else { return 0 }
@@ -103,12 +95,11 @@ final class CommandPalette: NSObject, ObservableObject, NSWindowDelegate {
     feedback = "截图文字已变化，请重新选择"
   }
 
-  // Old application shortcuts used a separate ID namespace. Preserve command order
-  // and distinguish an intentionally empty favorites list from a missing one.
-  static func removeLegacyAppReferences(from defaults: UserDefaults) {
+  // Keep existing command ordering and intentionally empty favorites.
+  static func removeRetiredCommands(from defaults: UserDefaults) {
     for key in ["commands.stars", "commands.history"] {
       guard let saved = defaults.stringArray(forKey: key) else { continue }
-      let commands = saved.filter { !$0.hasPrefix("app|") }
+      let commands = saved.filter { !$0.hasPrefix("app|") && $0 != "番茄钟" }
       if commands.count != saved.count { defaults.set(commands, forKey: key) }
     }
   }
@@ -325,18 +316,31 @@ final class CommandPalette: NSObject, ObservableObject, NSWindowDelegate {
     refresh()
   }
 
-  private func refresh(preservingSelection: Bool = false, timerEnabled: Bool? = nil) {
+  private func refresh(preservingSelection: Bool = false) {
     if !preservingSelection { feedback = "" }
     if scope == .assistant && service != nil {
       searchTask?.cancel()
       searching = false
       index = 0
-      rows = CommandAI.samples.map { PaletteItem(.ai($0.0), "AI " + $0.0, "sparkles") }
+      rows = CommandAI.tasks.map { PaletteItem(.ai($0), "AI " + $0, "sparkles") }
       resize()
       return
     }
     let priority = (Self.enabled("favorites") ? favorites : []) + recent
-    let items = input == nil && !(timerEnabled ?? model.profile.timer) ? Self.withoutTimer : available
+    let items: [PaletteItem]
+    if input == nil, model.entries.count == 1 {
+      // A bare file command uses this shelf. Don't offer batch-only reports
+      // for one document, even when it was starred or recently used.
+      items = available.filter { item in
+        switch item.route {
+        case .process(let action) where [.stats, .duplicates, .pdf].contains(action):
+          return model.fileRecommendation.allows(action)
+        default: return true
+        }
+      }
+    } else {
+      items = available
+    }
     let commands: [PaletteItem]
     if query.isEmpty && input == nil {
       var seen = Set<String>()
@@ -576,10 +580,6 @@ final class CommandPalette: NSObject, ObservableObject, NSWindowDelegate {
     guard fileAction == nil else { return }
     let content = input
     // Keyboard shortcuts can invoke an action even while its button is disabled.
-    if item.route == .timer && !model.profile.timer {
-      feedback = "请先在「设置 → 场景与提醒」中开启时间管理"
-      return
-    }
     if item.route == .record, !StatusAction.recording.enabled(model.screenRecorder.phase) { return }
     if item.route == .cleanMemory, model.memoryCleanup.running { return }
     if item.route == .memoryOverview, !model.canOpenMemoryOverview {
@@ -619,9 +619,6 @@ final class CommandPalette: NSObject, ObservableObject, NSWindowDelegate {
     }
     if PaletteItem.catalog.contains(where: { $0.route == item.route }) { remember(item) }
     switch item.route {
-    case .timer:
-      model.pomodoro.toggle()
-      feedback = model.pomodoro.state == .running ? "番茄钟已启动" : "番茄钟已暂停"
     case .pause:
       desktop.clips.state.toggleRecording()
       feedback = model.recordClips ? "记录已开启" : "记录已暂停"

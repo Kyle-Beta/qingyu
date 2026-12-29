@@ -54,11 +54,6 @@ enum FileTools {
       throw Failure("目标文件已存在或路径无效，请换个文件名。")
     }
     let sources = try roots(inputs)
-    if mode == "zip" {
-      try await archive(sources, output: output, fm: fm, progress: progress)
-      progress(1)
-      return "已打包 \(sources.count) 项"
-    }
     guard mode == "stats" || mode == "duplicates" else { throw Failure("未知文件操作。") }
     let duplicates = mode == "duplicates"
     var scan = Scan(fm: fm)
@@ -216,80 +211,6 @@ enum FileTools {
         }
       }
       return (groups == 0 ? "未发现重复文件" : "发现 \(groups) 组重复文件", lines)
-    }
-  }
-
-  private static func archive(
-    _ inputs: [URL], output: URL, fm: FileManager,
-    progress: @escaping (Double) -> Void
-  ) async throws {
-    // Keep both the archive and any staging files outside the directories being archived.
-    let candidates = [
-      output.deletingLastPathComponent(), fm.temporaryDirectory,
-      URL(fileURLWithPath: "/private/tmp"),
-    ]
-    guard
-      let base = candidates.map({ $0.resolvingSymlinksInPath() }).first(where: { dir in
-        !inputs.contains { input in
-          var relationship: FileManager.URLRelationship = .other
-          try? fm.getRelationship(&relationship, ofDirectoryAt: input, toItemAt: dir)
-          return relationship != .other
-        }
-      })
-    else { throw Failure("请改选较小的目录，避免把临时压缩包一起打包。") }
-    let temp = base.appendingPathComponent(".island-\(UUID().uuidString)", isDirectory: true)
-    try fm.createDirectory(
-      at: temp, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-    defer { try? fm.removeItem(at: temp) }
-    let zip = temp.appendingPathComponent("result.zip")
-    var source = inputs[0]
-    var args = ["-c", "-k", "--sequesterRsrc"]
-    if inputs.count == 1 {
-      args.append("--keepParent")
-    } else {
-      source = temp.appendingPathComponent("payload", isDirectory: true)
-      try fm.createDirectory(at: source, withIntermediateDirectories: false)
-      for (i, item) in inputs.enumerated() {
-        try Task.checkCancellation()
-        var destination = source.appendingPathComponent(item.lastPathComponent)
-        var n = 2
-        while fm.fileExists(atPath: destination.path) {
-          let stem = item.deletingPathExtension().lastPathComponent
-          let ext = item.pathExtension.isEmpty ? "" : "." + item.pathExtension
-          destination = source.appendingPathComponent("\(stem) (\(n))\(ext)")
-          n += 1
-        }
-        // FileManager uses copy-on-write clones where the volume supports them.
-        try fm.copyItem(at: item, to: destination)
-        progress(0.35 * Double(i + 1) / Double(inputs.count))
-      }
-    }
-    try Task.checkCancellation()
-    let process = Process()
-    process.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
-    process.arguments = args + [source.path, zip.path]
-    process.standardError = FileHandle.nullDevice
-    try process.run()
-    do {
-      while process.isRunning { try await Task.sleep(nanoseconds: 100_000_000) }
-      try Task.checkCancellation()
-    } catch {
-      if process.isRunning { process.terminate() }
-      process.waitUntilExit()
-      throw error
-    }
-    guard process.terminationStatus == 0 else {
-      throw Failure("打包失败，请检查读取权限和可用空间。")
-    }
-    progress(0.95)
-    try Task.checkCancellation()
-    // Check exclusivity at publication time, even if a new file appeared while ditto ran.
-    if renamex_np(zip.path, output.path, UInt32(RENAME_EXCL)) != 0 {
-      guard errno == EXDEV || errno == ENOTSUP else {
-        throw Failure("保存失败，请确认目标文件不存在，并检查写入权限。")
-      }
-      // The system temp folder can be on another volume when output lies inside a source.
-      try fm.copyItem(at: zip, to: output)
     }
   }
 }

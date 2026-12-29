@@ -794,7 +794,7 @@ struct CaptureEditorTests {
     for replay in [false, true] {
       canvas.clearSelection()
       if replay { key(43, ",") } else { mouse(100, 440, to: CGPoint(x: 900, y: 120)) }
-      mouse(490, 95)
+      click(.shape)
       click(.tools)
       click(.tools)
       result = nil
@@ -806,12 +806,17 @@ struct CaptureEditorTests {
       guard case .finish(let pin, .pin) = result else { fatalError("Missing completed pin") }
       precondition(CaptureRedactions.of(pin).savedBoxes.count == 1)
       let filled = pixels()
-      mouse(618, 95)
+      click(.mosaic)
       // A narrow mosaic leaves legible letters. Exclude the entire intersecting OCR line.
       mouse(250, 140, to: CGPoint(x: 253, y: 210))
-      mouse(618, 95)
+      click(.mosaic)
       let both = pixels()
       precondition(both != filled)
+      let beforeShelf = board.changeCount
+      click(.shelf)
+      guard case .finish(let shelf, .shelf) = result else { fatalError("Missing shelf export") }
+      precondition(CaptureRedactions.of(shelf).savedBoxes.count == 2)
+      precondition(board.changeCount == beforeShelf && canvas.copyGeneration == nil)
       if replay { key(43, ",") } else { key(47, ".") }
       precondition(pixels() == both, "Navigating past the history boundary must preserve marks")
       guard case .finish(let output, .copy) = result,
@@ -1005,6 +1010,7 @@ struct CaptureEditorTests {
     let offline = CaptureCanvas(frame: bounds)
     panel.contentView = offline
     offline.editPin(canvas.recent[0], in: CGRect(x: 40, y: 25, width: 800, height: 320))
+    precondition(offline.button(.shelf).isEmpty, "Pin annotation must not show screenshot destinations")
     func offlineClick(_ action: CaptureEditor.Action) {
       let rect = offline.button(action)
       precondition(!rect.isEmpty && bounds.contains(rect))
@@ -1346,9 +1352,56 @@ struct CaptureEditorTests {
     print("PASS · marked long OCR matches exported pixels and inherited masks across cancellation and retry")
   }
 
+  @MainActor private static func checkShelfButton() {
+    let board = NSPasteboard.withUniqueName()
+    defer { board.releaseGlobally() }
+    let generation = board.changeCount
+    for width in [320, 470, 500, 800] {
+      let frame = CGRect(x: 0, y: 0, width: width, height: 360)
+      let panel = TestPanel(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel],
+                            backing: .buffered, defer: false)
+      let canvas = CaptureCanvas(frame: frame)
+      panel.contentView = canvas
+      canvas.copyBoard = board
+      canvas.source = NSImage(size: frame.size, flipped: false) { rect in
+        NSColor.white.setFill()
+        rect.fill()
+        return true
+      }
+      var result: CaptureEditor.Result?
+      canvas.complete = { result = $0 }
+      func key(_ code: UInt16, _ text: String, _ flags: NSEvent.ModifierFlags) {
+        canvas.keyDown(with: NSEvent.keyEvent(with: .keyDown, location: .zero,
+          modifierFlags: flags, timestamp: 1, windowNumber: panel.windowNumber, context: nil,
+          characters: text, charactersIgnoringModifiers: text, isARepeat: false, keyCode: code)!)
+      }
+      key(0, "a", .command)
+      let buttons = CaptureEditor.Action.allCases.map { canvas.button($0) }.filter { !$0.isEmpty }
+      precondition(buttons.count == 15 && buttons.allSatisfy { frame.contains($0) })
+      for (i, button) in buttons.enumerated() {
+        precondition(!buttons.dropFirst(i + 1).contains(where: { button.intersects($0) }))
+      }
+      let shelf = canvas.button(.shelf)
+      let center = CGPoint(x: shelf.midX, y: shelf.midY)
+      let tip = canvas.view(canvas, stringForToolTip: 0, point: center, userData: nil)
+      precondition(tip.contains("上岛") && tip.contains("⌘↩"))
+      canvas.mouseDown(with: NSEvent.mouseEvent(with: .leftMouseDown, location: center, modifierFlags: [],
+        timestamp: 1, windowNumber: panel.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!)
+      guard case .finish(let image, .shelf) = result else { fatalError("Missing shelf button") }
+      precondition(image.size == frame.size && canvas.copyGeneration == nil)
+      key(36, "\r", [])
+      guard case .finish(_, .copy) = result else { fatalError("Return must still copy") }
+      key(36, "\r", .command)
+      guard case .finish(_, .shelf) = result else { fatalError("Command-Return must send to shelf") }
+      precondition(board.changeCount == generation)
+    }
+    print("PASS · narrow screenshot toolbars fit, shelf click and Return shortcuts have distinct destinations")
+  }
+
   @MainActor static func main() {
     _ = NSApplication.shared
     checkCaptureDisplays()
+    checkShelfButton()
     checkScrollViewports()
     _ = NSApplication.shared
     do {
@@ -1454,9 +1507,11 @@ struct CaptureEditorTests {
       default: canvas.mouseDragged(with: e)
       }
     }
-    func click(_ x: Int) {
-      mouse(.leftMouseDown, x, 100)
-      mouse(.leftMouseUp, x, 100)
+    func click(_ action: CaptureEditor.Action) {
+      let rect = canvas.button(action)
+      precondition(!rect.isEmpty && canvas.bounds.contains(rect))
+      mouse(.leftMouseDown, Int(rect.midX), Int(rect.midY))
+      mouse(.leftMouseUp, Int(rect.midX), Int(rect.midY))
     }
     var result: CaptureEditor.Result?
     canvas.complete = { result = $0 }
@@ -1474,12 +1529,12 @@ struct CaptureEditorTests {
     // The selection stays bright and the rest of the screen dims.
     precondition(preview.colorAt(x: 400 * scale, y: 200 * scale)!.redComponent > 0.95)
     precondition(preview.colorAt(x: 20 * scale, y: 200 * scale)!.redComponent < 0.6)
-    click(531)  // arrow
+    click(.arrow)
     mouse(.leftMouseDown, 150, 200)
     mouse(.leftMouseUp, 400, 350)
     func checkCopy(annotated: Bool) {
       result = nil
-      click(896)
+      click(.copy)
       guard case .finish(let image, .copy) = result else { fatalError("Expected copy") }
       precondition(image.size == NSSize(width: 810, height: 336))
       let rep = image.representations[0] as! NSBitmapImageRep
@@ -1490,13 +1545,13 @@ struct CaptureEditorTests {
       precondition(corner.redComponent > 0.95 && corner.greenComponent > 0.95)
     }
     checkCopy(annotated: true)
-    click(729)  // undo
+    click(.undo)
     checkCopy(annotated: false)
-    click(760)  // redo
+    click(.redo)
     checkCopy(annotated: true)
     mouse(.leftMouseDown, 100, 460)
     mouse(.leftMouseUp, 110, 440)
-    click(864)
+    click(.save)
     guard case .finish(let resized, .save) = result else { fatalError("Expected save") }
     precondition(resized.size == NSSize(width: 800, height: 316))
     canvas.clearSelection()
@@ -1525,11 +1580,11 @@ struct CaptureEditorTests {
     )
     key(49, " ")
     precondition(result == nil)
-    click(531)
+    click(.arrow)
     mouse(.leftMouseDown, 150, 200)
     mouse(.leftMouseUp, 400, 350)
     precondition(result == nil)
-    click(832)
+    click(.pin)
     guard case .finish(let markedPin, .pin) = result else { fatalError("pin toolbar") }
     precondition(markedPin.size == NSSize(width: 810, height: 336))
     canvas.windows = []
@@ -1542,14 +1597,14 @@ struct CaptureEditorTests {
       mouse(.leftMouseUp, 910, 124)
     }
     func output() -> NSBitmapImageRep {
-      click(894)
+      click(.copy)
       guard case .finish(let image, .copy) = result else { fatalError("copy") }
       return image.representations[0] as! NSBitmapImageRep
     }
     func sample(_ image: NSBitmapImageRep, _ x: Int, _ y: Int) -> NSColor {
       image.colorAt(x: (x - 100) * scale, y: (460 - y) * scale)!.usingColorSpace(.sRGB)!
     }
-    func stroke(_ button: Int) {
+    func stroke(_ button: CaptureEditor.Action) {
       click(button)
       mouse(.leftMouseDown, 150, 200)
       mouse(.leftMouseDragged, 275, 275)
@@ -1563,23 +1618,23 @@ struct CaptureEditorTests {
           charactersIgnoringModifiers: value, isARepeat: false, keyCode: code)!)
     }
     select()
-    stroke(500)
+    stroke(.shape)
     let rectangle = output()
     precondition(sample(rectangle, 150, 275).greenComponent < 0.65)
     precondition(sample(rectangle, 275, 275).redComponent < 0.1)
     select()
-    stroke(564)
+    stroke(.pen)
     precondition(sample(output(), 275, 275).redComponent > 0.8)
-    click(692)
+    click(.eraser)
     mouse(.leftMouseDown, 275, 275)
     mouse(.leftMouseUp, 275, 275)
     precondition(sample(output(), 275, 275).redComponent < 0.1)
     select()
-    stroke(596)
+    stroke(.marker)
     let highlight = sample(output(), 275, 275)
     precondition(highlight.redComponent > 0.2 && highlight.redComponent < 0.8)
     select()
-    stroke(628)
+    stroke(.mosaic)
     let mosaic = output()
     precondition(
       (194...207).contains { x in
@@ -1587,7 +1642,7 @@ struct CaptureEditorTests {
         return c > 0.01 && c < 0.99
       }, "Mosaic should mix the black and white boundary")
     select()
-    click(660)
+    click(.text)
     mouse(.leftMouseDown, 260, 275)
     guard let input = canvas.subviews.first as? NSTextView else { fatalError("text input") }
     let editor = input
@@ -1625,7 +1680,7 @@ struct CaptureEditorTests {
         (248...263).contains { y in sample(multiline, x, y).redComponent > 0.6 }
       })
     select()
-    click(660)
+    click(.text)
     mouse(.leftMouseDown, 260, 275)
     let single = canvas.subviews.first as! NSTextView
     single.insertText("ABC中文", replacementRange: NSRange(location: NSNotFound, length: 0))
@@ -1648,7 +1703,7 @@ struct CaptureEditorTests {
     let deleted = output()
     precondition((260...300).allSatisfy { x in sample(deleted, x, 274).redComponent < 0.1 })
     select()
-    click(660)
+    click(.text)
     mouse(.leftMouseDown, 420, 275)
     let ime = canvas.subviews.first as! NSTextView
     let current = NSRange(location: NSNotFound, length: 0)
@@ -1690,9 +1745,9 @@ struct CaptureEditorTests {
     inputKey(53, "\u{1b}")
     print("PASS · marked text, centered resize, candidate replacement and continued editing")
     select()
-    click(830)
+    click(.pin)
     guard case .finish(_, .pin) = result else { fatalError("pin") }
-    click(798)
+    click(.cancel)
     guard case .cancel = result else { fatalError("cancel") }
     select()
     key(36, "\r", .command)
@@ -1740,7 +1795,7 @@ struct CaptureEditorTests {
     precondition(replay === snapped)
     key(47, ".")
     select()
-    click(532)
+    click(.arrow)
     key(48, "\t")
     mouse(.leftMouseDown, 150, 200)
     mouse(.leftMouseUp, 150, 200)
@@ -1748,15 +1803,17 @@ struct CaptureEditorTests {
     mouse(.leftMouseUp, 400, 350)
     precondition(sample(output(), 275, 275).redComponent > 0.7)
     if CommandLine.arguments.contains("--preview") {
-      let strip = NSImage(size: NSSize(width: 550, height: 7 * 82))
+      let actions: [CaptureEditor.Action] = [.shape, .arrow, .pen, .marker, .mosaic, .text, .eraser]
+      let row = CGRect(x: canvas.button(.tools).minX - 4, y: 40, width: 580, height: 82)
+      let strip = NSImage(size: NSSize(width: row.width, height: CGFloat(actions.count) * row.height))
       strip.lockFocus()
-      for i in 0..<7 {
+      for (i, action) in actions.enumerated() {
         select()
-        click(500 + 32 * i)
-        let rect = CGRect(x: 462, y: 40, width: 550, height: 82)
-        let rep = canvas.bitmapImageRepForCachingDisplay(in: rect)!
-        canvas.cacheDisplay(in: rect, to: rep)
-        rep.draw(in: CGRect(x: 0, y: (6 - i) * 82, width: 550, height: 82))
+        click(action)
+        let rep = canvas.bitmapImageRepForCachingDisplay(in: row)!
+        canvas.cacheDisplay(in: row, to: rep)
+        let y = CGFloat(actions.count - 1 - i) * row.height
+        rep.draw(in: CGRect(origin: CGPoint(x: 0, y: y), size: row.size))
       }
       strip.unlockFocus()
       let data = NSBitmapImageRep(data: strip.tiffRepresentation!)!.representation(
@@ -1764,34 +1821,35 @@ struct CaptureEditorTests {
       try! data.write(to: URL(fileURLWithPath: ".build/Toolbars.png"))
     }
     select()
-    click(500)
-    func option(_ x: Int) {
+    click(.shape)
+    func option(_ offset: Int) {
+      let x = Int(canvas.button(.shape).minX) + offset
       mouse(.leftMouseDown, x, 63)
       mouse(.leftMouseUp, x, 63)
     }
-    option(532)  // fill
-    option(601)  // ellipse
+    option(48)  // fill
+    option(117)  // ellipse
     mouse(.leftMouseDown, 150, 200)
     mouse(.leftMouseUp, 400, 350)
     let solid = output()
     precondition(sample(solid, 275, 275).redComponent > 0.8)
     precondition(sample(solid, 155, 201).greenComponent > 0.9)
-    click(692)
+    click(.eraser)
     mouse(.leftMouseDown, 260, 245)
     mouse(.leftMouseUp, 290, 315)
     let partlyErased = output()
     precondition(sample(partlyErased, 275, 275).redComponent < 0.1)
     precondition(sample(partlyErased, 315, 275).redComponent > 0.8)
-    click(729)
+    click(.undo)
     precondition(sample(output(), 275, 275).redComponent > 0.8)
-    click(760)
+    click(.redo)
     precondition(sample(output(), 275, 275).redComponent < 0.1)
     // A rotated eraser restores the original pixels inside the rotated mask only.
     select()
-    click(500)
+    click(.shape)
     mouse(.leftMouseDown, 150, 200)
     mouse(.leftMouseUp, 400, 350)
-    click(692)
+    click(.eraser)
     mouse(.leftMouseDown, 260, 245)
     mouse(.leftMouseUp, 290, 315)
     mouse(.leftMouseDown, 275, 331)
@@ -1808,18 +1866,18 @@ struct CaptureEditorTests {
     guard case .finish(let full, .copy) = result else { fatalError("full display") }
     precondition(full.size == bounds.size)
     select()
-    click(628)
-    option(645)
+    click(.mosaic)
+    option(161)
     precondition(canvas.options.mosaicSize == 24)
-    option(568)
+    option(84)
     precondition(canvas.options.smooth && canvas.options.blurSize == 6)
-    option(592)
+    option(108)
     precondition(canvas.options.blurSize == 3)
-    option(620)
+    option(136)
     let blurStrength = canvas.options.blurSize
-    option(568)
+    option(84)
     precondition(!canvas.options.smooth && canvas.options.mosaicSize == 24)
-    option(568)
+    option(84)
     precondition(canvas.options.blurSize == blurStrength)
     mouse(.leftMouseDown, 150, 225)
     mouse(.leftMouseUp, 290, 330)
@@ -1836,21 +1894,21 @@ struct CaptureEditorTests {
       var options = canvas.options
       options.style = style
       canvas.apply(options)
-      stroke(532)
+      stroke(.arrow)
       let data = output().representation(using: .png, properties: [:])!
       precondition(rendered.insert(data).inserted, "Duplicate arrow drawing")
     }
     select()
-    click(532)
-    option(606)
+    click(.arrow)
+    option(122)
     precondition(canvas.options.style == .line)
     key(48, "\t")
     precondition(canvas.options.style == canvas.options.lastArrow)
     select()
-    click(660)
-    if !canvas.options.bold { option(490) }
-    option(520)
-    option(555)
+    click(.text)
+    if !canvas.options.bold { option(15) }
+    option(45)
+    option(80)
     precondition(canvas.options.bold && canvas.options.italic && canvas.options.outlined)
     print(
       "PASS · rotated eraser, full display, keyboard adjustment, independent blur and mosaic, four line styles, text options"

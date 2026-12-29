@@ -17,7 +17,7 @@ iconutil -c icns "$work/Islet.iconset" -o "$candidate/Contents/Resources/Islet.i
 swiftc -swift-version 5 -target "$(uname -m)-apple-macos15" -O Island/*.swift -o "$candidate/Contents/MacOS/DropIsland"
 cp Build/island-run "$candidate/Contents/Resources/island-run"
 cp Build/island-ai-hook "$candidate/Contents/Resources/island-ai-hook"
-cp install-latest.sh "$candidate/Contents/Resources/install-latest.sh"
+/usr/bin/install -m 755 install-latest.sh Build/update.command "$candidate/Contents/Resources/"
 cp Build/Info.plist "$candidate/Contents/Info.plist"
 island_sign "$candidate" "$identity"
 # Check both baselines before replacing even the workspace build.

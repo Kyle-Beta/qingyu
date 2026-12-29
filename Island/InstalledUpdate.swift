@@ -18,6 +18,60 @@ enum InstalledUpdate {
   private static let executables = [
     "Contents/MacOS/DropIsland", "Contents/Resources/island-run", "Contents/Resources/island-ai-hook",
   ]
+  private static let installer = "Contents/Resources/install-latest.sh"
+  private static let command = "Contents/Resources/update.command"
+  static let terminal = URL(fileURLWithPath: "/System/Applications/Utilities/Terminal.app", isDirectory: true)
+
+  // Share the same nonblocking lock as update.command. A cancelled update
+  // cannot leave a stale marker behind or require a writable app bundle.
+  static func installerLock(in target: URL) throws -> FileHandle? {
+    let script = target.appendingPathComponent(installer)
+    let fd = open(script.path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW_ANY | O_CLOEXEC)
+    guard fd >= 0 else { throw Failure("内置安装脚本不可用。") }
+    let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+    if flock(fd, LOCK_EX | LOCK_NB) == 0 { return handle }
+    if errno == EWOULDBLOCK { return nil }
+    throw Failure("无法确认安装脚本是否正在运行。")
+  }
+
+  static func terminalUpdateRunning(in target: URL) -> Bool {
+    do {
+      guard let lock = try installerLock(in: target) else { return true }
+      try lock.close()
+    } catch { return false }
+    return false
+  }
+
+  static func terminalCommand(current: URL) async throws -> URL {
+    #if arch(arm64)
+    let target = try targetURL(current)
+    return try verifiedCommand(in: target)
+    #else
+    throw Failure("终端更新目前仅支持 Apple 芯片。")
+    #endif
+  }
+
+  static func verifiedCommand(in target: URL) throws -> URL {
+    _ = try signedCode(target)
+    guard let lock = try installerLock(in: target) else { throw Failure("已有更新正在进行。") }
+    defer { try? lock.close() }
+    // Older native installers extracted resources as 0600. Only restore the
+    // owner's execute bit on the two sealed regular files after verification.
+    for name in [installer, command] {
+      let file = target.appendingPathComponent(name)
+      let fd = open(file.path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW_ANY | O_CLOEXEC)
+      guard fd >= 0 else { throw Failure("找不到内置更新脚本，请重新安装。") }
+      defer { close(fd) }
+      var info = stat()
+      guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_nlink == 1
+      else { throw Failure("更新脚本不是独立的普通文件。") }
+      if access(file.path, X_OK) != 0 {
+        guard info.st_uid == getuid(), fchmod(fd, (info.st_mode & 0o777) | S_IXUSR) == 0,
+              access(file.path, X_OK) == 0 else { throw Failure("无法执行更新脚本，请使用手动安装。") }
+      }
+    }
+    return target.appendingPathComponent(command)
+  }
 
   // A short, local label for builds that share a bundle version. It is never
   // sent to GitHub or used for validating an update or choosing its target.
@@ -70,7 +124,7 @@ enum InstalledUpdate {
       // internal entry only dispatches this prepared transaction to the same
       // native helper, preserving both Gatekeeper checks and restart rollback.
       try InstalledUpdate.verify(target: target, candidate: candidate, version: version)
-      let script = target.appendingPathComponent("Contents/Resources/install-latest.sh")
+      let script = target.appendingPathComponent(InstalledUpdate.installer)
       let resources = try script.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
       guard resources.isRegularFile == true, resources.isSymbolicLink == false,
         script.resolvingSymlinksInPath().path == script.path
@@ -246,7 +300,11 @@ enum InstalledUpdate {
                                       expected: listing) { _ in }
     let candidate = stage.appendingPathComponent(bundleName)
     try FileManager.default.moveItem(at: extraction.appendingPathComponent(bundleName), to: candidate)
-    for name in executables {
+    // Releases predating the terminal entry did not include both resources.
+    let scripts = [installer, command].filter { name in
+      listing.contains { $0.path == bundleName + "/" + name }
+    }
+    for name in executables + scripts {
       let file = candidate.appendingPathComponent(name)
       guard chmod(file.path, 0o755) == 0 else { throw Failure("更新包缺少可执行文件。") }
     }

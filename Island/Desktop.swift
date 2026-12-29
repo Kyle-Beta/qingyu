@@ -442,9 +442,6 @@ final class Desktop: NSObject, NSApplicationDelegate {
         self.split.show(localWindow: self.preferences.visibleWindow)
         return
       }
-      if action == .capture || action == .pin || (action == .recording && self.model.screenRecorder.phase == .idle) {
-        self.preferences.hideForCapture()
-      }
       self.runStatusAction(action)
     }
     model.openAppearance = { [weak self] in
@@ -467,6 +464,10 @@ final class Desktop: NSObject, NSApplicationDelegate {
     model.installUpdate = { [weak self] version, url in
       guard let self else { return .init("当前不能自动更新。") }
       return await self.downloadAndInstall(version: version, url: url)
+    }
+    model.openTerminalUpdate = { [weak self] in
+      guard let self else { return "当前不能启动终端更新。" }
+      return await self.openTerminalUpdate()
     }
     model.failureReady = { [weak self] in
       guard let self else { return }
@@ -502,13 +503,6 @@ final class Desktop: NSObject, NSApplicationDelegate {
       guard let self, !self.panel.isVisible else { return }
       self.refreshBadge()
     }
-    model.pomodoro.changed = { [weak self] in
-      guard let self else { return }
-      if self.model.pomodoro.state == .finished {
-        self.model.live.recordCompletion(self.model.pomodoro.label + "结束", timerFinished: true)
-      }
-      self.refreshBadge()
-    }
     let soundEnabled = { UserDefaults.standard.object(forKey: "reminderSound") as? Bool ?? true }
     model.live.acceptEvent = { [weak model] ai in
       guard let model else { return false }
@@ -520,12 +514,6 @@ final class Desktop: NSObject, NSApplicationDelegate {
       if id.hasPrefix("job.") { return model.profile.taskSound }
       if id.hasPrefix("codex") || id.hasPrefix("claude") { return model.profile.aiSound }
       return model.profile.fileSound
-    }
-    model.pomodoro.playBeep = { [weak model] in
-      guard let model, !model.quiet, model.profile.timerSound, soundEnabled() else { return }
-      guard let tone = NSSound(named: "Tink") else { NSSound.beep(); return }
-      tone.stop()
-      tone.play()
     }
     model.live.playReminder = {
       guard soundEnabled() else { return }
@@ -564,7 +552,6 @@ final class Desktop: NSObject, NSApplicationDelegate {
     model.$profile.combineLatest(model.$quietApps, model.$fixedScreen).dropFirst()
       .receive(on: RunLoop.main).sink { [weak self] _ in self?.refreshBadge() }.store(in: &subscriptions)
     #if !INTEGRATION
-    model.organizer.resume()
     if UserDefaults.standard.bool(forKey: "webAlertsEnabled") { model.live.webAlerts.start() }
     model.$minimalCapsule.dropFirst().sink { enabled in
       UserDefaults.standard.set(!enabled, forKey: "alwaysShowShelf")
@@ -721,30 +708,9 @@ final class Desktop: NSObject, NSApplicationDelegate {
       }
       return event
     }
-    // Keep the complete sequence, including a quick release during a drag lookup.
-    monitor = NSEvent.addGlobalMonitorForEvents(matching: [
-      .leftMouseDown, .rightMouseDown, .leftMouseDragged, .leftMouseUp, .flagsChanged
-    ]) {
-      [weak self] event in
-      guard let self else { return }
-      if event.type != .leftMouseDown && event.type != .rightMouseDown {
-        self.split.trackDrag(event)
-        return
-      }
-      let click = SplitController.location(of: event)
-      guard !self.clips.containsClick(at: click) else { return }
-      if self.menuAnchor?.contains(click) == true ||
-          (self.panel.isVisible && self.panel.frame.contains(click)) { return }
-      self.clips.dismiss()
-      if event.type == .leftMouseDown {
-        self.split.beginDrag(event)
-        self.beginTracking()
-      }
-      guard !self.model.pinned, !self.model.isChoosing, !self.model.translating,
-        !self.temporary, self.panel.isVisible
-      else { return }
-      self.dismissPopup()
-    }
+    model.$profile.map(\.edgeSnap).removeDuplicates().sink { [weak self] enabled in
+      self?.updateMouseMonitor(edgeSnap: enabled)
+    }.store(in: &subscriptions)
     setInteractionRate(fast: false)
     #if !INTEGRATION
     if !UserDefaults.standard.bool(forKey: "didShowIsletGuide") && model.empty && !panel.isVisible {
@@ -758,6 +724,39 @@ final class Desktop: NSObject, NSApplicationDelegate {
     model.capture.pictures.restoreSession()
     InstalledUpdate.acknowledgeLaunch(CommandLine.arguments, current: Bundle.main.bundleURL)
     #endif
+  }
+
+  private func updateMouseMonitor(edgeSnap: Bool) {
+    if let monitor { NSEvent.removeMonitor(monitor) }
+    // Outside clicks and shelf drops still need mouse-down. Extra events
+    // are only needed for window snapping, including quick drag releases.
+    var events: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown]
+    if edgeSnap {
+      events.formUnion([.leftMouseDragged, .leftMouseUp, .flagsChanged])
+    } else {
+      split.cancelDrag()
+    }
+    monitor = NSEvent.addGlobalMonitorForEvents(matching: events) {
+      [weak self] event in
+      guard let self else { return }
+      if event.type != .leftMouseDown && event.type != .rightMouseDown {
+        self.split.trackDrag(event)
+        return
+      }
+      let click = SplitController.location(of: event)
+      guard !self.clips.containsClick(at: click) else { return }
+      if self.menuAnchor?.contains(click) == true ||
+          (self.panel.isVisible && self.panel.frame.contains(click)) { return }
+      self.clips.dismiss()
+      if event.type == .leftMouseDown {
+        if edgeSnap { self.split.beginDrag(event) }
+        self.beginTracking()
+      }
+      guard !self.model.pinned, !self.model.isChoosing, !self.model.translating,
+        !self.temporary, self.panel.isVisible
+      else { return }
+      self.dismissPopup()
+    }
   }
 
   private var fastInteraction = false
@@ -936,7 +935,7 @@ final class Desktop: NSObject, NSApplicationDelegate {
       menuAnchor = nil
     }
     if forDrop { model.showingLive = false }
-    else if !panel.isVisible && model.badgeShowsLive && (!recentShelf || model.showsClock) && !model.capture.selecting {
+    else if !panel.isVisible && model.badgeShowsLive && !recentShelf && !model.capture.selecting {
       model.showingLive = true
     }
     if !peek { clips.dismiss() }
@@ -1199,13 +1198,30 @@ final class Desktop: NSObject, NSApplicationDelegate {
   }
   private var updateBlocker: String? {
     if model.busy || model.renaming || model.sharing || model.isChoosing || model.translating
-      || model.screenRecorder.phase != .idle || model.capture.selecting || model.organizer.working || model.live.active || model.pomodoro.active {
-      return "Islet正忙，请结束当前操作或计时后再更新。"
+      || model.screenRecorder.phase != .idle || model.capture.selecting || model.organizer.working || model.live.active {
+      return "轻屿正忙，请结束当前操作后再更新。"
     }
     if !model.restoreShelf && model.hasShelfContent {
       return "暂存恢复已关闭。请先保存草稿和暂存项目，或开启暂存恢复。"
     }
     return nil
+  }
+
+  private func openTerminalUpdate() async -> String {
+    if let issue = updateBlocker { return issue }
+    guard !checkingInstall else { return "已有更新正在进行。" }
+    checkingInstall = true
+    defer { checkingInstall = false }
+    do {
+      let command = try await InstalledUpdate.terminalCommand(current: Bundle.main.bundleURL)
+      if let issue = updateBlocker { return issue }
+      // Pass a signed local document to Terminal without composing shell text.
+      _ = try await NSWorkspace.shared.open([command], withApplicationAt: InstalledUpdate.terminal,
+                                             configuration: .init())
+      return "已请求在终端更新，请在终端窗口查看进度和结果。"
+    } catch {
+      return "无法启动终端更新：\(error.localizedDescription)"
+    }
   }
 
   private func downloadAndInstall(version: String, url: URL) async -> InstalledUpdate.Outcome {
@@ -1214,6 +1230,10 @@ final class Desktop: NSObject, NSApplicationDelegate {
     checkingInstall = true
     defer { checkingInstall = false }
     do {
+      guard let lock = try InstalledUpdate.installerLock(in: Bundle.main.bundleURL) else {
+        return .init("终端更新正在进行，请在终端查看进度。")
+      }
+      defer { try? lock.close() }
       let staged = try await InstalledUpdate.prepare(version: version, releaseURL: url,
                                                       current: Bundle.main.bundleURL)
       // A signed, verified package is not necessarily approved by Gatekeeper.
@@ -1241,7 +1261,10 @@ final class Desktop: NSObject, NSApplicationDelegate {
   }
 
   func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-    if let update = pendingUpdate {
+    // Work can start while Terminal downloads the ZIP. Recheck at the
+    // actual quit request and cancel on a failed backup just like native updates.
+    if pendingUpdate != nil || InstalledUpdate.terminalUpdateRunning(in: Bundle.main.bundleURL) {
+      let update = pendingUpdate
       pendingUpdate = nil
       if let issue = updateBlocker {
         updateFailure = issue
@@ -1252,13 +1275,17 @@ final class Desktop: NSObject, NSApplicationDelegate {
         updateFailure = "暂存未能保存，已取消更新。原版本仍在运行。"
       } else {
         do {
-          try update.startHelper()
+          try update?.startHelper()
           return .terminateNow
         } catch {
           updateFailure = "无法启动更新程序，原版本仍在运行。"
         }
       }
-      update.discard()
+      update?.discard()
+      if update == nil {
+        show()
+        model.error = updateFailure ?? "终端更新已取消。"
+      }
       return .terminateCancel
     }
     if model.screenRecorder.phase == .configuring { model.screenRecorder.cancelConfiguration() }
@@ -1309,6 +1336,10 @@ final class Desktop: NSObject, NSApplicationDelegate {
   func applicationWillTerminate(_ notification: Notification) {
     // Closing a pin editor publishes its final state. It must not reinstall shortcuts.
     subscriptions.removeAll()
+    if let monitor { NSEvent.removeMonitor(monitor) }
+    if let localInput { NSEvent.removeMonitor(localInput) }
+    monitor = nil
+    localInput = nil
     split.stop()
     menuIcon.stop()
     screenEvents.stop()

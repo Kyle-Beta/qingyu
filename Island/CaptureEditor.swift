@@ -119,13 +119,13 @@ final class CaptureEditor: NSObject {
   enum Destination { case copy, save, quickSave, pin, shelf }
   enum Action: Int, CaseIterable {
     case shape, arrow, pen, marker, mosaic, text, eraser, undo, redo, cancel, pin, save, copy,
-      tools, ocr, translate, scroll
+      tools, ocr, translate, scroll, shelf
     var title: String {
       [
         "形状（矩形 / 椭圆）", "箭头 / 直线 (Tab) · 单击绘制折线", "画笔", "荧光笔", "马赛克", "文字", "橡皮擦",
-        "撤销", "重做", "取消 (Esc)", "置顶贴图 (⌘T)", "另存为 (⌘S) · 快速保存 (⇧⌘S)", "复制 (⌘C) · 上岛识别 (⌘↩)",
+        "撤销", "重做", "取消 (Esc)", "置顶贴图 (⌘T)", "另存为 (⌘S) · 快速保存 (⇧⌘S)", "复制 (⌘C)",
         "截图工具 · 识别文字、翻译、截长屏", "识别文字 (⇧⌘O) · 仅在本机识别",
-        "AI 翻译 · 识别的文字将发送给 AI 服务", "截长屏 (L) · ⌥ 点击保留原框",
+        "AI 翻译 · 识别的文字将发送给 AI 服务", "截长屏 (L) · ⌥ 点击保留原框", "上岛并识别文字 (⌘↩)",
       ][rawValue]
     }
     var symbol: String {
@@ -135,7 +135,7 @@ final class CaptureEditor: NSObject {
         "arrowshape.turn.up.right.fill",
         "xmark", "pin.fill", "square.and.arrow.down", "doc.on.doc", "text.viewfinder",
         "text.viewfinder", "character.bubble",
-        "rectangle.expand.vertical",
+        "rectangle.expand.vertical", "tray.and.arrow.down",
       ][rawValue]
     }
   }
@@ -1218,7 +1218,7 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
   private var buttons: [Action] {
     editingPin
       ? [.tools, .shape, .arrow, .pen, .marker, .mosaic, .text, .eraser, .undo, .redo, .save, .copy, .pin]
-      : [.tools, .shape, .arrow, .pen, .marker, .mosaic, .text, .eraser, .undo, .redo, .cancel, .pin, .save, .copy]
+      : [.tools, .shape, .arrow, .pen, .marker, .mosaic, .text, .eraser, .undo, .redo, .cancel, .shelf, .pin, .save, .copy]
   }
   private let tools: [Action] = [.ocr, .translate, .scroll]
   private(set) var toolsOpen = false {
@@ -1616,10 +1616,15 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
     guard replayImage == nil, !region.isEmpty else { return nil }
     return handles.firstIndex { hypot($0.x - p.x, $0.y - p.y) <= 8 }
   }
+  private var buttonWidth: CGFloat {
+    // Reserve the tools disclosure and both group separators on narrow screens.
+    let available = bounds.width - toolsWidth - 10
+    return min(32, max(1, floor(available / CGFloat(buttons.count - 1))))
+  }
   private var bar: CGRect {
     guard !region.isEmpty else { return .zero }
     if let drag { guard case .slider = drag else { return .zero } }
-    let width = CGFloat((buttons.count - 1) * 32 + 10) + toolsWidth
+    let width = CGFloat(buttons.count - 1) * buttonWidth + 10 + toolsWidth
     let y: CGFloat
     if region.minY >= 45 {
       y = region.minY - 40
@@ -1651,9 +1656,10 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
       return CGRect(x: x, y: frame.minY, width: side, height: frame.height)
     }
     guard let i = buttons.firstIndex(of: action) else { return .zero }
+    let offset = CGFloat(i - 1) * buttonWidth + CGFloat((i >= 8 ? 5 : 0) + (i >= 10 ? 5 : 0))
     return CGRect(
-      x: bar.minX + toolsWidth + CGFloat((i - 1) * 32 + (i >= 8 ? 5 : 0) + (i >= 10 ? 5 : 0)),
-      y: bar.minY, width: 32,
+      x: bar.minX + toolsWidth + offset,
+      y: bar.minY, width: buttonWidth,
       height: 32)
   }
   private func action(at p: CGPoint) -> Action? {
@@ -2101,6 +2107,7 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
       beginScroll(exact: modifiers.contains(.option))
       refreshTips()
     case .cancel: complete?(.cancel)
+    case .shelf: export(.shelf)
     case .pin: export(.pin)
     case .save: export(.save)
     case .copy: export(.copy)
