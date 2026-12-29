@@ -33,10 +33,40 @@ enum LargeFileCleanup {
     }
   }
 
+  /// Allocated bytes of eligible files (st_blocks × 512), not a promise of
+  /// reclaimable APFS space. Ancestor and descendant totals overlap.
+  struct Folder: Identifiable, Hashable, Sendable {
+    let parts: [String]
+    let allocatedBytes: Int64
+    let fileCount: Int
+    let partial: Bool
+    var id: String { parts.joined(separator: "/") }
+    var name: String { parts.last ?? "" }
+    func url(in root: URL) -> URL {
+      parts.reduce(root) { $0.appendingPathComponent($1) }
+    }
+  }
+
+  private struct FolderTotal {
+    var bytes: Int64 = 0
+    var files = 0
+    var partial = false
+    mutating func add(_ value: FolderTotal) {
+      let (sum, overflow) = bytes.addingReportingOverflow(value.bytes)
+      bytes = overflow ? Int64.max : sum
+      files += value.files
+      partial = partial || value.partial
+    }
+  }
+
   struct Scan: Sendable {
     let root: URL
     let rootIdentity: Identity
     let files: [File]
+    let folders: [Folder]
+    let allocatedBytes: Int64
+    let folderResultsLimited: Bool
+    let traversalPartial: Bool
     let inspected: Int
     let truncated: Bool
   }
@@ -114,21 +144,24 @@ enum LargeFileCleanup {
     guard sameDirectory(rootStat, Identity(selectedRoot)) else { throw Failure.unsafeFolder }
     let deadline = ContinuousClock.now + .seconds(15)
     var files: [File] = []
+    var folders: [Folder] = []
+    var foldersLimited = false
     var inspected = 0
     var limited = false
-    func walk(_ directory: Int32, _ parts: [String]) throws {
-      guard parts.count < 32 else { limited = true; return }
+    func walk(_ directory: Int32, _ parts: [String]) throws -> FolderTotal {
+      var total = FolderTotal()
+      guard parts.count < 32 else { limited = true; return FolderTotal(partial: true) }
       let copy = dup(directory)
-      guard copy >= 0 else { limited = true; return }
-      guard let stream = fdopendir(copy) else { close(copy); limited = true; return }
+      guard copy >= 0 else { limited = true; return FolderTotal(partial: true) }
+      guard let stream = fdopendir(copy) else { close(copy); limited = true; return FolderTotal(partial: true) }
       defer { closedir(stream) }
       while true {
         try Task.checkCancellation()
-        guard inspected < maxEntries, ContinuousClock.now < deadline else { limited = true; return }
+        guard inspected < maxEntries, ContinuousClock.now < deadline else { limited = true; total.partial = true; return total }
         errno = 0
         guard let entry = readdir(stream) else {
-          if errno != 0 { limited = true }
-          return
+          if errno != 0 { limited = true; total.partial = true }
+          return total
         }
         let name = withUnsafePointer(to: &entry.pointee.d_name) {
           $0.withMemoryRebound(to: CChar.self, capacity: Int(MAXNAMLEN) + 1) {
@@ -139,7 +172,7 @@ enum LargeFileCleanup {
         inspected += 1
         var info = stat()
         guard fstatat(directory, name, &info, AT_SYMLINK_NOFOLLOW) == 0 else {
-          limited = true; continue
+          limited = true; total.partial = true; continue
         }
         guard visible(name, info), info.st_dev == rootStat.st_dev else { continue }
         let childParts = parts + [name]
@@ -148,14 +181,34 @@ enum LargeFileCleanup {
           let childURL = childParts.reduce(canonical) { $0.appendingPathComponent($1) }
           guard ordinaryDirectory(childURL) else { continue }
           let child = openat(directory, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-          guard child >= 0 else { limited = true; continue }
+          guard child >= 0 else { limited = true; total.partial = true; continue }
           defer { close(child) }
           var childStat = stat()
           guard fstat(child, &childStat) == 0, sameDirectory(childStat, Identity(info)) else {
-            limited = true; continue
+            limited = true; total.partial = true; continue
           }
-          try walk(child, childParts)
-        } else if kind == S_IFREG, info.st_nlink == 1, info.st_size >= minimumBytes {
+          let subtree = try walk(child, childParts)
+          total.add(subtree)
+          if subtree.bytes >= minimumBytes {
+            let folder = Folder(parts: childParts, allocatedBytes: subtree.bytes,
+                                fileCount: subtree.files, partial: subtree.partial)
+            if folders.count < maxResults { folders.append(folder) }
+            else {
+              foldersLimited = true
+              if let smallest = folders.indices.min(by: {
+                folders[$0].allocatedBytes != folders[$1].allocatedBytes
+                  ? folders[$0].allocatedBytes < folders[$1].allocatedBytes
+                  : folders[$0].id > folders[$1].id
+              }), folders[smallest].allocatedBytes < folder.allocatedBytes
+                || (folders[smallest].allocatedBytes == folder.allocatedBytes && folders[smallest].id > folder.id) {
+                folders[smallest] = folder
+              }
+            }
+          }
+        } else if kind == S_IFREG, info.st_nlink == 1 {
+          let (allocated, overflow) = max(Int64(0), Int64(info.st_blocks)).multipliedReportingOverflow(by: 512)
+          total.add(FolderTotal(bytes: overflow ? Int64.max : allocated, files: 1))
+          guard info.st_size >= minimumBytes else { continue }
           let file = File(parts: childParts, identity: Identity(info))
           if files.count < maxResults { files.append(file) }
           else {
@@ -166,10 +219,14 @@ enum LargeFileCleanup {
         }
       }
     }
-    try walk(fd, [])
+    let total = try walk(fd, [])
     return Scan(root: canonical, rootIdentity: Identity(rootStat),
                 files: files.sorted { $0.size != $1.size ? $0.size > $1.size : $0.id < $1.id },
-                inspected: inspected, truncated: limited)
+                folders: folders.sorted {
+                  $0.allocatedBytes != $1.allocatedBytes ? $0.allocatedBytes > $1.allocatedBytes : $0.id < $1.id
+                },
+                allocatedBytes: total.bytes, folderResultsLimited: foldersLimited,
+                traversalPartial: total.partial, inspected: inspected, truncated: limited)
   }
 
   /// Reopen root and each parent without following links, then compare the

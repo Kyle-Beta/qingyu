@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 @main
@@ -26,12 +27,39 @@ struct LargeFileCleanupTests {
     try write(external.appendingPathComponent("outside"), 900)
     try fm.createSymbolicLink(at: root.appendingPathComponent("linkFolder"), withDestinationURL: external)
     try fm.createSymbolicLink(at: root.appendingPathComponent("linkFile"), withDestinationURL: external.appendingPathComponent("outside"))
+    // The folder list includes the sum of individually-small files, including
+    // nested files, using filesystem-allocated bytes rather than logical size.
+    let grouped = root.appendingPathComponent("grouped")
+    let child = grouped.appendingPathComponent("child")
+    try fm.createDirectory(at: child, withIntermediateDirectories: true)
+    for i in 0..<16 { try write(child.appendingPathComponent("small-\(i)"), 40) }
+    try write(grouped.appendingPathComponent("peer"), 20)
+    func allocated(_ url: URL) -> Int64 {
+      var info = stat()
+      precondition(lstat(url.path, &info) == 0)
+      return Int64(info.st_blocks) * 512
+    }
+    let childTotal = (0..<16).reduce(Int64(0)) { $0 + allocated(child.appendingPathComponent("small-\($1)")) }
+    let groupTotal = childTotal + allocated(grouped.appendingPathComponent("peer"))
+    precondition(groupTotal > 0)
+    let aboveIndividualSize = try LargeFileCleanup.scan(root, minimumBytes: 100, home: base)
+    precondition(aboveIndividualSize.folders.first?.id == "grouped")
+    precondition(aboveIndividualSize.folders.first?.allocatedBytes == groupTotal)
+    precondition(aboveIndividualSize.folders.first?.fileCount == 17)
+    precondition(aboveIndividualSize.folders.first(where: { $0.id == "grouped/child" })?.allocatedBytes == childTotal)
+    precondition(aboveIndividualSize.allocatedBytes == groupTotal + allocated(root.appendingPathComponent("a.bin")) + allocated(root.appendingPathComponent("nested/b.bin")) + allocated(root.appendingPathComponent("small.bin")))
+    precondition(!aboveIndividualSize.traversalPartial)
+    let folderBounded = try LargeFileCleanup.scan(root, minimumBytes: 100, maxResults: 1, home: base)
+    precondition(folderBounded.folders.map(\.id) == ["grouped"] && folderBounded.folderResultsLimited)
+    precondition(!folderBounded.traversalPartial)
+    let threshold = try LargeFileCleanup.scan(root, minimumBytes: groupTotal, home: base)
+    precondition(threshold.folders.map(\.id) == ["grouped"] && threshold.files.isEmpty)
     let scan = try LargeFileCleanup.scan(root, minimumBytes: 100, home: base)
     precondition(scan.files.map(\.id) == ["nested/b.bin", "a.bin"], "ordinary files only, sorted")
     let bounded = try LargeFileCleanup.scan(root, minimumBytes: 100, maxResults: 1, home: base)
     precondition(bounded.files.map(\.id) == ["nested/b.bin"] && bounded.truncated)
     let limited = try LargeFileCleanup.scan(root, minimumBytes: 100, maxEntries: 1, home: base)
-    precondition(limited.inspected <= 1 && limited.truncated)
+    precondition(limited.inspected <= 1 && limited.truncated && limited.traversalPartial)
     var moved: [String] = []
     // No real Trash call here: the injected operation records only synthetic fixture paths.
     let selected = LargeFileCleanup.moveToTrash(scan, selected: ["a.bin"], home: base) { moved.append($0.path) }
@@ -51,6 +79,23 @@ struct LargeFileCleanupTests {
       _ = try LargeFileCleanup.scan(root.appendingPathComponent("Library"), minimumBytes: 100, home: base)
       fatalError("protected root")
     } catch {}
-    print("PASS · large file cleanup scans bounded local directory and revalidates explicit Trash selection")
+    // Sparse logical size must not inflate allocated folder size, and hard
+    // links must not be counted multiple times or offered for cleanup.
+    let sparseRoot = base.appendingPathComponent("sparse")
+    let sparseChild = sparseRoot.appendingPathComponent("data")
+    try fm.createDirectory(at: sparseChild, withIntermediateDirectories: true)
+    let sparseFile = sparseChild.appendingPathComponent("sparse.bin")
+    precondition(fm.createFile(atPath: sparseFile.path, contents: Data()))
+    let handle = try FileHandle(forWritingTo: sparseFile)
+    try handle.truncate(atOffset: 100_000_000)
+    try handle.close()
+    let linkedFile = sparseChild.appendingPathComponent("one")
+    try write(linkedFile, 10_000)
+    try fm.linkItem(at: linkedFile, to: sparseChild.appendingPathComponent("two"))
+    let sparseScan = try LargeFileCleanup.scan(sparseRoot, minimumBytes: 1, home: base)
+    precondition(sparseScan.allocatedBytes == allocated(sparseFile))
+    precondition(sparseScan.files.map(\.id) == ["data/sparse.bin"])
+    precondition(sparseScan.folders.isEmpty || sparseScan.folders[0].fileCount == 1)
+    print("PASS · folder aggregation, allocated bytes, nested/small files, safe bounds and explicit file-only Trash selection")
   }
 }

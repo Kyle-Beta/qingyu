@@ -1,8 +1,15 @@
 import SwiftUI
 
 struct LargeFileCleanupSettings: View {
+  private enum ResultKind: String, CaseIterable, Identifiable {
+    case folders = "大文件夹"
+    case files = "大文件"
+    var id: Self { self }
+  }
+  @State private var resultKind: ResultKind = .folders
   @State private var minimumMB: Int64 = 100
   @State private var folder: URL?
+  @State private var previousFolders: [URL] = []
   @State private var scan: LargeFileCleanup.Scan?
   @State private var selected: Set<String> = []
   @State private var worker: Task<LargeFileCleanup.Scan, Error>?
@@ -43,7 +50,7 @@ struct LargeFileCleanupSettings: View {
       }
       VStack(spacing: 10) {
         HStack {
-          Label("大文件分析", systemImage: "doc.text.magnifyingglass").font(.headline)
+          Label("磁盘空间分析", systemImage: "doc.text.magnifyingglass").font(.headline)
           Spacer()
           Text("仅扫描本地文件夹").font(.caption).foregroundStyle(.secondary)
         }
@@ -53,6 +60,22 @@ struct LargeFileCleanupSettings: View {
             .foregroundStyle(folder == nil ? .secondary : .primary)
             .lineLimit(1).truncationMode(.middle).help(folder?.path ?? "请选择要分析的文件夹")
           Spacer(minLength: 0)
+          if !previousFolders.isEmpty {
+            Button {
+              if let previous = previousFolders.popLast() {
+                folder = previous
+                start(previous)
+              }
+            } label: { Image(systemName: "chevron.left") }
+              .buttonStyle(.borderless).help("返回上一级分析").accessibilityLabel("返回上一级分析")
+          }
+          if folder != .homeDirectory {
+            Button("个人主目录") {
+              previousFolders.removeAll()
+              folder = .homeDirectory
+              resetResults()
+            }
+          }
           if folder == nil {
             Button("选择文件夹…", action: chooseFolder).buttonStyle(.borderedProminent)
           } else {
@@ -61,9 +84,15 @@ struct LargeFileCleanupSettings: View {
         }
         .disabled(busy || moving)
         Divider()
+        Picker("分析结果", selection: $resultKind) {
+          ForEach(ResultKind.allCases) { kind in Text(kind.rawValue).tag(kind) }
+        }
+        .labelsHidden().pickerStyle(.segmented)
+        .disabled(moving)
+        .onChange(of: resultKind) { selected.removeAll() }
         HStack {
-          Text("最小文件大小")
-          Picker("最小文件大小", selection: $minimumMB) {
+          Text("最小占用")
+          Picker("最小占用", selection: $minimumMB) {
             Text("100 MB").tag(Int64(100))
             Text("500 MB").tag(Int64(500))
             Text("1 GB").tag(Int64(1000))
@@ -85,20 +114,26 @@ struct LargeFileCleanupSettings: View {
       }
       .padding(14)
       .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 12))
-      if let scan, !scan.files.isEmpty {
+      if let scan, resultKind == .folders, !scan.folders.isEmpty {
+        folderResults(scan)
+      } else if let scan, resultKind == .files, !scan.files.isEmpty {
         results(scan)
       } else {
         VStack(spacing: 8) {
           if busy {
             ProgressView().controlSize(.small)
-            Text("正在查找大文件…").font(.headline)
+            Text("正在分析文件大小和文件夹占用…").font(.headline)
           } else {
             Image(systemName: scan == nil ? "magnifyingglass.circle" : "checkmark.circle")
               .font(.system(size: 30)).foregroundStyle(.secondary)
-            Text(message.isEmpty ? (folder == nil ? "选择文件夹，查找大文件" : "点击「开始分析」查看大文件") : message)
+            Text(scan != nil ? "没有找到符合条件的\(resultKind.rawValue)" : (message.isEmpty ? (folder == nil ? "选择文件夹，分析磁盘空间" : "点击「开始分析」查看结果") : message))
               .font(.headline)
+            if scan != nil {
+              Text(message + ((scan?.traversalPartial == true) ? " 部分目录未完成扫描。" : ""))
+                .font(.caption).foregroundStyle(.secondary)
+            }
           }
-          Text("跳过隐藏文件、系统目录、应用包和符号链接。\n只有勾选并确认后，文件才会移到废纸篓。")
+          Text("跳过隐藏文件、受保护目录、应用包、硬链接和符号链接。\n文件夹分析只读；大文件须勾选确认后才能移到废纸篓。")
             .font(.callout).foregroundStyle(.secondary)
         }
         .multilineTextAlignment(.center)
@@ -119,6 +154,57 @@ struct LargeFileCleanupSettings: View {
       Text("将所选 \(selected.count) 个文件（\(size(selectedBytes))）移入废纸篓，不会永久删除。文件若在扫描后变化，将跳过。")
     }
     .onDisappear { cancel() }
+  }
+
+  @ViewBuilder
+  private func folderResults(_ scan: LargeFileCleanup.Scan) -> some View {
+    HStack {
+      VStack(alignment: .leading, spacing: 3) {
+        Text("找到 \(scan.folders.count) 个大文件夹").font(.headline)
+        Text("已检查 \(scan.inspected) 项 · 已扫描文件占用约 \(size(scan.allocatedBytes))")
+          .foregroundStyle(.secondary).font(.caption)
+        if scan.traversalPartial || scan.folderResultsLimited {
+          Text("结果不完整：受扫描时间、权限或数量限制。")
+            .foregroundStyle(.secondary).font(.caption)
+        }
+      }
+      Spacer()
+      Text("占用从大到小").font(.caption).foregroundStyle(.secondary)
+    }
+    ScrollView {
+      LazyVStack(alignment: .leading, spacing: 0) {
+        ForEach(scan.folders) { item in
+          HStack(spacing: 10) {
+            Image(systemName: "folder.fill").foregroundStyle(.tint)
+            VStack(alignment: .leading, spacing: 3) {
+              Text(item.name).lineLimit(1).truncationMode(.middle)
+              Text(item.id + " · \(item.fileCount) 个文件" + (item.partial ? " · 部分结果" : ""))
+                .font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+            }
+            .help(item.url(in: scan.root).path)
+            Spacer()
+            Text("约 " + size(item.allocatedBytes))
+              .fixedSize().monospacedDigit().foregroundStyle(.secondary)
+            Button {
+              NSWorkspace.shared.activateFileViewerSelecting([item.url(in: scan.root)])
+            } label: { Image(systemName: "folder") }
+              .buttonStyle(.borderless).help("在访达中显示").accessibilityLabel("在访达中显示")
+            Button {
+              let url = item.url(in: scan.root)
+              previousFolders.append(scan.root)
+              folder = url
+              start(url)
+            } label: { Image(systemName: "chevron.right") }
+              .buttonStyle(.borderless).help("深入分析此文件夹").accessibilityLabel("深入分析此文件夹")
+          }
+          .padding(.vertical, 7)
+          Divider()
+        }
+      }
+    }
+    .frame(maxWidth: .infinity, maxHeight: .infinity)
+    Text("按已扫描普通文件的分配空间估算，包含子目录及小文件。父子目录占用重叠，APFS 共享空间可能重复统计。排除隐藏、受保护目录、应用包及链接；文件夹只读，不删除。")
+      .font(.caption).foregroundStyle(.secondary)
   }
 
   @ViewBuilder
@@ -190,9 +276,10 @@ struct LargeFileCleanupSettings: View {
     panel.allowsMultipleSelection = false
     panel.resolvesAliases = false
     panel.prompt = "选择文件夹"
-    panel.message = "选择要检查的大文件目录，不会自动删除文件。"
+    panel.message = "选择要分析的本地文件夹，不会自动删除文件。"
     guard panel.runModal() == .OK, let url = panel.url else { return }
     guard url != folder else { return }
+    previousFolders.removeAll()
     folder = url
     resetResults()
   }
@@ -213,7 +300,7 @@ struct LargeFileCleanupSettings: View {
         let result = try await task.value
         guard searchID == id else { return }
         scan = result
-        message = "已检查 \(result.inspected) 项。" + (result.files.isEmpty ? " 没有找到符合条件的大文件。" : "")
+        message = "已检查 \(result.inspected) 项。"
           + (result.truncated ? " 受时间、权限或结果数量限制，仅显示部分结果。" : "")
       } catch {
         guard searchID == id else { return }
@@ -229,7 +316,7 @@ struct LargeFileCleanupSettings: View {
     busy = false
   }
   private func trashSelected() {
-    guard let scan, !selected.isEmpty, !moving else { return }
+    guard resultKind == .files, let scan, !selected.isEmpty, !moving else { return }
     let ids = selected
     moving = true
     Task { @MainActor in
