@@ -185,7 +185,112 @@ private func checkVisionDeadlines() async throws {
 }
 
 @MainActor
+private func checkSearchNavigation() async throws {
+  let desktop = Desktop(), board = NSPasteboard.withUniqueName()
+  let model = desktop.model
+  desktop.clips = ClipboardController(model: model, board: board)
+  desktop.panel = IslandPanel(contentRect: .zero, styleMask: [.borderless], backing: .buffered, defer: false)
+  desktop.panel.model = model
+  let commands = desktop.commands, history = desktop.clips.state.history
+  defer { commands.close(); board.releaseGlobally() }
+  func settled() async throws {
+    for _ in 0..<250 where commands.searching { try await Task.sleep(for: .milliseconds(20)) }
+    precondition(commands.window != nil && !commands.searching)
+  }
+  func key(_ code: UInt16, command: Bool = false) {
+    let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: command ? .command : [],
+      timestamp: 0, windowNumber: 0, context: nil, characters: "", charactersIgnoringModifiers: "",
+      isARepeat: false, keyCode: code)!
+    precondition(commands.handle(event))
+  }
+  func copy(_ text: String) {
+    board.clearContents()
+    precondition(board.setString(text, forType: .string))
+    history.poll()
+  }
+  copy("截图 甲")
+  copy("截图 乙")
+  precondition(commands.preparePanel(nil) != nil)
+  commands.query = "截图"
+  commands.scope = .commands
+  precondition(commands.rows.contains { $0.route == .capture })
+  for scope: SearchScope in [.files, .pins, .captures] {
+    commands.scope = scope
+    try await settled()
+    precondition(commands.rows.isEmpty)
+  }
+  commands.scope = .clips
+  try await settled()
+  precondition(commands.rows.count == 2 && commands.rows.allSatisfy {
+    if case .local(.clips, _) = $0.route { return true }
+    return false
+  })
+  key(125)
+  let selected = commands.rows[1]
+  key(36, command: true)
+  precondition(commands.input?.text == "截图 甲")
+  commands.query = "保存"
+  key(53)
+  precondition(commands.input != nil && commands.query.isEmpty)
+  copy("截图 丙")
+  key(53)
+  try await settled()
+  precondition(commands.scope == .clips && commands.query == "截图" && commands.index == 2)
+  precondition(commands.rows[commands.index].id == selected.id)
+  key(36, command: true)
+  copy("截图 甲") // Same card ID, different copy revision.
+  commands.load(nil) // The attachment's × button.
+  try await settled()
+  precondition(!commands.rows.isEmpty && commands.index == -1 && commands.feedback.contains("重新选择"))
+  key(36)
+  precondition(commands.window != nil && commands.input == nil)
+  commands.scope = .all
+  try await settled()
+  precondition(commands.rows.contains { $0.route == .capture })
+  commands.execute(commands.rows.first { $0.route == .useText }!)
+  key(53)
+  try await settled()
+  precondition(commands.query == "截图" && commands.rows[commands.index].route == .useText)
+  print("PASS · scoped search, Esc and attachment removal restore live revisions without retargeting Return")
+
+  let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+  defer { try? FileManager.default.removeItem(at: root) }
+  let folders = ["A", "B"].map { root.appendingPathComponent($0, isDirectory: true) }
+  for folder in folders { try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true) }
+  let urls = folders.map { $0.appendingPathComponent("截图.txt") }
+  for url in urls { try Data().write(to: url) }
+  let group = model.groupName
+  model.entries = [Entry(root.appendingPathComponent("other.txt")), Entry(urls[0])]
+  model.parked = ["工作": ShelfGroup(entries: [Entry(urls[1])])]
+  commands.scope = .files
+  try await settled()
+  precondition(commands.rows.map(\.title) == ["截图.txt", "截图.txt"])
+  precondition(commands.rows.compactMap { $0.location?.group } == [group, "工作"])
+  precondition(commands.rows.compactMap { $0.location?.folder } == folders.map(\.path))
+  commands.query = ""
+  try await settled()
+  precondition(commands.rows.count == 3)
+  commands.close()
+  model.selectFile(model.entries[1].id)
+  let zip = PaletteItem.catalog.first { $0.route == .process(.zip) }!
+  for source: CommandInput? in [nil, .files(model.activeURLs, origin: .shelf(model.activeEntries))] {
+    commands.load(source)
+    precondition(!commands.rows.contains { $0.route == .process(.duplicates) })
+    commands.execute(zip)
+    precondition(model.archiveScreen == .zip && model.groupName == group && model.entries.count == 2)
+    precondition(model.activeURLs == [urls[0]] && model.selectionIDs == [model.entries[1].id])
+    model.resetArchive()
+  }
+  commands.load(.files([urls[0]]))
+  commands.execute(zip)
+  precondition(model.archiveScreen == .zip && model.groupName != group && model.shelfURLs == [urls[0]])
+  precondition(model.parked[group]?.entries.count == 2)
+  print("PASS · search disambiguates groups and folders, reuses active rows and isolates external inputs")
+}
+
+@MainActor
 func checkSearchRegression(in screenshots: URL) async throws {
+  try await checkSearchNavigation()
   let desktop = Desktop()
   let board = NSPasteboard.withUniqueName()
   defer { board.releaseGlobally() }

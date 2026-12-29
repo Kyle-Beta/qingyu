@@ -63,6 +63,18 @@ enum ShakeTests {
     precondition(!stale.record(end, at: confirmation + 0.3, dragConfirmed: true))
     print("PASS · curved and tilted shakes, sensitivity and delayed drag confirmation")
 
+    let name = "项目资料"
+    precondition(ShakePrompt.waiting.title == "拖到这里" && ShakePrompt.waiting.detail == nil)
+    let active = ShakePrompt.targeted(group: name)
+    precondition(active.title == "松手放入" && active.detail == "「项目资料」")
+    let received = ShakePrompt.accepted(group: name, total: 3, duplicates: 0)
+    precondition(received.title == "已放入 3 项" && received.detail == active.detail)
+    let partial = ShakePrompt.accepted(group: name, total: 3, duplicates: 2)
+    precondition(partial.title == "已放入 1 项" && partial.detail == "另 2 项已在组内")
+    let duplicate = ShakePrompt.accepted(group: name, total: 3, duplicates: 3)
+    precondition(duplicate.title == "3 项已在组内" && duplicate.detail == active.detail)
+    print("PASS · shake hints, destination, accepted and duplicate counts")
+
     let bounds = CGRect(x: -1280, y: 0, width: 1280, height: 800)
     for point in [CGPoint(x: -1279, y: 2), CGPoint(x: -2, y: 790), CGPoint(x: -622, y: 510)] {
       let frame = ShakeTarget.frame(at: point, in: bounds)

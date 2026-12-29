@@ -85,15 +85,39 @@ struct LargeFileCleanupTests {
     precondition(limited.filtered(minimumBytes: Int64.max, directOnly: true).truncated)
     var moved: [String] = []
     // No real Trash call here: the injected operation records only synthetic fixture paths.
+    let both = scan.selection(["a.bin", "nested/b.bin", "absent.bin"])
+    precondition(both.ids == ["a.bin", "nested/b.bin"] && both.bytes == 380)
+    let narrowed = scan.filtered(minimumBytes: 220, directOnly: true)
+    let retained = narrowed.selection(both.ids)
+    precondition(retained.ids == ["nested/b.bin"] && retained.bytes == 220)
+    precondition(scan.selection(retained.ids).ids == retained.ids, "lowering the threshold must not reselect files")
+    let empty = scan.filtered(minimumBytes: 221, directOnly: false).selection(both.ids)
+    precondition(empty.ids.isEmpty && empty.bytes == 0)
+    let visibleOnly = LargeFileCleanup.moveToTrash(narrowed, selected: both.ids, home: base) { url in
+      precondition(url.path == root.appendingPathComponent("nested/b.bin").path)
+    }
+    precondition(visibleOnly.moved == 1 && visibleOnly.skipped.isEmpty)
+    let mixed = LargeFileCleanup.moveToTrash(scan, selected: both.ids, home: base) { url in
+      if url.lastPathComponent == "b.bin" {
+        throw NSError(domain: "Tests", code: 1, userInfo: [NSLocalizedDescriptionKey: "无法移入废纸篓"])
+      }
+    }
+    precondition(mixed.moved == 1 && mixed.failed == 1)
+    precondition(mixed.skipped[0].id == "nested/b.bin" && mixed.skipped[0].reason == "无法移入废纸篓")
+    precondition(mixed.skipped[0].revealURL?.path == root.appendingPathComponent("nested/b.bin").path)
     let selected = LargeFileCleanup.moveToTrash(scan, selected: ["a.bin"], home: base) { moved.append($0.path) }
     precondition(selected.moved == 1 && selected.failed == 0 && moved == [root.appendingPathComponent("a.bin").path])
     try write(root.appendingPathComponent("a.bin"), 170)
     let stale = LargeFileCleanup.moveToTrash(scan, selected: ["a.bin"], home: base) { _ in fatalError("changed item") }
     precondition(stale.failed == 1 && stale.moved == 0)
+    precondition(stale.skipped[0].id == "a.bin" && stale.skipped[0].revealURL == nil && !stale.skipped[0].reason.isEmpty)
     try fm.moveItem(at: root.appendingPathComponent("nested"), to: external.appendingPathComponent("nested"))
     try fm.createSymbolicLink(at: root.appendingPathComponent("nested"), withDestinationURL: external.appendingPathComponent("nested"))
     let linked = LargeFileCleanup.moveToTrash(scan, selected: ["nested/b.bin"], home: base) { _ in fatalError("symlink parent") }
     precondition(linked.failed == 1 && linked.moved == 0)
+    precondition(linked.skipped[0].id == "nested/b.bin" && linked.skipped[0].revealURL == nil)
+    precondition(linked.skipped[0].reason != stale.skipped[0].reason)
+    print("PASS · filtered file selection, visible-only Trash and per-file failure details")
     do {
       _ = try LargeFileCleanup.scan(root.appendingPathComponent("linkFolder"), minimumBytes: 100, home: base)
       fatalError("symlink root")

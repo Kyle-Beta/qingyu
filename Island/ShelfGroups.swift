@@ -17,7 +17,8 @@ extension Model {
   var canSwitchGroup: Bool { canEditShelf && outcome == nil }
   func switchGroup(_ name: String, discardEmpty: Bool = false) {
     guard canSwitchGroup, !name.isEmpty, name != groupName else { return }
-    finishClear()
+    if discardEmpty && entries.isEmpty && draft.isEmpty { finishClear() }
+    deselectFiles()
     closePreview()
     resetArchive()
     fileSearch = nil
@@ -32,6 +33,7 @@ extension Model {
     draft = next.draft
     if groups.isEmpty { parked = groups }
     editing = next.editing
+    shelfUndo.refresh(self)
     selectedID = entries.first?.id
     hoveredID = nil
     previews.removeAll()

@@ -155,7 +155,7 @@ extension Model {
     panel.level = .floating
     panel.isReleasedWhenClosed = false
     panel.contentViewController = NSHostingController(
-      rootView: RenameEditor(model: self, urls: files) { [weak panel, weak parent] in
+      rootView: RenameEditor(model: self, urls: activeURLs) { [weak panel, weak parent] in
         if let panel { parent?.endSheet(panel) }
       })
     panel.setContentSize(NSSize(width: 600, height: 448))

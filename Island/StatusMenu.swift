@@ -100,13 +100,13 @@ extension Desktop {
       guard !model.memoryCleanup.running else { return }
       // Don't reveal task titles, a draft or the active clipboard by opening
       // another panel just to confirm a cleanup.
-      memoryNotice.dismiss()
+      model.notice.dismiss(.memory)
       model.memoryCleanup.start(model) { [weak self] report in
         guard let self, !NSApp.isHidden, MemorySessionMonitor.shared.active, !self.model.capture.selecting,
           !self.model.capture.pictures.annotating, self.model.screenRecorder.phase == .idle else { return }
         if self.model.showingMemory, self.panel?.occlusionState.contains(.visible) == true,
           self.model.error.isEmpty && self.model.clearNotice.isEmpty { return }
-        self.memoryNotice.show("轻屿内存 · " + report.summary, symbol: "memorychip", duration: 2.5)
+        self.model.notice.show(report.summary, for: .memory, duration: 2.5)
       }
     case .split: split.show()
     case .clipboard: openClips()

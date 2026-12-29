@@ -302,6 +302,7 @@ struct IslandTests {
     try await checkMemoryCleanup(in: scratch)
     try await checkShelfPreviews(in: scratch)
     try await checkShelfSwitch(in: scratch)
+    try await checkSideNotices(desktop)
     try await checkMemoryMenu(desktop)
     try await checkMemorySampling()
     try await checkClipIntake(in: scratch)
@@ -347,10 +348,10 @@ struct IslandTests {
       try await checkRecordingRegression()
       // Exercise real menu entry and native recording controls, using a fixture
       // confirmation callback instead of capturing the user's displays/audio.
-      desktop.memoryNotice.show("轻屿内存")
-      precondition(desktop.memoryNotice.isVisible)
+      desktop.model.notice.show("轻屿内存", for: .memory)
+      precondition(desktop.model.notice.isVisible)
       desktop.openRecordingOptions()
-      precondition(!desktop.memoryNotice.isVisible)
+      precondition(!desktop.model.notice.isVisible)
       precondition(model.screenRecorder.phase == .configuring && model.isChoosing)
       precondition(desktop.statusMenu().item(withTitle: "录屏设置…") != nil)
       func recordingPanel() -> NSPanel {
@@ -793,6 +794,9 @@ struct IslandTests {
     ai("codex|approval")
     precondition(live.attention == "Codex 等待审批" && model.badgeShowsLive)
     desktop.hide()
+    if let badge = desktop.capsule, badge.isVisible, let screen = badge.screen {
+      precondition(badge.frame == BriefNotice.frame(in: BriefNotice.area(on: screen)))
+    }
     try await snap("attention", from: desktop.capsule!.contentView!)
     desktop.show()
     precondition(model.showingLive)
@@ -931,10 +935,10 @@ struct IslandTests {
       precondition(model.canClearFromShortcut)
       var refreshed = false
       let changes = model.objectWillChange.sink { refreshed = true }
-      desktop.memoryNotice.show("轻屿内存")
-      precondition(desktop.memoryNotice.isVisible)
+      desktop.model.notice.show("轻屿内存", for: .memory)
+      precondition(desktop.model.notice.isVisible)
       first.annotate()
-      precondition(!desktop.memoryNotice.isVisible)
+      precondition(!desktop.model.notice.isVisible)
       precondition(refreshed && pins.annotating && !model.canClearPage && !model.canClearFromShortcut)
       model.clearPage()
       precondition(model.draft == sample)
@@ -1017,6 +1021,7 @@ struct IslandTests {
     print("PASS · sample screenshot OCR, append to draft, remove and reset")
     try checkRecovery(in: scratch, note: note.files[0], image: qr.files[0])
     try WorkspaceRegressionTests.run(in: scratch)
+    try checkShelfSelection(in: scratch)
     checkDragRegression()
     try checkShakeDrop(in: scratch)
     try await checkExportRegression(in: scratch)
@@ -1762,6 +1767,8 @@ extension IslandTests {
     desktop.panel = IslandPanel(contentRect: .zero, styleMask: [.borderless], backing: .buffered, defer: false)
     desktop.panel.model = model
     desktop.fullScreenFixture = screen
+    model.notice.desktop = desktop
+    defer { model.notice.dismiss() }
     func finishDrag() {
       desktop.shakePanel?.orderOut(nil)
       desktop.sensors.forEach { $0.orderOut(nil) }
@@ -1831,10 +1838,11 @@ extension IslandTests {
     let now = ProcessInfo.processInfo.systemUptime
     let phase = motion.phase(at: now)
     let steady = motion.phase(at: now + 0.1)
-    motion.target(true, now: now)
+    motion.target(model.groupName, now: now)
     precondition(motion.phase(at: now) == phase && motion.phase(at: now + 0.1) > steady)
-    motion.accept(now: now)
+    motion.accept(group: model.groupName, total: 1, duplicates: 0, now: now)
     precondition(motion.collapse(at: now) == 0 && motion.collapse(at: now + 0.3) == 1)
+    precondition(motion.collapseDuration == 0.26 && area.shakeAnimation?.collapseDuration == 0)
     let url = scratch.appendingPathComponent("shake-\(UUID().uuidString).txt")
     try Data("shake".utf8).write(to: url)
     defer { try? FileManager.default.removeItem(at: url) }
@@ -1842,14 +1850,37 @@ extension IslandTests {
     defer { board.releaseGlobally() }
     precondition(board.writeObjects([url as NSURL]))
     let drag = FixtureDrag(board)
+    model.switchGroup("投送测试")
+    precondition(area.shakeAnimation?.prompt == .waiting)
     precondition(area.draggingEntered(drag) == .copy && !model.hover)
-    precondition(area.shakeAnimation?.targeted == true)
+    precondition(area.shakeAnimation?.prompt == .targeted(group: "投送测试"))
+    model.isChoosing = true
+    precondition(area.draggingUpdated(drag).isEmpty && area.shakeAnimation?.prompt == .waiting)
+    model.isChoosing = false
+    precondition(area.draggingUpdated(drag) == .copy && area.shakeAnimation?.targeted == true)
     area.draggingExited(drag)
-    precondition(area.shakeAnimation?.targeted == false)
+    precondition(area.shakeAnimation?.prompt == .waiting)
     precondition(area.draggingEntered(drag) == .copy)
     precondition(area.prepareForDragOperation(drag) && area.performDragOperation(drag))
     precondition(desktop.dropCommitted && model.files == [url])
-    precondition(area.shakeAnimation?.acceptedAt == nil && receiver.ignoresMouseEvents)
+    precondition(model.notice.kind == .drop && model.notice.isVisible)
+    area.draggingEnded(drag)
+    precondition(area.shakeAnimation?.acceptedAt != nil && receiver.ignoresMouseEvents)
+    precondition(area.shakeAnimation?.collapse(at: ProcessInfo.processInfo.systemUptime) == 1)
+    precondition(area.shakeAnimation?.prompt == .accepted(group: "投送测试", total: 1, duplicates: 0))
+
+    func repeatDrop() -> ShakePrompt? {
+      let next = DropArea(model: model, sensor: true)
+      next.installShakeBadge(size: area.bounds.size)
+      precondition(next.draggingEntered(drag) == .copy)
+      precondition(next.prepareForDragOperation(drag) && next.performDragOperation(drag))
+      return next.shakeAnimation?.prompt
+    }
+    precondition(repeatDrop() == .accepted(group: "投送测试", total: 1, duplicates: 1))
+    board.clearContents()
+    precondition(board.writeObjects([url as NSURL, "alpha" as NSString, "beta" as NSString]))
+    precondition(repeatDrop() == .accepted(group: "投送测试", total: 3, duplicates: 1))
+    precondition(model.files == [url] && model.draft == "alpha\nbeta")
     print("PASS · full-screen shake drop, delayed drag confirmation and passive receiver suppression")
   }
 
@@ -1933,6 +1964,10 @@ extension IslandTests {
     press(36, "\r")
     precondition(model.fileSearch == nil && model.previewIndex == 13 && model.canRenameFiles)
     try await snap("file-locate")
+    model.selectFile(model.entries[12].id, modifiers: .shift)
+    precondition(model.activeURLs == [files[12], files[13]])
+    try await snap("file-selection")
+    model.selectFile(model.entries[13].id)
     panel.makeFirstResponder(nil)
     press(126, "\u{F700}", .option)
     var ordered = files

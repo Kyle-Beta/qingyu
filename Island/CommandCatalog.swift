@@ -114,6 +114,7 @@ enum CommandRoute: Hashable {
 struct PaletteItem: Identifiable {
   let route: CommandRoute
   let title, icon, aliases: String
+  let location: (group: String, folder: String)?
   let phonetic: String
   var id: String {
     if case .settings(let pane) = route { return "设置 · " + pane.rawValue }
@@ -125,11 +126,13 @@ struct PaletteItem: Identifiable {
     if case .local = route { return false }
     return route != .useText
   }
-  init(_ route: CommandRoute, _ title: String, _ icon: String, _ aliases: String = "") {
+  init(_ route: CommandRoute, _ title: String, _ icon: String, _ aliases: String = "",
+       location: (group: String, folder: String)? = nil) {
     self.route = route
     self.title = title
     self.icon = icon
     self.aliases = aliases.lowercased()
+    self.location = location
     if case .local = route { phonetic = ""; return }
     let words = (title.applyingTransform(.mandarinToLatin, reverse: false) ?? title)
       .folding(

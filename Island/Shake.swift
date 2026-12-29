@@ -113,6 +113,31 @@ enum TopDropTarget {
   }
 }
 
+enum ShakePrompt: Equatable {
+  case waiting
+  case targeted(group: String)
+  case accepted(group: String, total: Int, duplicates: Int)
+
+  var title: String {
+    switch self {
+    case .waiting: return "拖到这里"
+    case .targeted: return "松手放入"
+    case let .accepted(_, total, duplicates):
+      return total == duplicates ? "\(total) 项已在组内" : "已放入 \(total - duplicates) 项"
+    }
+  }
+
+  var detail: String? {
+    switch self {
+    case .waiting: return nil
+    case .targeted(let group): return "「\(group)」"
+    case let .accepted(group, total, duplicates):
+      if duplicates > 0 && duplicates < total { return "另 \(duplicates) 项已在组内" }
+      return "「\(group)」"
+    }
+  }
+}
+
 struct ShakeTarget {
   static func frame(at point: NSPoint, in bounds: NSRect) -> NSRect {
     let width = min(416, bounds.width)

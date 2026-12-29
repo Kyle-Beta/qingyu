@@ -75,7 +75,7 @@ struct ModeSettings: View {
         ForEach(SceneMode.allCases, id: \.self) { Text($0.rawValue).tag($0) }
       }.pickerStyle(.segmented)
     } header: { Text("场景") } footer: {
-      Text("专注时仅提示待处理事项，演示时隐藏胶囊。两种模式均静音，仍可手动展开。")
+      Text("办公时提示从右上角滑入，专注时只显示待处理提醒，演示时隐藏胶囊和提示。专注和演示均静音，仍可手动打开面板。")
     }
     Section {
       Toggle("接收 AI 会话事件", isOn: $model.profile.ai)

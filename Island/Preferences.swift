@@ -591,14 +591,14 @@ struct PreferencesView: View {
     }
     LayoutSettings(model: model)
     Section("外观与交互") {
-      Toggle("在屏幕顶部显示胶囊", isOn: $model.capsuleEnabled)
+      Toggle("显示顶部胶囊和右上角任务提醒", isOn: $model.capsuleEnabled)
       Toggle("极简胶囊，空闲时隐藏", isOn: $model.minimalCapsule)
         .disabled(!model.capsuleEnabled)
         .help("收起后短暂显示暂存文件，隐藏后可点击菜单栏图标取用。")
       Toggle("指针悬停在胶囊上时展开", isOn: $model.hoverExpand)
         .disabled(!model.capsuleEnabled)
       Toggle("全屏时隐藏自动提示", isOn: $model.avoidFullScreen)
-        .help("全屏时隐藏胶囊和顶部自动接收区。拖着文件左右摇动仍可唤出接收区。")
+        .help("全屏时隐藏胶囊、任务提醒和顶部自动接收区。拖着文件左右摇动仍可唤出接收区。")
       Toggle("播放展开、收起和切换动画", isOn: $model.motion)
     }
   }
