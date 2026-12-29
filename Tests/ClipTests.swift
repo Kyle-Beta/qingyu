@@ -338,6 +338,27 @@ struct ClipTests {
   }
 
   static func main() async throws {
+    // Match the old raw-byte behavior, including canonical equivalents, NUL,
+    // UTF-16 bridged strings, differing URLs and rich text representations.
+    let fixtures = ["", "a", "a\0b", "ab", "café", "cafe\u{301}", "中文🚀", "中文😃",
+                    String(repeating: "prefix-中文", count: 2000),
+                    String(repeating: "prefix-中文", count: 2000) + "x"]
+    for a in fixtures {
+      for b in fixtures {
+        precondition(ClipItem.sameUTF8(a, b) == a.utf8.elementsEqual(b.utf8))
+        let bridged = NSString(string: b) as String
+        precondition(ClipItem.sameUTF8(a, bridged) == a.utf8.elementsEqual(bridged.utf8))
+      }
+    }
+    func comparisonItem(_ text: String, _ url: String? = nil, _ formats: [String: Data] = [:]) -> ClipItem {
+      ClipItem(kind: url == nil ? .text : .link, title: text, detail: "", searchable: text,
+               payload: .text(text, url: url, formats: formats), byteCount: text.utf8.count + (url?.utf8.count ?? 0))
+    }
+    precondition(comparisonItem("café").matches(comparisonItem("café", nil, ["public.rtf": Data([1])])))
+    precondition(!comparisonItem("café").matches(comparisonItem("cafe\u{301}")))
+    precondition(comparisonItem("https://a.example").matches(comparisonItem("https://a.example", "https://a.example")))
+    precondition(!comparisonItem("same", "https://a.example").matches(comparisonItem("same", "https://b.example")))
+    print("PASS · fast exact UTF-8 comparison preserves rich-copy deduplication and raw URL identity")
     let board = NSPasteboard.withUniqueName()
     defer { board.releaseGlobally() }
     let staging = NSPasteboard.withUniqueName()

@@ -326,9 +326,11 @@ final class ClipState: ObservableObject {
         self.searchMatches = self.searchMatches.filter { revisions.contains($0.key) }
       }
       self.refreshSearch()
-      let active = Set(items.map(\.id))
-      for i in self.groups.indices where !self.groups[i].members.isSubset(of: active) {
-        self.groups[i].members.formIntersection(active)
+      if !self.groups.isEmpty {
+        let active = Set(items.map(\.id))
+        for i in self.groups.indices where !self.groups[i].members.isSubset(of: active) {
+          self.groups[i].members.formIntersection(active)
+        }
       }
       self.reconcileSelection()
       if let pending = self.pendingPreview {

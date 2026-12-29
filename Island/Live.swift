@@ -1,6 +1,6 @@
 import SwiftUI
 
-struct DiskCapacity: Equatable {
+struct DiskCapacity: Equatable, Sendable {
   let total: Int64
   let available: Int64
   var used: Int64 { total - available }
@@ -34,7 +34,7 @@ struct DiskCapacity: Equatable {
   }
 }
 
-struct VitalSigns {
+struct VitalSigns: Sendable {
   var disk: DiskCapacity?
   private var lastDiskSample: Double?
   var ticks: [UInt32] = []
@@ -88,9 +88,30 @@ struct VitalSigns {
       lastDiskSample = now
     }
   }
+  var display: VitalDisplay {
+    VitalDisplay(disk: disk, cpu: cpu, memory: memory, network: network)
+  }
   static func rate(_ bytes: UInt64, _ seconds: Double) -> String {
     let kb = Double(bytes) / seconds / 1000
     return kb >= 1000 ? String(format: "%.1fM", kb / 1000) : "\(Int(kb))K"
+  }
+}
+
+/// Only the displayed values enter SwiftUI state; counters and timestamps stay
+/// in a background sampler scoped to the visible panel session.
+struct VitalDisplay: Equatable, Sendable {
+  var disk: DiskCapacity?
+  var cpu = "—", memory = "—", network = "—"
+}
+
+actor VitalSampler {
+  private var metrics = VitalSigns()
+
+  func sample() -> VitalDisplay? {
+    guard !Task.isCancelled else { return nil }
+    metrics.sample()
+    guard !Task.isCancelled else { return nil }
+    return metrics.display
   }
 }
 
