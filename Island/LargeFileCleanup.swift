@@ -64,11 +64,31 @@ enum LargeFileCleanup {
     let rootIdentity: Identity
     let files: [File]
     let folders: [Folder]
+    let directFolders: [Folder]
     let allocatedBytes: Int64
     let folderResultsLimited: Bool
+    let directFolderResultsLimited: Bool
+    let fileResultsLimited: Bool
     let traversalPartial: Bool
     let inspected: Int
     let truncated: Bool
+
+    /// The scan keeps the largest entries at the lowest supported threshold.
+    /// Raising the threshold only filters the retained results, without I/O.
+    func filtered(minimumBytes: Int64, directOnly: Bool) -> Scan {
+      let source = directOnly ? directFolders : folders
+      let capped = directOnly ? directFolderResultsLimited : folderResultsLimited
+      let folderLimit = capped && (source.last?.allocatedBytes ?? Int64.max) >= minimumBytes
+      let fileLimit = fileResultsLimited && (files.last?.size ?? Int64.max) >= minimumBytes
+      return Scan(root: root, rootIdentity: rootIdentity,
+                  files: files.filter { $0.size >= minimumBytes },
+                  folders: source.filter { $0.allocatedBytes >= minimumBytes },
+                  directFolders: directFolders.filter { $0.allocatedBytes >= minimumBytes },
+                  allocatedBytes: allocatedBytes, folderResultsLimited: folderLimit,
+                  directFolderResultsLimited: directFolderResultsLimited && (directFolders.last?.allocatedBytes ?? Int64.max) >= minimumBytes,
+                  fileResultsLimited: fileLimit, traversalPartial: traversalPartial,
+                  inspected: inspected, truncated: traversalPartial || fileLimit)
+    }
   }
 
   struct Outcome: Sendable {
@@ -134,7 +154,8 @@ enum LargeFileCleanup {
   }
 
   static func scan(_ root: URL, minimumBytes: Int64, maxEntries: Int = 50_000,
-                   maxResults: Int = 200, home: URL = FileManager.default.homeDirectoryForCurrentUser) throws -> Scan {
+                   maxResults: Int = 200, home: URL = FileManager.default.homeDirectoryForCurrentUser,
+                   progress: ((Int) -> Void)? = nil) throws -> Scan {
     var selectedRoot = stat()
     guard root.isFileURL, lstat(root.path, &selectedRoot) == 0,
           (selectedRoot.st_mode & S_IFMT) == S_IFDIR else { throw Failure.unsafeFolder }
@@ -146,6 +167,25 @@ enum LargeFileCleanup {
     var files: [File] = []
     var folders: [Folder] = []
     var foldersLimited = false
+    var directFolders: [Folder] = []
+    var directFoldersLimited = false
+    var filesLimited = false
+    var lastProgress = ContinuousClock.now
+    progress?(0)
+    func addFolder(_ folder: Folder, to list: inout [Folder], limited: inout Bool) {
+      if list.count < maxResults { list.append(folder) }
+      else {
+        limited = true
+        if let smallest = list.indices.min(by: {
+          list[$0].allocatedBytes != list[$1].allocatedBytes
+            ? list[$0].allocatedBytes < list[$1].allocatedBytes
+            : list[$0].id > list[$1].id
+        }), list[smallest].allocatedBytes < folder.allocatedBytes
+          || (list[smallest].allocatedBytes == folder.allocatedBytes && list[smallest].id > folder.id) {
+          list[smallest] = folder
+        }
+      }
+    }
     var inspected = 0
     var limited = false
     func walk(_ directory: Int32, _ parts: [String]) throws -> FolderTotal {
@@ -170,6 +210,10 @@ enum LargeFileCleanup {
         }
         guard let name, name != ".", name != ".." else { continue }
         inspected += 1
+        if progress != nil, ContinuousClock.now - lastProgress >= .milliseconds(200) {
+          progress?(inspected)
+          lastProgress = ContinuousClock.now
+        }
         var info = stat()
         guard fstatat(directory, name, &info, AT_SYMLINK_NOFOLLOW) == 0 else {
           limited = true; total.partial = true; continue
@@ -192,17 +236,9 @@ enum LargeFileCleanup {
           if subtree.bytes >= minimumBytes {
             let folder = Folder(parts: childParts, allocatedBytes: subtree.bytes,
                                 fileCount: subtree.files, partial: subtree.partial)
-            if folders.count < maxResults { folders.append(folder) }
-            else {
-              foldersLimited = true
-              if let smallest = folders.indices.min(by: {
-                folders[$0].allocatedBytes != folders[$1].allocatedBytes
-                  ? folders[$0].allocatedBytes < folders[$1].allocatedBytes
-                  : folders[$0].id > folders[$1].id
-              }), folders[smallest].allocatedBytes < folder.allocatedBytes
-                || (folders[smallest].allocatedBytes == folder.allocatedBytes && folders[smallest].id > folder.id) {
-                folders[smallest] = folder
-              }
+            addFolder(folder, to: &folders, limited: &foldersLimited)
+            if childParts.count == 1 {
+              addFolder(folder, to: &directFolders, limited: &directFoldersLimited)
             }
           }
         } else if kind == S_IFREG, info.st_nlink == 1 {
@@ -212,21 +248,28 @@ enum LargeFileCleanup {
           let file = File(parts: childParts, identity: Identity(info))
           if files.count < maxResults { files.append(file) }
           else {
-            limited = true
-            if let smallest = files.indices.min(by: { files[$0].size < files[$1].size }),
-               files[smallest].size < file.size { files[smallest] = file }
+            filesLimited = true
+            if let smallest = files.indices.min(by: {
+              files[$0].size != files[$1].size ? files[$0].size < files[$1].size : files[$0].id > files[$1].id
+            }), files[smallest].size < file.size
+              || (files[smallest].size == file.size && files[smallest].id > file.id) { files[smallest] = file }
           }
         }
       }
     }
     let total = try walk(fd, [])
+    progress?(inspected)
     return Scan(root: canonical, rootIdentity: Identity(rootStat),
                 files: files.sorted { $0.size != $1.size ? $0.size > $1.size : $0.id < $1.id },
                 folders: folders.sorted {
                   $0.allocatedBytes != $1.allocatedBytes ? $0.allocatedBytes > $1.allocatedBytes : $0.id < $1.id
                 },
+                directFolders: directFolders.sorted {
+                  $0.allocatedBytes != $1.allocatedBytes ? $0.allocatedBytes > $1.allocatedBytes : $0.id < $1.id
+                },
                 allocatedBytes: total.bytes, folderResultsLimited: foldersLimited,
-                traversalPartial: total.partial, inspected: inspected, truncated: limited)
+                directFolderResultsLimited: directFoldersLimited, fileResultsLimited: filesLimited,
+                traversalPartial: total.partial, inspected: inspected, truncated: limited || filesLimited)
   }
 
   /// Reopen root and each parent without following links, then compare the

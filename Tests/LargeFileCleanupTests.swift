@@ -49,6 +49,21 @@ struct LargeFileCleanupTests {
     precondition(aboveIndividualSize.folders.first(where: { $0.id == "grouped/child" })?.allocatedBytes == childTotal)
     precondition(aboveIndividualSize.allocatedBytes == groupTotal + allocated(root.appendingPathComponent("a.bin")) + allocated(root.appendingPathComponent("nested/b.bin")) + allocated(root.appendingPathComponent("small.bin")))
     precondition(!aboveIndividualSize.traversalPartial)
+    precondition(aboveIndividualSize.directFolders.map(\.id) == ["grouped", "nested"])
+    let direct = aboveIndividualSize.filtered(minimumBytes: 100, directOnly: true)
+    precondition(direct.folders.map(\.id) == ["grouped", "nested"])
+    let all = aboveIndividualSize.filtered(minimumBytes: groupTotal, directOnly: false)
+    precondition(all.folders.map(\.id) == ["grouped"] && all.files.isEmpty)
+    let directCap = try LargeFileCleanup.scan(root, minimumBytes: 100, maxResults: 2, home: base)
+    precondition(directCap.folders.map(\.id) == ["grouped", "grouped/child"])
+    precondition(directCap.directFolders.map(\.id) == ["grouped", "nested"])
+    precondition(directCap.folderResultsLimited && !directCap.directFolderResultsLimited)
+    precondition(!directCap.filtered(minimumBytes: groupTotal, directOnly: false).folderResultsLimited)
+    precondition(!directCap.filtered(minimumBytes: 100, directOnly: true).folderResultsLimited)
+    precondition(directCap.filtered(minimumBytes: 200, directOnly: true).files.map(\.id) == ["nested/b.bin"])
+    var progress: [Int] = []
+    let observed = try LargeFileCleanup.scan(root, minimumBytes: 100, home: base, progress: { progress.append($0) })
+    precondition(progress.first == 0 && progress.last == observed.inspected && progress == progress.sorted())
     let folderBounded = try LargeFileCleanup.scan(root, minimumBytes: 100, maxResults: 1, home: base)
     precondition(folderBounded.folders.map(\.id) == ["grouped"] && folderBounded.folderResultsLimited)
     precondition(!folderBounded.traversalPartial)
@@ -58,8 +73,11 @@ struct LargeFileCleanupTests {
     precondition(scan.files.map(\.id) == ["nested/b.bin", "a.bin"], "ordinary files only, sorted")
     let bounded = try LargeFileCleanup.scan(root, minimumBytes: 100, maxResults: 1, home: base)
     precondition(bounded.files.map(\.id) == ["nested/b.bin"] && bounded.truncated)
+    precondition(bounded.filtered(minimumBytes: 100, directOnly: true).fileResultsLimited)
+    precondition(!bounded.filtered(minimumBytes: 221, directOnly: true).fileResultsLimited)
     let limited = try LargeFileCleanup.scan(root, minimumBytes: 100, maxEntries: 1, home: base)
     precondition(limited.inspected <= 1 && limited.truncated && limited.traversalPartial)
+    precondition(limited.filtered(minimumBytes: Int64.max, directOnly: true).truncated)
     var moved: [String] = []
     // No real Trash call here: the injected operation records only synthetic fixture paths.
     let selected = LargeFileCleanup.moveToTrash(scan, selected: ["a.bin"], home: base) { moved.append($0.path) }
@@ -96,6 +114,6 @@ struct LargeFileCleanupTests {
     precondition(sparseScan.allocatedBytes == allocated(sparseFile))
     precondition(sparseScan.files.map(\.id) == ["data/sparse.bin"])
     precondition(sparseScan.folders.isEmpty || sparseScan.folders[0].fileCount == 1)
-    print("PASS · folder aggregation, allocated bytes, nested/small files, safe bounds and explicit file-only Trash selection")
+    print("PASS · folder aggregation, direct-level ranking, instant threshold filtering, progress, safe bounds and explicit file-only Trash selection")
   }
 }
