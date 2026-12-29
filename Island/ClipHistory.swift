@@ -1192,12 +1192,26 @@ struct ClipItem: Identifiable {
     id == other.id && searchRevision == other.searchRevision
   }
 
-  fileprivate func matches(_ other: Self) -> Bool {
+  // Exact bytes, not Unicode-normalized equality. Native UTF-8 storage
+  // lets the platform compare long shared prefixes without per-byte iteration.
+  // Bridged/noncontiguous strings retain the original iterator fallback.
+  static func sameUTF8(_ a: String, _ b: String) -> Bool {
+    guard a.utf8.count == b.utf8.count else { return false }
+    return a.utf8.withContiguousStorageIfAvailable { left in
+      b.utf8.withContiguousStorageIfAvailable { right in
+        guard !left.isEmpty else { return true }
+        guard let lhs = left.baseAddress, let rhs = right.baseAddress else { return false }
+        return memcmp(lhs, rhs, left.count) == 0
+      } ?? a.utf8.elementsEqual(b.utf8)
+    } ?? a.utf8.elementsEqual(b.utf8)
+  }
+
+  func matches(_ other: Self) -> Bool {
     if case .text(let a, let url, _) = payload,
       case .text(let b, let otherURL, _) = other.payload
     {
-      return a.utf8.elementsEqual(b.utf8)
-        && (url ?? a).utf8.elementsEqual((otherURL ?? b).utf8)
+      return Self.sameUTF8(a, b)
+        && (url == nil && otherURL == nil || Self.sameUTF8(url ?? a, otherURL ?? b))
     }
     return byteCount == other.byteCount && payload == other.payload
   }
@@ -1880,8 +1894,11 @@ final class ClipHistory: ObservableObject {
       bytes -= updated.remove(at: index).byteCount
     }
     guard stillReading(revision), generation == current, board.changeCount == current else { return }
-    for id in Array(previews.keys) where !updated.contains(where: { $0.id == id }) {
-      previews.removeValue(forKey: id)?.cancel()
+    if !previews.isEmpty {
+      let retained = Set(updated.map(\.id))
+      for id in Array(previews.keys) where !retained.contains(id) {
+        previews.removeValue(forKey: id)?.cancel()
+      }
     }
     observed = (next.searchRevision, live.count, types)
     items = updated

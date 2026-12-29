@@ -51,6 +51,16 @@ func checkMemoryCleanup(in scratch: URL) async throws {
     let diskCommands = PaletteItem.search(PaletteItem.catalog, query: "磁盘清理", pinyin: true, preferred: [])
     precondition(diskCommands.contains(where: { $0.route == .settings(.disk) }))
     print("PASS · disk capacity used/total, safe bounds and direct disk cleanup entry")
+    let sampler = VitalSampler()
+    let first = await sampler.sample()
+    precondition(first?.disk != nil && first?.memory != "—")
+    let second = await sampler.sample()
+    precondition(second != nil && second?.disk == first?.disk)
+    let cancelledSample = Task { await sampler.sample() }
+    cancelledSample.cancel()
+    let discarded = await cancelledSample.value
+    precondition(discarded == nil && VitalDisplay() == VitalDisplay())
+    print("PASS · background live metric snapshots, disk cache and cancellation")
   }
 
   do {

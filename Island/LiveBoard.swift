@@ -20,7 +20,7 @@ struct LiveBadge: View {
 struct LiveBoard: View {
   @ObservedObject var model: Model
   @ObservedObject var live: IslandLive
-  @State private var metrics = VitalSigns()
+  @State private var metrics = VitalDisplay()
   private func stat(_ title: String, _ value: String, _ icon: String, action: String? = nil) -> some View {
     VStack(alignment: .leading, spacing: 5) {
       HStack(spacing: 4) {
@@ -79,11 +79,15 @@ struct LiveBoard: View {
     .memoryWindowTask(enabled: model.profile.metrics) {
       guard model.profile.metrics else { return }
       // A hidden interval must not be included in current CPU/network rates.
-      metrics = VitalSigns()
-      metrics.sample()
+      let sampler = VitalSampler()
+      metrics = VitalDisplay()
+      if let first = await sampler.sample(), !Task.isCancelled, model.profile.metrics {
+        if metrics != first { metrics = first }
+      }
       try? await Task.sleep(for: .milliseconds(350))
       while !Task.isCancelled && model.profile.metrics {
-        metrics.sample()
+        guard let next = await sampler.sample(), !Task.isCancelled, model.profile.metrics else { return }
+        if metrics != next { metrics = next }
         try? await Task.sleep(for: .seconds(2))
       }
     }
