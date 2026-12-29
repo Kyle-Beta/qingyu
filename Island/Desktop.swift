@@ -197,24 +197,24 @@ final class DropArea: NSView {
   var compact = false
   var onEnter: (() -> Void)?
   var didDrop: (() -> Void)?
+  private(set) var shakeAnimation: ShakeAnimation?
+
   func installShakeBadge(size: NSSize) {
     compact = true
-    let badge = NSHostingView(
-      rootView: VStack(spacing: 7) {
-        Label("松手放入轻屿", systemImage: "tray.and.arrow.down.fill")
-          .font(.system(size: 17, weight: .semibold)).foregroundStyle(.primary)
-        Image(systemName: "chevron.compact.down").font(.system(size: 28, weight: .semibold))
-          .foregroundStyle(ButtonTheme.current.color)
-      }.padding(.bottom, 26).frame(width: size.width, height: size.height)
-        .overlay(
-          RoundedRectangle(cornerRadius: 30, style: .continuous).strokeBorder(
-            ButtonTheme.current.color.opacity(0.65), lineWidth: 2)))
+    // Size the receiver before installing autoresizing children. Otherwise
+    // AppKit shrinks the backdrop by the difference from the full shelf.
+    setFrameSize(size)
+    let animation = ShakeAnimation(
+      enabled: model.motion && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
+      speed: model.profile.speed)
+    shakeAnimation = animation
+    let badge = NSHostingView(rootView: ShakeBadge(animation: animation))
     badge.sizingOptions = []
-    let frame = NSRect(origin: .zero, size: size)
-    addSubview(IslandGlass(frame: frame, radius: 30))
-    badge.frame = frame
+    badge.frame = bounds
+    badge.autoresizingMask = [.width, .height]
     addSubview(badge)
   }
+
   init(model: Model, sensor: Bool = false) {
     self.model = model
     let frame = NSRect(origin: .zero, size: model.cardSize)
@@ -258,6 +258,7 @@ final class DropArea: NSView {
   override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
     guard acceptsDrag(sender) else { return [] }
     onEnter?()
+    shakeAnimation?.target(true)
     if !compact { model.hover = true }
     return .copy
   }
@@ -265,16 +266,26 @@ final class DropArea: NSView {
     // An overlapping sensor can exit after the card has already entered.
     // The other view's exit must not cancel an otherwise valid drop.
     guard acceptsDrag(sender) else { return [] }
+    shakeAnimation?.target(true)
     if !compact && !model.hover { model.hover = true }
     return .copy
   }
-  override func draggingExited(_ sender: NSDraggingInfo?) { model.hover = false }
-  override func draggingEnded(_ sender: NSDraggingInfo) { model.hover = false }
+  override func draggingExited(_ sender: NSDraggingInfo?) {
+    shakeAnimation?.target(false)
+    model.hover = false
+  }
+  override func draggingEnded(_ sender: NSDraggingInfo) {
+    draggingExited(sender)
+  }
   override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
     model.hover = false
     guard acceptsDrag(sender) else { return false }
     didDrop?()
     let success = model.accept(sender.draggingPasteboard)
+    if success, let shakeAnimation {
+      shakeAnimation.accept()
+      window?.ignoresMouseEvents = true
+    }
     DispatchQueue.main.async {
       self.model.present()
       if success { self.model.receivedDrop() }
@@ -354,8 +365,13 @@ final class Desktop: NSObject, NSApplicationDelegate {
   var shake = HorizontalShake()
   var shakePanel: NSPanel?
   var lastInsideShake: TimeInterval = 0
+  private var suppressedTop: (screen: NSScreen, until: TimeInterval)?
+  #if INTEGRATION
+  var fullScreenFixture: NSScreen?
+  #endif
   var canTrack: Bool {
     (model.automatic || model.shakeEnabled) && !model.busy && !model.sharing && !model.isChoosing
+      && !model.translating
   }
   static func main() {
     let args = CommandLine.arguments
@@ -708,9 +724,10 @@ final class Desktop: NSObject, NSApplicationDelegate {
       }
       return event
     }
-    model.$profile.map(\.edgeSnap).removeDuplicates().sink { [weak self] enabled in
-      self?.updateMouseMonitor(edgeSnap: enabled)
-    }.store(in: &subscriptions)
+    model.$profile.map { ($0.edgeSnap, $0.shakeEnabled) }.removeDuplicates(by: ==)
+      .sink { [weak self] options in
+        self?.updateMouseMonitor(edgeSnap: options.0, shakeEnabled: options.1)
+      }.store(in: &subscriptions)
     setInteractionRate(fast: false)
     #if !INTEGRATION
     if !UserDefaults.standard.bool(forKey: "didShowIsletGuide") && model.empty && !panel.isVisible {
@@ -726,13 +743,13 @@ final class Desktop: NSObject, NSApplicationDelegate {
     #endif
   }
 
-  private func updateMouseMonitor(edgeSnap: Bool) {
+  private func updateMouseMonitor(edgeSnap: Bool, shakeEnabled: Bool) {
     if let monitor { NSEvent.removeMonitor(monitor) }
-    // Outside clicks and shelf drops still need mouse-down. Extra events
-    // are only needed for window snapping, including quick drag releases.
+    // A drag can cross into this space without a matching mouse-down.
     var events: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown]
+    if shakeEnabled || edgeSnap { events.insert(.leftMouseDragged) }
     if edgeSnap {
-      events.formUnion([.leftMouseDragged, .leftMouseUp, .flagsChanged])
+      events.formUnion([.leftMouseUp, .flagsChanged])
     } else {
       split.cancelDrag()
     }
@@ -740,7 +757,10 @@ final class Desktop: NSObject, NSApplicationDelegate {
       [weak self] event in
       guard let self else { return }
       if event.type != .leftMouseDown && event.type != .rightMouseDown {
-        self.split.trackDrag(event)
+        if event.type == .leftMouseDragged, shakeEnabled, self.tracking == nil {
+          self.beginTracking(at: SplitController.location(of: event))
+        }
+        if edgeSnap { self.split.trackDrag(event) }
         return
       }
       let click = SplitController.location(of: event)
@@ -750,7 +770,7 @@ final class Desktop: NSObject, NSApplicationDelegate {
       self.clips.dismiss()
       if event.type == .leftMouseDown {
         if edgeSnap { self.split.beginDrag(event) }
-        self.beginTracking()
+        self.beginTracking(at: click)
       }
       guard !self.model.pinned, !self.model.isChoosing, !self.model.translating,
         !self.temporary, self.panel.isVisible
@@ -777,11 +797,14 @@ final class Desktop: NSObject, NSApplicationDelegate {
     RunLoop.main.add(timer, forMode: .common)
   }
 
-  func beginTracking() {
+  func beginTracking(at point: NSPoint? = nil) {
     guard canTrack, tracking == nil else {
       return
     }
     dropCommitted = false
+    if let point, model.shakeEnabled {
+      _ = shake.record(point, at: ProcessInfo.processInfo.systemUptime, dragConfirmed: false)
+    }
     let highRate = Timer(timeInterval: 1.0 / 90, repeats: true) { [weak self] _ in
       MainActor.assumeIsolated { self?.checkDrag() }
     }
@@ -814,8 +837,7 @@ final class Desktop: NSObject, NSApplicationDelegate {
 
   }
 
-  func trackShake(at point: NSPoint) {
-    let now = ProcessInfo.processInfo.systemUptime
+  func trackShake(at point: NSPoint, now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
     if let target = shakePanel {
       if target.frame.contains(point) {
         lastInsideShake = now
@@ -826,10 +848,11 @@ final class Desktop: NSObject, NSApplicationDelegate {
       }
       return
     }
+    // Shaking a file is an explicit request, including in full-screen apps.
+    // Only automatic prompts and the passive top strip follow avoidFullScreen.
     guard !temporary, !(panel.isVisible && panel.frame.contains(point)),
-      shake.record(point, at: now, sensitivity: model.sensitivity),
-      let screen = NSScreen.screens.first(where: { $0.frame.contains(point) }),
-      !obscured(screen)
+      shake.record(point, at: now, sensitivity: model.sensitivity, dragConfirmed: dragActive),
+      let screen = NSScreen.screens.first(where: { $0.frame.contains(point) })
     else { return }
     let frame = ShakeTarget.frame(at: point, in: screen.frame)
     shakePanel = makeReceiver(frame, compact: true)
@@ -852,6 +875,7 @@ final class Desktop: NSObject, NSApplicationDelegate {
     tracking?.invalidate()
     tracking = nil
     dragActive = false
+    suppressedTop = nil
     shake = HorizontalShake()
     var old = sensors
     if let shakePanel { old.append(shakePanel) }
@@ -859,7 +883,18 @@ final class Desktop: NSObject, NSApplicationDelegate {
     sensors.removeAll()
     guard !old.isEmpty else { return }
     // AppKit may dispatch performDragOperation *after* the button has gone up.
-    DispatchQueue.main.asyncAfter(deadline: .now() + 0.09) { old.forEach { $0.orderOut(nil) } }
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.09) {
+      for receiver in old {
+        if let animation = (receiver.contentView as? DropArea)?.shakeAnimation,
+          let accepted = animation.acceptedAt
+        {
+          let remaining = accepted + animation.duration - ProcessInfo.processInfo.systemUptime
+          DispatchQueue.main.asyncAfter(deadline: .now() + max(0, remaining)) { receiver.orderOut(nil) }
+        } else {
+          receiver.orderOut(nil)
+        }
+      }
+    }
   }
 
   func checkDrag() {
@@ -877,28 +912,39 @@ final class Desktop: NSObject, NSApplicationDelegate {
     }
     if tracking == nil { beginTracking() }
     guard !dropCommitted, !DragSource.Source.draggingOut else { return }
-    if !dragActive {
-      let generation = NSPasteboard(name: .drag).changeCount
-      if generation != dragGeneration {
-        dragGeneration = generation
-        dragActive = true
-        if model.automatic { armSensors() }
-      }
+    let generation = dragActive ? dragGeneration : NSPasteboard(name: .drag).changeCount
+    sampleDrag(at: NSEvent.mouseLocation, generation: generation, now: ProcessInfo.processInfo.systemUptime)
+  }
+
+  func sampleDrag(at point: NSPoint, generation: Int, now: TimeInterval) {
+    if !dragActive, generation != dragGeneration {
+      dragGeneration = generation
+      dragActive = true
+      if model.automatic { armSensors() }
     }
-    if dragActive {
-      let point = NSEvent.mouseLocation
-      if model.automatic { updateDrag(down: true, point: point) }
-      if model.shakeEnabled { trackShake(at: point) }
-    }
+    if dragActive && model.automatic { updateDrag(down: true, point: point) }
+    if model.shakeEnabled { trackShake(at: point, now: now) }
   }
 
   func reveal(on screen: NSScreen) {
+    // A suppressed top-edge reveal must not dismiss a shake receiver or
+    // erase a gesture in progress near the top of a full-screen window.
+    if temporary && panel.isVisible && panel.screen == screen {
+      mostRecentTrigger = Date()
+      return
+    }
+    // Avoid enumerating every window at the 90 Hz drag sampling rate.
+    let now = ProcessInfo.processInfo.systemUptime
+    if let suppressedTop, suppressedTop.screen == screen, now < suppressedTop.until { return }
+    if obscured(screen) {
+      suppressedTop = (screen, now + 0.2)
+      return
+    }
     shakePanel?.orderOut(nil)
     shakePanel = nil
     shake = HorizontalShake()
     mostRecentTrigger = Date()
     if panel.isVisible && panel.screen == screen { return }
-    if obscured(screen) { return }
     if !temporary || panel.screen != screen {
       if !temporary { restoring = panel.isVisible }
       show(on: screen, forDrop: true)

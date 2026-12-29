@@ -144,6 +144,9 @@ final class ScreenEvents: NSObject {
 
 extension Desktop {
   func obscured(_ screen: NSScreen) -> Bool {
+    #if INTEGRATION
+    if let fullScreenFixture { return model.avoidFullScreen && screen === fullScreenFixture }
+    #endif
     guard model.avoidFullScreen, let front = NSWorkspace.shared.frontmostApplication,
       front != NSRunningApplication.current,
       let id = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? UInt32,

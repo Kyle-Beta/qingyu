@@ -3,10 +3,14 @@ import AppKit
 @main
 enum ShakeTests {
   static func main() {
-    func detect(_ xs: [CGFloat], step: Double = 0.1, ys: [CGFloat]? = nil) -> Bool {
+    func detect(_ xs: [CGFloat], step: Double = 0.1, ys: [CGFloat]? = nil,
+                sensitivity: Int = 1, confirmedAt: Int = 0) -> Bool {
       var shake = HorizontalShake()
       for (i, x) in xs.enumerated() {
-        if shake.record(CGPoint(x: x, y: ys?[i] ?? 0), at: Double(i) * step) { return true }
+        let fired = shake.record(CGPoint(x: x, y: ys?[i] ?? 0), at: Double(i) * step,
+                                 sensitivity: sensitivity, dragConfirmed: i >= confirmedAt)
+        precondition(!fired || i >= confirmedAt)
+        if fired { return true }
       }
       return false
     }
@@ -22,6 +26,43 @@ enum ShakeTests {
     precondition(!detect([0, 100, 85, 103, 90, 105, 90]))
     precondition(!detect([70, 104, 142, 88, 142], ys: [56, 84, 114, 114, 120]))
     precondition(detect([70, 104, 142, 88, 196, 88], ys: [56, 84, 114, 114, 120, 114]))
+
+    // Sample two cycles at 3 Hz with the same 90 Hz cadence as Desktop.
+    let tick = 1.0 / 90
+    let phases = (0...60).map { CGFloat($0) * 2 * .pi / 30 }
+    let arcs = phases.map { (55 * sin($0)).rounded() }
+    let heights = phases.map { (20 * cos($0)).rounded() }
+    precondition(detect(arcs, step: tick, ys: heights, sensitivity: 0))
+    precondition(detect(arcs, step: tick, ys: heights))
+    precondition(!detect(arcs, step: tick, ys: heights, sensitivity: 0, confirmedAt: arcs.count))
+    let wide = phases.map { (90 * sin($0)).rounded() }
+    let tilted = phases.map { (27 * sin($0)).rounded() }
+    precondition(detect(wide, step: tick, ys: tilted, sensitivity: 0))
+    precondition(detect(wide, step: tick, ys: tilted))
+    precondition(!detect(tilted, step: tick, ys: wide, sensitivity: 0))
+    let small: [CGFloat] = [0, 15, -15, 15, -15, 15]
+    precondition(detect(small, sensitivity: 0))
+    precondition(!detect(small))
+
+    // The drag pasteboard changes at the first turn, 33 ms after mouse-down.
+    // Discarding the leading stroke would leave only one reversal.
+    let fast: [CGFloat] = [0, 16, 32, 48, 26, 4, -18, 0, 18]
+    precondition(detect(fast, step: tick, confirmedAt: 3))
+    precondition(!detect(Array(fast.dropFirst(3)), step: tick))
+
+    // A late confirmation can arrive while the pointer is stationary.
+    var pending = HorizontalShake()
+    for (i, x) in fast.enumerated() {
+      precondition(!pending.record(CGPoint(x: x, y: 0), at: Double(i) * tick, dragConfirmed: false))
+    }
+    var stale = pending
+    let end = CGPoint(x: fast.last!, y: 0)
+    let confirmation = Double(fast.count) * tick
+    precondition(pending.record(end, at: confirmation, dragConfirmed: true))
+    precondition(!pending.record(end, at: confirmation + tick, dragConfirmed: true))
+    precondition(!stale.record(end, at: confirmation + 0.3, dragConfirmed: true))
+    print("PASS · curved and tilted shakes, sensitivity and delayed drag confirmation")
+
     let bounds = CGRect(x: -1280, y: 0, width: 1280, height: 800)
     for point in [CGPoint(x: -1279, y: 2), CGPoint(x: -2, y: 790), CGPoint(x: -622, y: 510)] {
       let frame = ShakeTarget.frame(at: point, in: bounds)

@@ -1017,6 +1017,7 @@ struct IslandTests {
     try checkRecovery(in: scratch, note: note.files[0], image: qr.files[0])
     try WorkspaceRegressionTests.run(in: scratch)
     checkDragRegression()
+    try checkShakeDrop(in: scratch)
     try await checkExportRegression(in: scratch)
     try await ClipboardRegressionTests.run()
     try await checkSearchRegression(in: output)
@@ -1748,6 +1749,109 @@ final class FixtureDrag: NSObject, NSDraggingInfo {
 }
 
 extension IslandTests {
+  static func checkShakeDrop(in scratch: URL) throws {
+    guard let screen = NSScreen.main else { preconditionFailure("Missing display for shake drop") }
+    let defaults = UserDefaults.standard
+    let saved = ["Islet.interface.v1", "showInFullScreen", "capsuleEnabled", "fixedScreen", "quietApps"]
+      .map { ($0, defaults.object(forKey: $0)) }
+    defer { for (key, value) in saved { defaults.set(value, forKey: key) } }
+
+    let desktop = Desktop()
+    let model = desktop.model
+    desktop.panel = IslandPanel(contentRect: .zero, styleMask: [.borderless], backing: .buffered, defer: false)
+    desktop.panel.model = model
+    desktop.fullScreenFixture = screen
+    func finishDrag() {
+      desktop.shakePanel?.orderOut(nil)
+      desktop.sensors.forEach { $0.orderOut(nil) }
+      desktop.endTracking()
+    }
+    defer {
+      finishDrag()
+      desktop.capsule?.orderOut(nil)
+      desktop.panel.orderOut(nil)
+    }
+    var profile = SettingsStore()
+    profile.automatic = true
+    profile.shakeEnabled = true
+    profile.sensitivity = 0
+    profile.motion = false
+    model.profile = profile
+    model.quietApps = [:]
+    model.fixedScreen = screen.isletID
+    model.capsuleEnabled = true
+    model.error = "Badge fixture"
+    desktop.installBadge()
+    let strip = TopDropTarget.strip(in: screen.frame, size: model.cardSize)
+    model.avoidFullScreen = false
+    desktop.refreshBadge()
+    precondition(desktop.capsule?.isVisible == true)
+    desktop.armSensors()
+    let sensor = desktop.sensors.first { $0.frame.contains(NSPoint(x: strip.midX, y: strip.midY)) }
+    precondition((sensor?.contentView as? DropArea)?.compact == false)
+    finishDrag()
+
+    model.avoidFullScreen = true
+    desktop.refreshBadge()
+    precondition(desktop.capsule?.isVisible == false)
+    func shake(at y: CGFloat) {
+      let generation = desktop.dragGeneration
+      // The first stroke ends when the drag pasteboard finally changes.
+      let offsets: [CGFloat] = [0, 10, 20, 30, 12, -6, 3, 12, 15]
+      for (i, x) in offsets.enumerated() {
+        let point = NSPoint(x: screen.frame.midX + x, y: y)
+        desktop.sampleDrag(at: point, generation: i < 3 ? generation : generation + 1, now: Double(i) / 90)
+        precondition(desktop.dragActive == (i >= 3))
+        precondition(!desktop.panel.isVisible && !desktop.temporary)
+        if i < 3 || !model.shakeEnabled { precondition(desktop.shakePanel == nil) }
+      }
+      // Other displays may still have automatic receivers.
+      precondition(!desktop.sensors.contains { $0.frame.contains(NSPoint(x: strip.midX, y: strip.midY)) })
+    }
+    model.shakeEnabled = false
+    shake(at: strip.midY)
+    finishDrag()
+    model.shakeEnabled = true
+    shake(at: screen.frame.midY)
+    precondition(desktop.shakePanel?.isVisible == true)
+    finishDrag()
+    shake(at: strip.midY)
+    guard let receiver = desktop.shakePanel, receiver.isVisible, let area = receiver.contentView as? DropArea
+    else { preconditionFailure("A full-screen top edge must still accept an explicit shake") }
+    func containsScroll(_ view: NSView) -> Bool {
+      view is NSScrollView || view is NSScroller || view.subviews.contains(where: containsScroll)
+    }
+    area.layoutSubtreeIfNeeded()
+    precondition(area.compact && !containsScroll(area))
+    precondition(area.bounds.size == receiver.frame.size)
+    precondition(!area.subviews.isEmpty && area.subviews.allSatisfy { $0.frame == area.bounds })
+    precondition(area.shakeAnimation?.enabled == false)
+    let motion = ShakeAnimation(enabled: true)
+    let now = ProcessInfo.processInfo.systemUptime
+    let phase = motion.phase(at: now)
+    let steady = motion.phase(at: now + 0.1)
+    motion.target(true, now: now)
+    precondition(motion.phase(at: now) == phase && motion.phase(at: now + 0.1) > steady)
+    motion.accept(now: now)
+    precondition(motion.collapse(at: now) == 0 && motion.collapse(at: now + 0.3) == 1)
+    let url = scratch.appendingPathComponent("shake-\(UUID().uuidString).txt")
+    try Data("shake".utf8).write(to: url)
+    defer { try? FileManager.default.removeItem(at: url) }
+    let board = NSPasteboard.withUniqueName()
+    defer { board.releaseGlobally() }
+    precondition(board.writeObjects([url as NSURL]))
+    let drag = FixtureDrag(board)
+    precondition(area.draggingEntered(drag) == .copy && !model.hover)
+    precondition(area.shakeAnimation?.targeted == true)
+    area.draggingExited(drag)
+    precondition(area.shakeAnimation?.targeted == false)
+    precondition(area.draggingEntered(drag) == .copy)
+    precondition(area.prepareForDragOperation(drag) && area.performDragOperation(drag))
+    precondition(desktop.dropCommitted && model.files == [url])
+    precondition(area.shakeAnimation?.acceptedAt == nil && receiver.ignoresMouseEvents)
+    print("PASS · full-screen shake drop, delayed drag confirmation and passive receiver suppression")
+  }
+
   static func checkSearchFocusLoss(_ commands: CommandPalette) async throws {
     // A delayed resignation for a previous window must never close its replacement.
     guard let previous = commands.preparePanel(nil) else {

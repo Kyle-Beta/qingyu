@@ -1,6 +1,6 @@
 import AppKit
 
-/// Inspect a rolling slice of one system drag. A single correction, a long
+/// Inspect a rolling slice of one mouse press. A single correction, a long
 /// straight drag, slow wandering and vertical scrolling must not fire.
 struct HorizontalShake {
   private struct Sample {
@@ -8,15 +8,24 @@ struct HorizontalShake {
     let time: TimeInterval
   }
   private var samples: [Sample] = []
+  private var pending = false
 
-  mutating func record(_ point: CGPoint, at time: TimeInterval, sensitivity: Int = 1) -> Bool {
-    let factor: CGFloat = sensitivity == 0 ? 0.72 : sensitivity == 2 ? 1.45 : 1
+  mutating func record(
+    _ point: CGPoint, at time: TimeInterval, sensitivity: Int = 1, dragConfirmed: Bool = true
+  ) -> Bool {
+    let factor: CGFloat = sensitivity == 0 ? 0.7 : sensitivity == 2 ? 1.45 : 1
     if let last = samples.last, time - last.time > 0.22 || time < last.time {
       samples.removeAll(keepingCapacity: true)
     }
     samples.removeAll { time - $0.time > 0.72 }
-    if let last = samples.last, last.point == point { return false }
-    samples.append(Sample(point: point, time: time))
+    if samples.last?.point != point {
+      samples.append(Sample(point: point, time: time))
+      pending = true
+    }
+    // The drag pasteboard can change several frames after movement starts.
+    // Keep the initial stroke but never act on a mouse press alone.
+    guard dragConfirmed, pending else { return false }
+    pending = false
     guard samples.count >= 4 else { return false }
 
     // Walk backwards from the current position to the two latest turns.
@@ -29,11 +38,11 @@ struct HorizontalShake {
     var turns = 0
     var low = point.y
     var high = point.y
+    var verticalLimit: CGFloat = 52
     for sample in samples.dropLast().reversed() {
       let x = sample.point.x
       low = min(low, sample.point.y)
       high = max(high, sample.point.y)
-      if high - low > 52 { return false }
       if direction == 0 {
         if abs(x - peak) < 10 * factor { continue }
         direction = x > peak ? 1 : -1
@@ -42,9 +51,12 @@ struct HorizontalShake {
         peak = x
         peakY = sample.point.y
       } else if abs(x - peak) >= 13 * factor {
+        guard turns < 2 else { return false }
         let width = abs(peak - previous)
         guard width >= (turns == 0 ? 20 : 42) * factor else { return false }
         guard abs(peakY - previousY) <= width * 0.46 + 2 else { return false }
+        // A wide, slightly tilted shake can span more than 52 vertical points.
+        if turns == 1 { verticalLimit = max(verticalLimit, width * 0.46 + 2) }
         turns += 1
         direction = -direction
         previous = peak
@@ -53,9 +65,10 @@ struct HorizontalShake {
         peakY = sample.point.y
       }
       if turns == 2, abs(peak - previous) >= 30 * factor {
-        // The approach into a folder can end in a small back-and-forth
-        // correction. A diagonal approach is not the first shake stroke.
-        return abs(peakY - previousY) <= abs(peak - previous) * 0.46 + 2
+        guard high - low <= verticalLimit else { return false }
+        // A curved turnaround can be steep near its tip. Look back along
+        // this same stroke before ruling out a horizontal approach.
+        if abs(peakY - previousY) <= abs(peak - previous) * 0.46 + 2 { return true }
       }
     }
     return false

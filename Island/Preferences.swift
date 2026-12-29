@@ -595,6 +595,7 @@ struct PreferencesView: View {
       Toggle("指针悬停在胶囊上时展开", isOn: $model.hoverExpand)
         .disabled(!model.capsuleEnabled)
       Toggle("全屏时隐藏自动提示", isOn: $model.avoidFullScreen)
+        .help("全屏时隐藏胶囊和顶部自动接收区。拖着文件左右摇动仍可唤出接收区。")
       Toggle("播放展开、收起和切换动画", isOn: $model.motion)
     }
   }
@@ -695,6 +696,7 @@ struct PreferencesView: View {
     Section("接收文件") {
       Toggle("拖到屏幕顶部时展开", isOn: $model.automatic)
       Toggle("拖动时左右摇动鼠标唤出接收区", isOn: $model.shakeEnabled)
+        .help("拖着文件左右来回摇动，看到「松手放入轻屿」后松手。全屏时也可使用。")
       LabeledContent("摇动幅度") {
         Picker("摇动幅度", selection: $model.sensitivity) {
           Text("轻摇").tag(0)
