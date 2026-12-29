@@ -62,7 +62,7 @@ enum ClipPayload: Equatable, Codable {
     }
     if matches(value) { return nil }
     // Canonically equivalent strings can contain different credential bytes.
-    if let url, !url.utf8.elementsEqual(value.utf8), matches(url) { return nil }
+    if let url, !ClipItem.sameUTF8(url, value), matches(url) { return nil }
     var safe = formats
     for (type, data) in formats {
       switch data.withUnsafeBytes({ screenFormat($0.bindMemory(to: UInt8.self), type) }) {
@@ -1175,6 +1175,14 @@ struct ClipItem: Identifiable {
       b.utf8.withContiguousStorageIfAvailable { right in
         guard !left.isEmpty else { return true }
         guard let lhs = left.baseAddress, let rhs = right.baseAddress else { return false }
+        if lhs == rhs { return true }
+        // Long copies often share a template with a different suffix. Reject
+        // those before paging through the prefix, but compare every byte on a hit.
+        if left.count >= 256 {
+          let prefix = left.count - 64
+          guard memcmp(lhs + prefix, rhs + prefix, 64) == 0 else { return false }
+          return memcmp(lhs, rhs, prefix) == 0
+        }
         return memcmp(lhs, rhs, left.count) == 0
       } ?? a.utf8.elementsEqual(b.utf8)
     } ?? a.utf8.elementsEqual(b.utf8)
@@ -1830,7 +1838,7 @@ final class ClipHistory: ObservableObject {
     // file URL while serving pixels, without changing ownership or types.
     if let url {
       guard let currentURL = first.string(forType: .URL),
-        currentURL.utf8.elementsEqual(url.utf8) else { return }
+        ClipItem.sameUTF8(currentURL, url) else { return }
     } else if case .files(let urls) = item.payload {
       // The original native URLs have already been screened. Require the
       // same bytes in the same order without parsing every address again.
@@ -1988,7 +1996,7 @@ final class ClipHistory: ObservableObject {
     guard stillReading(revision), let live = board.readObjects(forClasses: [NSURL.self],
       options: [.urlReadingFileURLsOnly: true]) as? [URL], stillReading(revision),
       live.count == urls.count else { return false }
-    return zip(live, urls).allSatisfy { $0.absoluteString.utf8.elementsEqual($1.absoluteString.utf8) }
+    return zip(live, urls).allSatisfy { ClipItem.sameUTF8($0.absoluteString, $1.absoluteString) }
   }
 
   // An owner can update a representation in place. The pasteboard server can
@@ -2049,7 +2057,7 @@ final class ClipHistory: ObservableObject {
       // then compare the bytes without Unicode normalization.
       func same(_ value: String?, _ expected: String) -> Bool {
         guard let value, value.utf16.count == expected.utf16.count else { return false }
-        return Data(value.utf8) == Data(expected.utf8)
+        return ClipItem.sameUTF8(value, expected)
       }
       let current = link == nil ? nil : first.string(forType: .URL)
       guard active() else { return false }
@@ -2257,9 +2265,9 @@ final class ClipHistory: ObservableObject {
     // screened are the only ones eligible for publication and backup.
     nonisolated func sameBytes(as other: Self) async -> Bool {
       !Task.isCancelled && bytes == other.bytes && types == other.types
-        && value.utf8.elementsEqual(other.value.utf8)
+        && ClipItem.sameUTF8(value, other.value)
         && (url == nil) == (other.url == nil)
-        && (url ?? "").utf8.elementsEqual((other.url ?? "").utf8)
+        && ClipItem.sameUTF8(url ?? "", other.url ?? "")
         && formats == other.formats
     }
 

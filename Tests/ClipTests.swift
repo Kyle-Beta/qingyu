@@ -350,6 +350,20 @@ struct ClipTests {
         precondition(ClipItem.sameUTF8(a, bridged) == a.utf8.elementsEqual(bridged.utf8))
       }
     }
+    // Check the entire split point, including a changed byte outside the
+    // fast rejection suffix. Equal ends must never make two copies equal.
+    for count in [255, 256, 257, 4096, 131_072] {
+      let bytes = [UInt8](repeating: 97, count: count)
+      let a = String(decoding: bytes, as: UTF8.self)
+      let identical = String(decoding: bytes, as: UTF8.self)
+      precondition(ClipItem.sameUTF8(a, identical))
+      for position in [0, count / 2, count - 65, count - 64, count - 1] {
+        var modified = bytes
+        modified[position] = 0
+        let b = String(decoding: modified, as: UTF8.self)
+        precondition(!ClipItem.sameUTF8(a, b) && !ClipItem.sameUTF8(b, a))
+      }
+    }
     func comparisonItem(_ text: String, _ url: String? = nil, _ formats: [String: Data] = [:]) -> ClipItem {
       ClipItem(kind: url == nil ? .text : .link, title: text, detail: "", searchable: text,
                payload: .text(text, url: url, formats: formats), byteCount: text.utf8.count + (url?.utf8.count ?? 0))
@@ -358,6 +372,10 @@ struct ClipTests {
     precondition(!comparisonItem("café").matches(comparisonItem("cafe\u{301}")))
     precondition(comparisonItem("https://a.example").matches(comparisonItem("https://a.example", "https://a.example")))
     precondition(!comparisonItem("same", "https://a.example").matches(comparisonItem("same", "https://b.example")))
+    let longText = String(repeating: "文", count: 1_000)
+    let commonURL = "https://example.org/" + String(repeating: "x", count: 500)
+    precondition(!comparisonItem(longText, commonURL + "a").matches(comparisonItem(longText, commonURL + "b")))
+    precondition(!comparisonItem("a" + longText, commonURL).matches(comparisonItem("b" + longText, commonURL)))
     print("PASS · fast exact UTF-8 comparison preserves rich-copy deduplication and raw URL identity")
     let board = NSPasteboard.withUniqueName()
     defer { board.releaseGlobally() }
