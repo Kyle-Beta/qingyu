@@ -826,7 +826,7 @@ final class ClipboardController: NSObject, NSWindowDelegate {
   private let preview = ClipPicturePanel()
   var previewID: UUID? { preview.currentID }
   private var origin: NSRunningApplication?
-  private let relay = PasteRelay()
+  private lazy var relay = PasteRelay(notice: model.notice)
   private var backup: ClipBackup?
   private weak var localEditor: NSTextView?
   var isVisible: Bool { window?.isVisible == true }

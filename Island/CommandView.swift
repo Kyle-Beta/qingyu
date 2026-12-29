@@ -125,7 +125,7 @@ struct CommandView: View {
         focus = true
       } label: {
         IslandToolGlyph(symbol: "xmark")
-      }.buttonStyle(.plain).accessibilityLabel("移除待处理内容")
+      }.buttonStyle(.plain).accessibilityLabel("移除待处理内容").help("移除内容并返回搜索")
     }
     .padding(.leading, 10).padding(.trailing, 2).frame(height: 32)
     .background(.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 8))
@@ -193,7 +193,7 @@ struct CommandView: View {
         .onChange(of: state.index) {
           if state.rows.indices.contains(state.index) { proxy.scrollTo(state.rows[state.index].id) }
         }
-        .onChange(of: state.rows.map(\.id)) {
+        .onChange(of: state.rows.map(\.id), initial: true) {
           if state.rows.indices.contains(state.index) {
             proxy.scrollTo(state.rows[state.index].id, anchor: .top)
           }
@@ -219,7 +219,20 @@ struct CommandView: View {
         HStack(spacing: 10) {
           Image(systemName: item.icon).font(.system(size: 14, weight: .medium))
             .foregroundStyle(active ? ButtonTheme.current.color : Color.secondary).frame(width: 20)
-          Text(verbatim: item.title).lineLimit(1).font(.system(size: 14))
+          if let location = item.location {
+            VStack(alignment: .leading, spacing: 1) {
+              Text(verbatim: item.title).font(.system(size: 14)).truncationMode(.middle)
+              HStack(spacing: 4) {
+                Text(verbatim: location.group).layoutPriority(1)
+                Text("·")
+                Text(verbatim: location.folder).truncationMode(.head)
+              }.font(.system(size: 11)).foregroundStyle(.secondary)
+            }
+            .lineLimit(1)
+            .help(location.group + " · " + location.folder)
+          } else {
+            Text(verbatim: item.title).lineLimit(1).font(.system(size: 14))
+          }
           Spacer(minLength: 8)
           Text(hint(item)).lineLimit(1).foregroundStyle(.secondary).font(.system(size: 12))
             .layoutPriority(1)
@@ -271,7 +284,8 @@ struct CommandView: View {
     case .split(nil): return state.model.profile.splitWithOption ? "按住 Option（⌥）" : "打开轮盘"
     case .ai: return state.scope == .assistant ? "" : "直接发送"
     case .process(.jpg):
-      return state.model.limit == 0 ? "不限大小" : "每张 ≤ \(state.model.limit/1000) KB"
+      let size = state.model.limit == 0 ? "不限大小" : "每张 ≤ \(state.model.limit/1000) KB"
+      return state.input == nil ? fileHint + " · " + size : size
     case .useText: return "识别内容"
     case .process(let action) where state.input == nil:
       if [.translate, .qr, .note].contains(action) {
@@ -280,10 +294,15 @@ struct CommandView: View {
       fallthrough
     case .ocr, .rename, .share:
       if state.input != nil { return "" }
-      return state.model.entries.isEmpty
-        ? "选择文件…" : "当前暂存 · " + String(state.model.entries.count) + " 项"
+      return fileHint
     default: return state.favorites.contains(item.id) ? "" : state.section(item)
     }
+  }
+
+  private var fileHint: String {
+    let count = state.model.activeEntries.count
+    if count == 0 { return "选择文件…" }
+    return state.model.selectionIDs.isEmpty ? "当前暂存 · \(count) 项" : "已选 \(count) 项"
   }
 
   private func ai(_ name: String) -> some View {

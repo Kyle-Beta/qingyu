@@ -84,6 +84,21 @@ extension Model {
     return live.attention != nil || live.webFlash != nil || !live.failures.isEmpty || !showShelfBadge
   }
 
+  // A progress indicator and the shelf remain at the user's chosen position.
+  // Only actionable results and alerts take the notification slot.
+  var badgeNotice: (title: String, message: String)? {
+    if !busy && !error.isEmpty { return ("Islet · 暂存", "点按查看提示") }
+    guard badgeShowsLive else { return nil }
+    let title: String
+    if live.attention != nil { title = "待处理" }
+    else if !live.failures.isEmpty { title = "任务异常" }
+    else if let message = live.webFlash {
+      return ("Islet · 网页提醒", String(message.dropFirst(IslandLive.webPrefix.count)))
+    } else if live.jobs.isEmpty { title = "任务完成" }
+    else { return nil }
+    return ("Islet · " + title, live.badge)
+  }
+
   var hasBadgeContent: Bool {
     busy || !error.isEmpty || live.active || showShelfBadge
   }
@@ -99,14 +114,33 @@ struct ShelfBadge: View {
   init(model: Model) { self.model = model; self.live = model.live }
   @ObservedObject var model: Model
   var body: some View {
-    let compact = model.minimalCapsule
     let showsLive = model.badgeShowsLive
     let page = showsLive ? live.badgePage : nil
     let activate: () -> Void = {
       if let page { model.openWebReminder(page) } else { model.present() }
     }
     let draggable = !model.busy && !showsLive && model.error.isEmpty && !model.files.isEmpty
-    HStack(spacing: compact ? 6 : 9) {
+    Group {
+      if let notice = model.badgeNotice {
+        NoticeBanner(title: notice.title, message: notice.message)
+          .background(GlassBackdrop(radius: 20))
+      } else {
+        capsule(showsLive: showsLive)
+          .background(GlassBackdrop(radius: .greatestFiniteMagnitude))
+      }
+    }
+    .overlay(
+      DragSource(
+        urls: draggable ? model.files : [], onClick: activate, onSuccess: model.finishDrag)
+    )
+    .help(page != nil ? "打开提醒网页" : draggable ? "点击展开，拖动胶囊可取出全部项目" : "点击展开轻屿")
+    .accessibilityElement(children: .combine)
+    .accessibilityAction { activate() }
+  }
+
+  private func capsule(showsLive: Bool) -> some View {
+    let compact = model.minimalCapsule
+    return HStack(spacing: compact ? 6 : 9) {
       if model.busy && !showsLive {
         ZStack {
           Circle().stroke(Color(nsColor: .separatorColor), lineWidth: 3)
@@ -117,19 +151,10 @@ struct ShelfBadge: View {
         Text(model.operation?.info.0 ?? "处理中")
         Spacer()
         Text("\(Int(model.progress*100))%").monospacedDigit()
-      } else if !model.error.isEmpty {
-        Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
-        Text("查看提示")
-        Spacer(minLength: 0)
-        Image(systemName: "chevron.down").foregroundStyle(.secondary)
       } else if showsLive {
-        if let attention = live.attention {
-          Image(systemName: "bell.badge.fill").foregroundStyle(.orange)
-          Text(attention).minimumScaleFactor(0.82)
-          Spacer(minLength: 0)
-        } else {
-          LiveBadge(live: live)
-        }
+        Image(systemName: "terminal").foregroundStyle(ButtonTheme.current.color)
+        Text(live.badge).monospacedDigit().minimumScaleFactor(0.8)
+        Spacer(minLength: 0)
       } else if model.files.isEmpty {
         Image(systemName: "note.text").foregroundStyle(ButtonTheme.current.color)
         Text("文字草稿")
@@ -151,7 +176,7 @@ struct ShelfBadge: View {
             }
           }
         }.frame(width: 37)
-        Text(model.outcome == nil ? "\(model.entries.count) 项" : "已完成").fontWeight(.medium)
+        Text("\(model.files.count) 项").fontWeight(.medium)
         Spacer(minLength: 1)
         Label("拖出", systemImage: "arrow.up.right").font(.system(size: 11, weight: .medium))
           .foregroundStyle(ButtonTheme.current.color)
@@ -161,13 +186,6 @@ struct ShelfBadge: View {
     .font(.system(size: compact ? 12 : 13, weight: .medium)).padding(.horizontal, compact ? 11 : 14)
     .frame(width: model.badgeSize.width, height: model.badgeSize.height)
     .foregroundStyle(Color(nsColor: .labelColor))
-    .overlay(
-      DragSource(
-        urls: draggable ? model.files : [], onClick: activate, onSuccess: model.finishDrag)
-    )
-    .help(page != nil ? "打开提醒网页" : draggable ? "点击展开，拖动胶囊可取出全部项目" : "点击展开轻屿")
-    .accessibilityElement(children: .combine)
-    .accessibilityAction { activate() }
   }
 }
 
@@ -195,7 +213,6 @@ extension Desktop {
     host.sizingOptions = []
     host.frame = area.bounds
     host.autoresizingMask = [.width, .height]
-    area.addGlass(radius: .greatestFiniteMagnitude)
     area.addSubview(host)
     badge.contentView = area
     badge.setFrame(frame, display: true)
@@ -224,12 +241,27 @@ extension Desktop {
 
   func refreshBadge() {
     guard let capsule else { return }
-    defer { setInteractionRate(fast: panel.isVisible || capsule.isVisible) }
+    defer {
+      model.notice.reposition()
+      setInteractionRate(fast: panel.isVisible || capsule.isVisible)
+    }
     guard !panel.isVisible, model.capsuleEnabled, model.allowBadge, !model.sharing, !model.capture.selecting,
       model.hasBadgeContent,
       let display = model.preferredScreen ?? NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) ?? lastScreen ?? NSScreen.main, !obscured(display)
     else {
       if capsule.isVisible { capsule.orderOut(nil) }
+      return
+    }
+    if model.badgeNotice != nil {
+      guard !model.notice.suspended else { capsule.orderOut(nil); return }
+      let rect = BriefNotice.frame(in: BriefNotice.area(on: display))
+      let entering = !capsule.isVisible || capsule.frame.size != rect.size
+      if capsule.frame != rect { capsule.setFrame(rect, display: true) }
+      if entering {
+        capsule.contentView?.layer?.removeAnimation(forKey: "islandSpring")
+        BriefNotice.animateIn(capsule, model: model)
+      }
+      if !capsule.isVisible { capsule.orderFrontRegardless() }
       return
     }
     let top = display.frame.maxY
@@ -239,6 +271,7 @@ extension Desktop {
     let x = display.visibleFrame.minX + 12 + space * CGFloat(model.profile.position + 100) / 200
     let origin = NSPoint(x: floor(x), y: top - gap - size.height)
     if capsule.frame.size != size {
+      capsule.contentView?.layer?.removeAnimation(forKey: "noticeIn")
       capsule.setFrame(NSRect(origin: origin, size: size), display: true)
     } else {
       capsule.setFrameOrigin(origin)
@@ -260,7 +293,7 @@ extension Desktop {
     }
     let point = NSEvent.mouseLocation
     let now = ProcessInfo.processInfo.systemUptime
-    if capsule.isVisible && capsule.frame.contains(point) && model.hoverExpand && !(model.badgeShowsLive && model.live.badgePage != nil) {
+    if capsule.isVisible && capsule.frame.contains(point) && model.hoverExpand && model.badgeNotice == nil {
       if let since = hoverSince {
         if now - since > 0.32 { show(on: capsule.screen, peek: true) }
       } else {

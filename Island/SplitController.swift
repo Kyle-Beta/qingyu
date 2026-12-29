@@ -714,20 +714,6 @@ final class SplitController: NSObject, ObservableObject, NSWindowDelegate {
 
   private func showMessage(_ message: String) {
     dismiss()
-    guard let screen = NSScreen.main else { return }
-    let host = NSHostingView(rootView: Text(message).padding(.horizontal, 18).padding(.vertical, 12)
-      .background(.regularMaterial, in: Capsule()).fixedSize())
-    let size = host.fittingSize
-    let rect = CGRect(x: screen.visibleFrame.midX - size.width/2, y: screen.visibleFrame.minY + 60,
-                      width: size.width, height: size.height)
-    let w = NSPanel(contentRect: rect, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
-    w.contentView = host
-    w.hidesOnDeactivate = false
-    w.ignoresMouseEvents = true
-    w.level = .floating
-    w.backgroundColor = .clear
-    w.isOpaque = false
-    w.orderFrontRegardless()
-    DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) { w.orderOut(nil) }
+    desktop.model.notice.show(message, for: .split)
   }
 }

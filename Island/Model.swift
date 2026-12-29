@@ -14,7 +14,7 @@ final class Model: NSObject, ObservableObject, NSSharingServiceDelegate {
   var shareItems: [Any] {
     if let outcome { return outcome.files }
     if editing { return draft.isEmpty ? [] : [draft] }
-    return shelfURLs
+    return activeURLs
   }
   var hasShareItems: Bool {
     if let outcome { return !outcome.files.isEmpty }
@@ -63,7 +63,7 @@ final class Model: NSObject, ObservableObject, NSSharingServiceDelegate {
       if action == .browse { settings.password = typed }
       archiveScreen = action
       if action == .zip {
-        settings.name = entries.count == 1 ? ArchiveSettings.basename(entries[0].url) : "文件合集"
+        settings.name = activeEntries.count == 1 ? ArchiveSettings.basename(activeEntries[0].url) : "文件合集"
       } else {
         start(.browse)
       }
@@ -183,7 +183,71 @@ final class Model: NSObject, ObservableObject, NSSharingServiceDelegate {
   @Published var hotkeyFailed = false
   var openHistory = {}
   var openClipSettings = {}
+  // The cursor also tracks imports and Quick Look. Only explicit selections
+  // narrow a batch, so dropping several files still processes them together.
   @Published var selectedID: UUID?
+  @Published private(set) var selectionIDs = Set<UUID>()
+  private var selectionAnchor: UUID?
+  private(set) var activeEntries: [Entry] = []
+  private(set) var activeURLs: [URL] = []
+  private var entryIndices = [UUID: Int]()
+
+  private func updateActiveFiles() {
+    let previous = activeEntries
+    if selectionIDs.isEmpty {
+      activeEntries = entries
+      activeURLs = shelfURLs
+    } else {
+      activeEntries = entries.filter { selectionIDs.contains($0.id) }
+      activeURLs = activeEntries.map(\.url)
+    }
+    if !settings.password.isEmpty, Set(previous.map(\.id)) != Set(activeEntries.map(\.id)) {
+      settings.password = ""
+    }
+    let kinds = activeEntries.map(\.kind)
+    fileActions = Action.options(for: kinds)
+    fileRecommendation = ActionRecommendation(kinds: kinds, draft: nil)
+  }
+
+  private func setSelection(_ ids: Set<UUID>, focus: UUID?, anchor: UUID?) {
+    hoveredID = nil
+    selectionAnchor = anchor
+    if selectedID != focus { selectedID = focus }
+    guard selectionIDs != ids else { return }
+    selectionIDs = ids
+    updateActiveFiles()
+  }
+
+  func selectFile(_ id: UUID, modifiers: NSEvent.ModifierFlags = []) {
+    guard canFindFile, let index = entryIndices[id] else { return }
+    if fileSearch != nil {
+      selectedID = id
+      return
+    }
+    let anchor = selectionAnchor ?? selectedID ?? id
+    if modifiers.contains(.shift), let start = entryIndices[anchor] {
+      let range = entries[min(start, index)...max(start, index)].map(\.id)
+      var ids = modifiers.contains(.command) ? selectionIDs : []
+      ids.formUnion(range)
+      setSelection(ids, focus: id, anchor: anchor)
+    } else if modifiers.contains(.command) {
+      var ids = selectionIDs
+      if !ids.insert(id).inserted { ids.remove(id) }
+      let focus = ids.contains(id) ? id : activeEntries.last(where: { ids.contains($0.id) })?.id
+      setSelection(ids, focus: focus, anchor: focus)
+    } else {
+      setSelection([id], focus: id, anchor: id)
+    }
+  }
+
+  func selectAllFiles() {
+    guard canFindFile, fileSearch == nil else { return }
+    setSelection(Set(entryIndices.keys), focus: selectedID ?? entries.first?.id, anchor: entries.first?.id)
+  }
+
+  func deselectFiles() {
+    setSelection([], focus: selectedID, anchor: nil)
+  }
   var hoveredID: UUID?
   var quickAI: (String,String) -> String? = { _,_ in nil }
   var openCommands: (CommandInput?) -> Void = { _ in }
@@ -200,8 +264,20 @@ final class Model: NSObject, ObservableObject, NSSharingServiceDelegate {
   var resultReady = {}
   var failureReady = {}
   var files: [URL] { outcome?.files ?? shelfURLs }
-  // A search locates a file without changing the order or the inputs to a batch operation.
-  @Published var fileSearch: String? { didSet { updateMatches() } }
+  // Filtering alone never changes the batch. Return selects the located file.
+  private var cursorBeforeSearch: UUID?
+  @Published var fileSearch: String? {
+    didSet {
+      if oldValue == nil, fileSearch != nil { cursorBeforeSearch = selectedID }
+      if oldValue != nil, fileSearch == nil {
+        if let cursorBeforeSearch, entryIndices[cursorBeforeSearch] != nil {
+          selectedID = cursorBeforeSearch
+        }
+        cursorBeforeSearch = nil
+      }
+      updateMatches()
+    }
+  }
   @Published private(set) var searchFocusRequest = 0
   private(set) var reorderCount = 0
   private(set) var matches: [Entry] = []
@@ -226,42 +302,41 @@ final class Model: NSObject, ObservableObject, NSSharingServiceDelegate {
       selectedID = first.id
     }
   }
-  func stepSelection(_ direction: Int) {
+  func stepSelection(_ direction: Int, extending: Bool = false) {
     guard canFindFile, direction == -1 || direction == 1 else { return }
     let list = fileSearch == nil ? entries : matches
     guard !list.isEmpty else { return }
-    let index = list.firstIndex(where: { $0.id == selectedID }) ?? (direction > 0 ? -1 : list.count)
+    let current = fileSearch == nil ? selectedID.flatMap { entryIndices[$0] }
+      : list.firstIndex(where: { $0.id == selectedID })
+    let index = current ?? (direction > 0 ? -1 : list.count)
     hoveredID = nil
-    selectedID = list[min(max(0, index + direction), list.count - 1)].id
+    selectFile(list[min(max(0, index + direction), list.count - 1)].id,
+               modifiers: extending ? .shift : [])
   }
   func locateFile(_ id: UUID) {
     guard fileSearch != nil, matches.contains(where: { $0.id == id }) else { return }
     hoveredID = nil
-    selectedID = id
     fileSearch = nil
+    selectFile(id)
   }
   var previewIndex: Int {
     if outcome != nil { return 0 }
-    return entries.firstIndex(where: { $0.id == (hoveredID ?? selectedID) }) ?? 0
+    return (hoveredID ?? selectedID).flatMap { entryIndices[$0] } ?? 0
   }
   func removeWithUndo(_ ids: Set<UUID>) {
     guard !busy, !ids.isEmpty else { return }
     let removed = entries.enumerated().filter { ids.contains($0.element.id) }
     guard !removed.isEmpty else { return }
-    finishClear()
-    removedIndices = removed.map(\.offset)
-    cleared = .files(removed.map(\.element), selectedID, capture.image)
-    clearNotice = "已移出 \(removed.count) 个文件"
-    clearDeadline = Date().addingTimeInterval(10)
+    shelfUndo.record(.files(removed.map(\.element), positions: removed.map(\.offset),
+                            cursor: selectedID, selection: selectionIDs, image: capture.image), for: self)
     remove(ids)
-    expireUndo()
   }
   func remove(_ ids: Set<UUID>) {
     guard !busy else { return }
     closePreview()
     entries.removeAll { ids.contains($0.id) }
     if !previews.isEmpty { previews = previews.filter { !ids.contains($0.key) } }
-    if let selectedID, ids.contains(selectedID) { self.selectedID = nil }
+    if let selectedID, ids.contains(selectedID) { self.selectedID = selectionIDs.isEmpty ? nil : activeEntries.first?.id }
     if let hoveredID, ids.contains(hoveredID) { self.hoveredID = nil }
     if entries.isEmpty && !draft.isEmpty { editing = true }
     refreshCapsule()
@@ -278,11 +353,64 @@ final class Model: NSObject, ObservableObject, NSSharingServiceDelegate {
       removeWithUndo(Set(entries.filter { sent.contains($0.url) }.map(\.id)))
     }
   }
-  func copyShelf() {
-    guard !busy, !files.isEmpty else { return }
-    NSPasteboard.general.clearContents()
-    NSPasteboard.general.writeObjects(files as [NSURL])
+  let notice = BriefNotice()
+  // Keep a local confirmation for a visible shelf when banners are suppressed.
+  @Published private(set) var shelfFeedback = ""
+  private var feedbackExpiry: Task<Void, Never>?
+  func showShelfFeedback(_ message: String) {
+    feedbackExpiry?.cancel()
+    if !shelfFeedback.isEmpty { shelfFeedback = "" }
+    if message.isEmpty { notice.dismiss(.shelf); return }
+    guard !notice.show(message, for: .shelf) else { return }
+    shelfFeedback = message
+    feedbackExpiry = Task { [weak self] in
+      do { try await Task.sleep(for: .seconds(2)) } catch { return }
+      self?.shelfFeedback = ""
+    }
+  }
+
+  func copyShelf(all: Bool = false, write: ([URL]) -> Bool = { files in
+    let board = NSPasteboard.general
+    board.clearContents()
+    return board.writeObjects(files as [NSURL])
+  }) {
+    let batch = outcome?.files ?? (all ? shelfURLs : activeURLs)
+    guard !busy, !batch.isEmpty else { return }
+    guard write(batch) else {
+      showShelfFeedback("")
+      error = "未能复制文件，请重试。"
+      return
+    }
+    error = ""
     if !pinned { hide() }
+    showShelfFeedback("已复制 \(batch.count) 项")
+  }
+
+  func dragURLs(for id: UUID) -> [URL] {
+    guard let index = entryIndices[id] else { return [] }
+    if fileSearch == nil, selectionIDs.contains(id) { return activeURLs }
+    return [entries[index].url]
+  }
+
+  /// Move the exact dragged rows in shelf order. Reordering must never run
+  /// finishDrag, which can remove files after a successful external copy.
+  @discardableResult
+  func reorderFiles(from source: UUID, urls: [URL], around target: UUID, after: Bool) -> Bool {
+    guard canFindFile, canEditShelf, fileSearch == nil, !urls.isEmpty,
+          let targetIndex = entryIndices[target], urls == dragURLs(for: source) else { return false }
+    let ids: Set<UUID> = selectionIDs.contains(source) ? selectionIDs : [source]
+    guard !ids.contains(target) else { return false }
+    let moved = entries.filter { ids.contains($0.id) }
+    let split = targetIndex + (after ? 1 : 0)
+    var result = entries[..<split].filter { !ids.contains($0.id) }
+    result.append(contentsOf: moved)
+    result.append(contentsOf: entries[split...].filter { !ids.contains($0.id) })
+    guard !entries.elementsEqual(result, by: { $0 === $1 }) else { return true }
+    closePreview()
+    setSelection(ids, focus: source, anchor: source)
+    reorderCount &+= 1
+    entries = result
+    return true
   }
   private(set) var shelfURLs: [URL] = []
   private(set) var repeatedNames = Set<String>()
@@ -290,9 +418,12 @@ final class Model: NSObject, ObservableObject, NSSharingServiceDelegate {
   private(set) var fileRecommendation = ActionRecommendation(kinds: [], draft: nil)
   @Published var entries: [Entry] = [] {
     didSet {
-      if !settings.password.isEmpty, Set(oldValue.map(\.id)) != Set(entries.map(\.id)) {
-        settings.password = ""
+      entryIndices = Dictionary(uniqueKeysWithValues: entries.enumerated().map { ($1.id, $0) })
+      if !selectionIDs.isEmpty {
+        let remaining = selectionIDs.filter { entryIndices[$0] != nil }
+        if remaining != selectionIDs { selectionIDs = remaining }
       }
+      if let selectionAnchor, entryIndices[selectionAnchor] == nil { self.selectionAnchor = nil }
       shelfURLs = entries.map(\.url)
       var names = Set<String>()
       var repeated = Set<String>()
@@ -301,9 +432,7 @@ final class Model: NSObject, ObservableObject, NSSharingServiceDelegate {
         if !names.insert(name).inserted { repeated.insert(name) }
       }
       repeatedNames = repeated
-      let kinds = entries.map(\.kind)
-      fileActions = Action.options(for: kinds)
-      fileRecommendation = ActionRecommendation(kinds: kinds, draft: nil)
+      updateActiveFiles()
       if fileSearch != nil {
         if entries.isEmpty { fileSearch = nil } else { updateMatches() }
       }
@@ -315,6 +444,7 @@ final class Model: NSObject, ObservableObject, NSSharingServiceDelegate {
       let from = entries.firstIndex(where: { $0.id == id }),
       entries.indices.contains(from + step) else { return }
     hoveredID = nil
+    if !selectionIDs.isEmpty && !selectionIDs.contains(id) { selectFile(id) }
     selectedID = id
     reorderCount &+= 1
     entries.swapAt(from, from + step)
@@ -487,95 +617,81 @@ final class Model: NSObject, ObservableObject, NSSharingServiceDelegate {
     if folder { outputRoot = url } else { add(panel.urls) }
   }
 
-  private enum Cleared {
-    case text(String)
-    case files([Entry], UUID?, URL?)
-  }
-  private var cleared: Cleared?
-  private var removedIndices: [Int]?
+  let shelfUndo = ShelfUndo()
   var referencedFiles: [URL] {
     var urls = shelfURLs + (outcome?.files ?? [])
     urls += parked.values.flatMap { $0.entries.map(\.url) }
-    if case .files(let old, _, _) = cleared { urls += old.map(\.url) }
+    urls += shelfUndo.retained.map(\.url)
     return urls
   }
-  private var expiry: Task<Void, Never>?
   @Published private(set) var clearNotice = ""
   private(set) var clearDeadline = Date.distantPast
+  func updateUndoNotice(_ step: ShelfUndo.Step?, count: Int) {
+    clearDeadline = step?.deadline ?? .distantPast
+    clearNotice = (step?.content.title ?? "") + (count > 1 ? " · 可撤销 \(count) 步" : "")
+  }
+  var canRemoveSelection: Bool {
+    canFindFile && fileSearch == nil && !selectionIDs.isEmpty && canEditShelf
+      && !capture.selecting && !capture.pictures.annotating && recording == nil
+  }
   var canClearPage: Bool {
     canEditShelf && !capture.selecting && !capture.pictures.annotating
-      && recording == nil && cleared == nil
+      && recording == nil && clearNotice.isEmpty
       && (editing ? !draft.isEmpty : !entries.isEmpty)
   }
-  // Only an explicit click on the result page should discard its source.
-  var canClearFromShortcut: Bool { outcome == nil && canClearPage }
+  var canClearFromShortcut: Bool { outcome == nil && fileSearch == nil && canClearPage }
 
-  func finishClear() {
-    expiry?.cancel()
-    expiry = nil
-    if case let .files(old, _, _) = cleared {
-      let keep = Set((entries + parked.values.flatMap(\.entries)).map { $0.url.standardizedFileURL })
-      for entry in old where entry.url.deletingLastPathComponent().standardizedFileURL.path == scratch.standardizedFileURL.path
-        && !keep.contains(entry.url.standardizedFileURL) {
-        try? FileManager.default.removeItem(at: entry.url)
-      }
-    }
-    cleared = nil
-    removedIndices = nil
-    clearNotice = ""
-  }
+  func finishClear() { shelfUndo.finish(self) }
 
   func clearPage() {
-    // The other page can move under the pointer after clearing. Ignore a second click.
+    // Never let two consecutive clicks clear both pages or the remaining files.
     guard canClearPage else { return }
     closePreview()
     resetArchive()
     outcome = nil
     badgeUntil = nil
-    clearDeadline = Date().addingTimeInterval(10)
     if editing {
-      cleared = .text(draft)
-      clearNotice = "已清空草稿"
+      shelfUndo.record(.text(draft), for: self)
       draft = ""
       editing = false
+    } else if !selectionIDs.isEmpty {
+      removeWithUndo(selectionIDs)
+      return
     } else {
-      cleared = .files(entries, selectedID, capture.image)
-      clearNotice = "已移出 \(entries.count) 个文件"
+      shelfUndo.record(.files(entries, positions: nil, cursor: selectedID,
+                              selection: [], image: capture.image), for: self)
       selectedID = nil
       hoveredID = nil
       entries = []
       previews.removeAll()
       editing = !draft.isEmpty
     }
-    expireUndo()
-  }
-
-  private func expireUndo() {
-    expiry = Task { [weak self] in
-      do { try await Task.sleep(for: .seconds(10)) } catch { return }
-      self?.finishClear()
-    }
     refreshCapsule()
   }
 
   func undoClear() {
-    if cleared != nil && Date() >= clearDeadline { finishClear(); return }
-    guard !busy, archiveScreen == nil, outcome == nil, let saved = cleared else { return }
-    let indices = removedIndices
-    cleared = nil
-    finishClear()
+    guard canEditShelf, outcome == nil, let saved = shelfUndo.pop(self) else { return }
     closePreview()
+    fileSearch = nil
     switch saved {
     case .text(let old):
       draft = old + (draft.isEmpty || old.hasSuffix("\n") ? "" : "\n") + draft
       editing = true
-    case .files(let old, let selected, let image):
+    case .files(let old, let indices, let selected, let ids, let image):
       let current = Set(entries.map { $0.url.standardizedFileURL })
       if let indices {
-        var result = entries
+        // Merge once even when restoring thousands of noncontiguous rows.
+        var result = [Entry]()
+        result.reserveCapacity(entries.count + old.count)
+        var next = 0
         for (index, item) in zip(indices, old) where !current.contains(item.url.standardizedFileURL) {
-          result.insert(item, at: min(index, result.count))
+          while next < entries.count && result.count < index {
+            result.append(entries[next])
+            next += 1
+          }
+          result.append(item)
         }
+        result.append(contentsOf: entries[next...])
         entries = result
       } else {
         entries.insert(contentsOf: old.filter { !current.contains($0.url.standardizedFileURL) }, at: 0)
@@ -585,7 +701,8 @@ final class Model: NSObject, ObservableObject, NSSharingServiceDelegate {
         entries.contains(where: { $0 === source }) {
         capture.receive(image, model: self, systemFile: true)
       }
-      if let selected, entries.contains(where: { $0.id == selected }) { selectedID = selected }
+      let focus = selected.flatMap { entryIndices[$0] == nil ? nil : $0 }
+      setSelection(ids.filter { entryIndices[$0] != nil }, focus: focus, anchor: focus)
     }
     refreshCapsule()
   }
@@ -620,6 +737,7 @@ final class Model: NSObject, ObservableObject, NSSharingServiceDelegate {
     outcome = nil
     // A newly dropped file can replace an archive at exactly the same URL.
     resetArchive()
+    deselectFiles()
     var seen = Set(entries.map { $0.url.standardizedFileURL })
     var repeated = Set<URL>()
     func imported(_ url: URL, id: UUID = UUID()) -> Entry {
@@ -747,7 +865,7 @@ final class Model: NSObject, ObservableObject, NSSharingServiceDelegate {
     throw IslandError("仅支持本地文件、图片、文字或网址。")
   }
 
-  @discardableResult func accept(_ pb: NSPasteboard) -> Bool {
+  @discardableResult func accept(_ pb: NSPasteboard, didAccept: ((Int, Int) -> Void)? = nil) -> Bool {
     guard !busy else { return false }
     guard let snapshot = PasteSnapshot(pb) else {
       error = "请放入本地文件、图片、文字或网址"
@@ -783,6 +901,7 @@ final class Model: NSObject, ObservableObject, NSSharingServiceDelegate {
       return false
     }
     // Publish only after the entire batch has been read and written.
+    let before = entries.count
     if files.isEmpty {
       resetArchive()
       editing = true
@@ -795,13 +914,16 @@ final class Model: NSObject, ObservableObject, NSSharingServiceDelegate {
       if !draft.isEmpty && !draft.hasSuffix("\n") { draft += "\n" }
       draft += text
     }
+    // Count original items, including text snippets merged into one draft.
+    // Report only counts so the drop indicator never needs the payload.
+    didAccept?(items.count, files.count - (entries.count - before))
     return true
   }
 
   func start(_ action: Action, inputs: [URL]? = nil) {
     guard !busy else { return }
     error = ""
-    if action == .read, let input = entries.first?.url {
+    if action == .read, let input = activeEntries.first?.url {
       do {
         guard let size = try input.resourceValues(forKeys: [.fileSizeKey]).fileSize,
           size <= 1_000_000
@@ -812,10 +934,10 @@ final class Model: NSObject, ObservableObject, NSSharingServiceDelegate {
       } catch { self.error = error.localizedDescription }
       return
     }
-    let urls = inputs ?? shelfURLs
+    let urls = inputs ?? activeURLs
     var options = settings
     if options.secret != nil && (action == .browse || action == .unpack) {
-      for entry in entries { options.passwordSources[entry.url] = entry.archiveSource }
+      for entry in activeEntries { options.passwordSources[entry.url] = entry.archiveSource }
       guard urls.allSatisfy({ options.passwordSources[$0] != nil }) else {
         resetArchive()
         error = ArchiveTool.SourceChanged().localizedDescription
@@ -855,6 +977,7 @@ final class Model: NSObject, ObservableObject, NSSharingServiceDelegate {
 
   private func finish(_ result: Outcome?, message: String) {
     if let result, let operation {
+      showShelfFeedback("已保存 \(result.files.count) 项")
       live.recordCompletion(operation.info.0 + "完成", result: result.files.first)
       resetArchive()
     }
@@ -868,9 +991,4 @@ final class Model: NSObject, ObservableObject, NSSharingServiceDelegate {
     if result != nil { resultReady() } else { failureReady() }
   }
 
-  func copyResults() {
-    guard let files = outcome?.files else { return }
-    NSPasteboard.general.clearContents()
-    NSPasteboard.general.writeObjects(files as [NSURL])
-  }
 }

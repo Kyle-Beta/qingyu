@@ -15,6 +15,8 @@ struct LargeFileCleanupSettings: View {
   @State private var restoredSnapshot = false
   @State private var scan: LargeFileCleanup.Scan?
   @State private var selected: Set<String> = []
+  @State private var deselectedCount = 0
+  @State private var outcome: LargeFileCleanup.Outcome?
   @State private var worker: Task<LargeFileCleanup.Scan, Error>?
   @State private var searchID = UUID()
   @State private var busy = false
@@ -24,18 +26,12 @@ struct LargeFileCleanupSettings: View {
   private var visibleScan: LargeFileCleanup.Scan? {
     scan?.filtered(minimumBytes: minimumMB * 1_000_000, directOnly: directOnly)
   }
-  private func selectedBytes(in scan: LargeFileCleanup.Scan) -> Int64 {
-    scan.files.reduce(Int64(0)) { total, file in
-      guard selected.contains(file.id) else { return total }
-      let (sum, overflow) = total.addingReportingOverflow(file.size)
-      return overflow ? Int64.max : sum
-    }
-  }
   private func title(_ kind: ResultKind, in result: LargeFileCleanup.Scan?) -> String {
     guard let result else { return kind.rawValue }
     let count = kind == .files ? result.files.count : result.folders.count
     let limited = kind == .files ? result.fileResultsLimited : result.folderResultsLimited
-    return "\(kind.rawValue)  \(count)" + (limited ? "+" : "")
+    let retained = kind == .files && !selected.isEmpty ? " · 已选 \(selected.count)" : ""
+    return "\(kind.rawValue)  \(count)" + (limited ? "+" : "") + retained
   }
   private func size(_ bytes: Int64) -> String {
     bytes == 0 ? "0 KB" : ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
@@ -104,7 +100,6 @@ struct LargeFileCleanupSettings: View {
         }
         .labelsHidden().pickerStyle(.segmented).frame(maxWidth: .infinity)
         .disabled(moving)
-        .onChange(of: resultKind) { selected.removeAll() }
         HStack {
           Text("最小占用")
           Picker("最小占用", selection: $minimumMB) {
@@ -114,22 +109,32 @@ struct LargeFileCleanupSettings: View {
           }
           .labelsHidden().pickerStyle(.segmented).frame(width: 190)
           .disabled(busy || moving)
-          .onChange(of: minimumMB) { selected.removeAll() }
+          .onChange(of: minimumMB) {
+            let retained = visibleScan?.selection(selected).ids ?? []
+            deselectedCount = selected.count - retained.count
+            selected = retained
+          }
           Spacer(minLength: 4)
           if busy {
             Button("取消分析", action: cancel)
           } else {
-            Button(scan == nil ? "开始分析" : "重新分析") {
+            Button(scan == nil && outcome == nil ? "开始分析" : "重新分析") {
               if let folder { start(folder) }
             }
             .buttonStyle(.borderedProminent)
             .disabled(folder == nil || moving)
           }
         }
+        if deselectedCount > 0 {
+          Text("已取消勾选 \(deselectedCount) 个低于最小占用的文件")
+            .font(.caption).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading)
+        }
       }
       .padding(result == nil ? 14 : 10)
       .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 12))
-      if let scan = result, resultKind == .folders {
+      if let outcome {
+        trashResults(outcome)
+      } else if let scan = result, resultKind == .folders {
         folderResults(scan)
       } else if let scan = result, resultKind == .files, !scan.files.isEmpty {
         results(scan)
@@ -169,7 +174,8 @@ struct LargeFileCleanupSettings: View {
       Button("移到废纸篓", role: .destructive) { trashSelected() }
     } message: {
       if let result {
-        Text("将所选 \(selected.count) 个文件（\(size(selectedBytes(in: result)))）移入废纸篓，不会永久删除。文件若在扫描后变化，将跳过。")
+        let choice = result.selection(selected)
+        Text("将所选 \(choice.ids.count) 个文件（\(size(choice.bytes))）移入废纸篓，不会永久删除。文件若在扫描后变化，将跳过。")
       }
     }
     .onDisappear { cancel() }
@@ -256,14 +262,17 @@ struct LargeFileCleanupSettings: View {
 
   @ViewBuilder
   private func results(_ scan: LargeFileCleanup.Scan) -> some View {
+    let choice = scan.selection(selected)
+    let allSelected = choice.ids.count == scan.files.count
     HStack {
       VStack(alignment: .leading, spacing: 2) {
         Text(scan.fileResultsLimited ? "仅显示最大的 \(scan.files.count) 个文件" : "找到 \(scan.files.count) 个大文件").font(.headline)
         Text(status(scan) + (restoredSnapshot ? " 上次分析快照，可重新分析刷新。" : "")).foregroundStyle(.secondary).font(.caption)
       }
       Spacer()
-      Button(selected.count == scan.files.count ? "取消全选" : "全选") {
-        selected = selected.count == scan.files.count ? [] : Set(scan.files.map(\.id))
+      Button(allSelected ? "取消全选" : "全选") {
+        deselectedCount = 0
+        selected = allSelected ? [] : Set(scan.files.map(\.id))
       }
       .disabled(moving)
     }
@@ -272,6 +281,7 @@ struct LargeFileCleanupSettings: View {
         ForEach(scan.files) { file in
           HStack(spacing: 10) {
             Toggle(isOn: Binding(get: { selected.contains(file.id) }, set: {
+              deselectedCount = 0
               if $0 { selected.insert(file.id) } else { selected.remove(file.id) }
             })) {
               VStack(alignment: .leading, spacing: 3) {
@@ -299,15 +309,49 @@ struct LargeFileCleanupSettings: View {
     .frame(maxWidth: .infinity, maxHeight: .infinity)
     .disabled(moving)
     HStack {
-      Text(selected.isEmpty ? "请勾选要清理的文件" : "已选 \(selected.count) 项 · \(size(selectedBytes(in: scan)))")
+      Text(choice.ids.isEmpty ? "请勾选要清理的文件" : "已选 \(choice.ids.count) 项 · \(size(choice.bytes))")
         .foregroundStyle(.secondary)
       Spacer()
       Button("移到废纸篓…", role: .destructive) { confirmTrash = true }
-        .disabled(selected.isEmpty || moving)
+        .disabled(choice.ids.isEmpty || moving)
       if moving { ProgressView().controlSize(.small) }
     }
     Text("按文件逻辑大小统计。清空废纸篓后才会释放空间。")
       .font(.caption).foregroundStyle(.secondary)
+  }
+
+  private func trashResults(_ result: LargeFileCleanup.Outcome) -> some View {
+    VStack(alignment: .leading, spacing: 8) {
+      Label("已移入废纸篓 \(result.moved) 项" + (result.failed > 0 ? " · 未移入 \(result.failed) 项" : ""),
+            systemImage: result.failed > 0 ? "exclamationmark.triangle" : "checkmark.circle")
+        .font(.headline)
+      Text("重新分析可查看当前文件。清空废纸篓后才会释放空间。")
+        .font(.caption).foregroundStyle(.secondary)
+      if !result.skipped.isEmpty {
+        ScrollView {
+          LazyVStack(alignment: .leading, spacing: 6) {
+            ForEach(result.skipped) { item in
+              Divider()
+              HStack {
+                VStack(alignment: .leading, spacing: 3) {
+                  Text(item.id).lineLimit(1).truncationMode(.middle).help(item.id)
+                  Text(item.reason).font(.caption).foregroundStyle(.secondary)
+                }
+                .textSelection(.enabled)
+                Spacer()
+                if let url = item.revealURL {
+                  Button {
+                    NSWorkspace.shared.activateFileViewerSelecting([url])
+                  } label: { Image(systemName: "folder") }
+                    .buttonStyle(.borderless).help("在访达中显示").accessibilityLabel("在访达中显示")
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
   }
 
   private func status(_ result: LargeFileCleanup.Scan) -> String {
@@ -318,6 +362,8 @@ struct LargeFileCleanupSettings: View {
     inspected = 0
     scan = nil
     selected.removeAll()
+    deselectedCount = 0
+    outcome = nil
     message = ""
   }
 
@@ -375,8 +421,9 @@ struct LargeFileCleanupSettings: View {
     busy = false
   }
   private func trashSelected() {
-    guard resultKind == .files, let scan = visibleScan, !selected.isEmpty, !moving else { return }
-    let ids = selected
+    guard resultKind == .files, let scan = visibleScan, !moving else { return }
+    let ids = scan.selection(selected).ids
+    guard !ids.isEmpty else { return }
     moving = true
     Task { @MainActor in
       let result = await Task.detached(priority: .utility) {
@@ -386,7 +433,7 @@ struct LargeFileCleanupSettings: View {
       // Earlier directory snapshots may have included moved files.
       previousFolders.removeAll()
       resetResults()
-      message = "已移入废纸篓 \(result.moved) 项，跳过或失败 \(result.failed) 项。请重新分析以查看当前文件。"
+      outcome = result
     }
   }
 }

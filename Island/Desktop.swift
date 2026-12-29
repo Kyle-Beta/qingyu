@@ -4,16 +4,31 @@ import SwiftUI
 
 struct DragSource: NSViewRepresentable {
   let urls: [URL]
+  var rowID: UUID?
+  var onSelect: ((NSEvent.ModifierFlags) -> Void)?
   var onClick: (() -> Void)? = nil
   var onSuccess: (([URL]) -> Void)? = nil
   func makeNSView(context: Context) -> Source { Source() }
   func updateNSView(_ nsView: Source, context: Context) {
     nsView.urls = urls
+    nsView.rowID = rowID
+    nsView.onSelect = onSelect
     nsView.onClick = onClick
     nsView.onSuccess = onSuccess
   }
   final class Source: NSView, NSDraggingSource {
     var urls: [URL] = []
+    var rowID: UUID?
+    var draggedID: UUID?
+    var onSelect: ((NSEvent.ModifierFlags) -> Void)?
+    var insertion: NSRect? {
+      didSet { if insertion != oldValue { needsDisplay = true } }
+    }
+    override func draw(_ dirtyRect: NSRect) {
+      guard let insertion else { return }
+      NSColor.controlAccentColor.setFill()
+      insertion.fill()
+    }
     var onClick: (() -> Void)?
     var onSuccess: (([URL]) -> Void)?
     var downAt: NSPoint?
@@ -26,6 +41,7 @@ struct DragSource: NSViewRepresentable {
       _ session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation
     ) {
       Self.draggingOut = false
+      draggedID = nil
       let sent = batch
       batch = []
       if operation.contains(.copy), !sent.isEmpty {
@@ -36,13 +52,18 @@ struct DragSource: NSViewRepresentable {
     override func resetCursorRects() { addCursorRect(bounds, cursor: .openHand) }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     override func mouseDown(with event: NSEvent) {
+      if rowID != nil, window?.firstResponder is NSTextView { window?.makeFirstResponder(nil) }
       downAt = event.locationInWindow
       batch = urls
+      draggedID = rowID
     }
     override func mouseUp(with event: NSEvent) {
       guard downAt != nil else { return }
-      defer { downAt = nil; batch = [] }
-      if batch == urls, bounds.contains(convert(event.locationInWindow, from: nil)) { onClick?() }
+      defer { downAt = nil; batch = []; draggedID = nil }
+      if batch == urls, draggedID == rowID, bounds.contains(convert(event.locationInWindow, from: nil)) {
+        onSelect?(event.modifierFlags)
+        onClick?()
+      }
     }
     override func mouseDragged(with event: NSEvent) {
       guard let start = downAt, !urls.isEmpty,
@@ -50,7 +71,7 @@ struct DragSource: NSViewRepresentable {
       else { return }
       downAt = nil
       // A capture or paste may have changed the shelf while the mouse was held.
-      guard batch == urls else { batch = []; return }
+      guard batch == urls, draggedID == rowID else { batch = []; return }
       let point = convert(event.locationInWindow, from: nil)
       let items = Self.dragItems(batch, at: point)
       beginDraggingSession(with: items, event: event, source: self)
@@ -73,7 +94,9 @@ struct DragSource: NSViewRepresentable {
     }
     func draggingSession(
       _ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext
-    ) -> NSDragOperation { .copy }
+    ) -> NSDragOperation {
+      context == .withinApplication && draggedID != nil ? [.copy, .move] : .copy
+    }
   }
 }
 
@@ -87,10 +110,23 @@ final class IslandPanel: NSPanel {
     else { model.hide() }
   }
   func handleFileKey(_ event: NSEvent) -> Bool {
-    guard event.type == .keyDown, model.canFindFile else { return false }
+    guard event.type == .keyDown else { return false }
     let editor = firstResponder as? NSTextView
     guard editor?.hasMarkedText() != true else { return false }
     let flags = event.modifierFlags.intersection([.command, .control, .option, .shift])
+    if editor == nil, !model.showingLive, !model.editing, model.fileSearch == nil,
+       model.canSwitchGroup, !model.clearNotice.isEmpty, flags == .command, event.keyCode == 6 {
+      if !event.isARepeat { model.undoClear() }
+      return true
+    }
+    guard model.canFindFile, model.canEditShelf else { return false }
+    if editor == nil, model.fileSearch == nil {
+      if flags == .command && event.keyCode == 0 { model.selectAllFiles(); return true }
+      if flags.isEmpty, [51, 117].contains(event.keyCode), model.canRemoveSelection {
+        if !event.isARepeat { model.removeWithUndo(model.selectionIDs) }
+        return true
+      }
+    }
     if flags == .command && event.charactersIgnoringModifiers == "f" {
       if model.fileSearch != nil, let editor { editor.selectAll(nil) }
       else { model.findFile() }
@@ -106,8 +142,8 @@ final class IslandPanel: NSPanel {
     guard editor == nil || model.fileSearch != nil,
       event.keyCode == 125 || event.keyCode == 126 else { return false }
     let offset = event.keyCode == 125 ? 1 : -1
-    if flags.isEmpty {
-      model.stepSelection(offset)
+    if flags.isEmpty || (flags == .shift && model.fileSearch == nil) {
+      model.stepSelection(offset, extending: flags == .shift)
       return true
     }
     if flags == .option, model.fileSearch == nil, let id = model.selectedID {
@@ -255,35 +291,86 @@ final class DropArea: NSView {
       && !(sender.draggingSource is DragSource.Source)
       && sender.draggingSourceOperationMask.contains(.copy)
   }
+  private weak var insertionRow: DragSource.Source?
+  private func clearInsertion() {
+    insertionRow?.insertion = nil
+    insertionRow = nil
+  }
+
+  // Only rows within this shelf are move destinations. External drags still
+  // use the existing file import path, including its whole-batch checks.
+  private func reorder(_ sender: NSDraggingInfo, commit: Bool) -> NSDragOperation {
+    guard !compact, model.canFindFile, model.canEditShelf, model.fileSearch == nil,
+          let source = sender.draggingSource as? DragSource.Source, source.window === window,
+          let id = source.draggedID, id == source.rowID,
+          sender.draggingSourceOperationMask.contains(.move),
+          let row = hitTest(convert(sender.draggingLocation, from: nil)) as? DragSource.Source,
+          let target = row.rowID, target != id,
+          !(model.selectionIDs.contains(id) && model.selectionIDs.contains(target)) else {
+      clearInsertion()
+      return []
+    }
+    let point = row.convert(sender.draggingLocation, from: nil)
+    let grid = model.profile.grid
+    let lower = (point.y > row.bounds.midY) == row.isFlipped
+    let after = grid ? point.x > row.bounds.midX : lower
+    if commit {
+      clearInsertion()
+      return model.reorderFiles(from: id, urls: source.batch, around: target, after: after) ? .move : []
+    }
+    if insertionRow !== row { clearInsertion(); insertionRow = row }
+    row.insertion = grid
+      ? NSRect(x: after ? row.bounds.width - 3 : 0, y: 0, width: 3, height: row.bounds.height)
+      : NSRect(x: 0, y: after == row.isFlipped ? row.bounds.height - 3 : 0, width: row.bounds.width, height: 3)
+    return .move
+  }
+
   override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
-    guard acceptsDrag(sender) else { return [] }
+    if sender.draggingSource is DragSource.Source { return reorder(sender, commit: false) }
+    guard acceptsDrag(sender) else {
+      shakeAnimation?.target(nil)
+      return []
+    }
     onEnter?()
-    shakeAnimation?.target(true)
+    shakeAnimation?.target(model.groupName)
     if !compact { model.hover = true }
     return .copy
   }
   override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
+    if sender.draggingSource is DragSource.Source { return reorder(sender, commit: false) }
     // An overlapping sensor can exit after the card has already entered.
     // The other view's exit must not cancel an otherwise valid drop.
-    guard acceptsDrag(sender) else { return [] }
-    shakeAnimation?.target(true)
+    guard acceptsDrag(sender) else {
+      shakeAnimation?.target(nil)
+      return []
+    }
+    shakeAnimation?.target(model.groupName)
     if !compact && !model.hover { model.hover = true }
     return .copy
   }
   override func draggingExited(_ sender: NSDraggingInfo?) {
-    shakeAnimation?.target(false)
+    clearInsertion()
+    shakeAnimation?.target(nil)
     model.hover = false
   }
   override func draggingEnded(_ sender: NSDraggingInfo) {
     draggingExited(sender)
   }
   override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+    if sender.draggingSource is DragSource.Source { return reorder(sender, commit: true) == .move }
     model.hover = false
     guard acceptsDrag(sender) else { return false }
     didDrop?()
-    let success = model.accept(sender.draggingPasteboard)
-    if success, let shakeAnimation {
-      shakeAnimation.accept()
+    let success = model.accept(sender.draggingPasteboard) { [shakeAnimation, model] total, duplicates in
+      guard let shakeAnimation else { return }
+      shakeAnimation.accept(group: model.groupName, total: total, duplicates: duplicates)
+      let receipt = shakeAnimation.prompt
+      model.notice.show([receipt.title, receipt.detail].compactMap { $0 }.joined(separator: " · "), for: .drop)
+    }
+    // A regular collapsed shelf uses the compact drop area too. It must
+    // remain clickable after a drop. Only the transient shake receiver retires.
+    if let shakeAnimation {
+      shakeAnimation.target(nil)
       window?.ignoresMouseEvents = true
     }
     DispatchQueue.main.async {
@@ -316,7 +403,6 @@ final class Desktop: NSObject, NSApplicationDelegate {
   var foldAfterDrop = false
   var localInput: Any?
   let quickLook = IslandPreview()
-  let memoryNotice = BriefNotice()
   lazy var commands = CommandPalette(self)
   lazy var split = SplitController(self)
   lazy var preferences = IslandPreferences(model: model)
@@ -350,6 +436,12 @@ final class Desktop: NSObject, NSApplicationDelegate {
   var status: NSStatusItem!
   var menuAnchor: NSRect?
   private var closing: UUID?
+  var noticeObstacle: NSRect? {
+    // A closing menu panel is already on its way out. Avoiding it for one
+    // animation would make a copy confirmation jump upwards as the menu closes.
+    if panel?.isVisible == true { return closing == nil ? panel.frame : nil }
+    return capsule.flatMap { $0.isVisible ? $0.frame : nil }
+  }
   var monitor: Any?
   var temporary = false
   var timer: Timer?
@@ -409,6 +501,7 @@ final class Desktop: NSObject, NSApplicationDelegate {
   }
 
   func applicationWillFinishLaunching(_ notification: Notification) {
+    model.notice.desktop = self
     let memorySession = MemorySessionMonitor.shared
     panel = IslandPanel(
       contentRect: NSRect(origin: .zero, size: model.cardSize),
@@ -489,6 +582,10 @@ final class Desktop: NSObject, NSApplicationDelegate {
       guard let self else { return }
       if self.model.quiet && !self.panel.isVisible { return }
       if let screen = self.lastScreen ?? NSScreen.main, self.obscured(screen) { return }
+      if !self.panel.isVisible && self.model.capsuleEnabled {
+        self.refreshBadge()
+        return
+      }
       self.show()
     }
     model.resultReady = { [weak self] in
@@ -586,14 +683,16 @@ final class Desktop: NSObject, NSApplicationDelegate {
     }.store(in: &subscriptions)
     // An existing notice must leave the screen before screenshot capture,
     // recording setup or session suspension, even if the main panel was closed.
-    editingCapture.merge(with: model.screenRecorder.$phase.map { $0 != .idle },
-                         memorySession.$active.map { !$0 })
-      .filter { $0 }
-      .sink { [weak memoryNotice] _ in memoryNotice?.dismiss() }
-      .store(in: &subscriptions)
-    model.capture.$selecting.dropFirst().receive(on: RunLoop.main).sink { [weak self] _ in
-      self?.refreshBadge()
-    }.store(in: &subscriptions)
+    editingCapture.combineLatest(model.screenRecorder.$phase, memorySession.$active)
+      .map { editing, phase, active in editing || phase != .idle || !active }
+      .removeDuplicates()
+      .sink { [weak self] suspended in
+        guard let self else { return }
+        self.model.notice.suspended = suspended
+        if suspended && self.model.badgeNotice != nil { self.capsule?.orderOut(nil) }
+        // Published properties still contain the previous value inside this sink.
+        DispatchQueue.main.async { [weak self] in self?.refreshBadge() }
+      }.store(in: &subscriptions)
     model.$minimalCapsule.dropFirst().receive(on: RunLoop.main).sink { [weak self] _ in
       self?.model.badgeUntil = nil
       self?.refreshBadge()
@@ -888,7 +987,7 @@ final class Desktop: NSObject, NSApplicationDelegate {
         if let animation = (receiver.contentView as? DropArea)?.shakeAnimation,
           let accepted = animation.acceptedAt
         {
-          let remaining = accepted + animation.duration - ProcessInfo.processInfo.systemUptime
+          let remaining = accepted + animation.collapseDuration - ProcessInfo.processInfo.systemUptime
           DispatchQueue.main.asyncAfter(deadline: .now() + max(0, remaining)) { receiver.orderOut(nil) }
         } else {
           receiver.orderOut(nil)
@@ -1019,6 +1118,7 @@ final class Desktop: NSObject, NSApplicationDelegate {
       NSApp.activate(ignoringOtherApps: true)
       panel.makeKeyAndOrderFront(nil)
     }
+    model.notice.reposition()
     setInteractionRate(fast: true)
   }
 
@@ -1127,7 +1227,7 @@ final class Desktop: NSObject, NSApplicationDelegate {
   }
 
   func applicationWillHide(_ notification: Notification) {
-    memoryNotice.dismiss()
+    model.notice.dismiss()
     model.setShelfPanelVisible(false)
   }
 

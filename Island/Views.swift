@@ -250,8 +250,18 @@ struct IslandView: View {
     }
   }
 
+  private func isSelected(_ item: Entry) -> Bool {
+    model.fileSearch == nil ? model.selectionIDs.contains(item.id) : model.selectedID == item.id
+  }
+
+  private func rowDrag(_ item: Entry) -> some View {
+    DragSource(urls: model.dragURLs(for: item.id),
+               rowID: model.fileSearch == nil ? item.id : nil,
+               onSelect: { model.selectFile(item.id, modifiers: $0) }, onSuccess: model.finishDrag)
+  }
+
   private func selectionColor(_ item: Entry) -> Color {
-    if model.selectedID == item.id { return ButtonTheme.current.color.opacity(0.15) }
+    if isSelected(item) { return ButtonTheme.current.color.opacity(0.15) }
     return Color.primary.opacity(hoveredFile == item.id ? 0.055 : 0)
   }
 
@@ -275,15 +285,21 @@ struct IslandView: View {
       .background(selectionColor(item), in: RoundedRectangle(cornerRadius: 8))
       .onHover { trackHover($0, item) }
       .onDisappear { trackHover(false, item) }
-      .accessibilityAddTraits(model.selectedID == item.id ? .isSelected : [])
-      .overlay(DragSource(urls: [item.url], onClick: { model.selectedID = item.id }, onSuccess: model.finishDrag))
+      .accessibilityAddTraits(isSelected(item) ? .isSelected : [])
+      .overlay(rowDrag(item))
       .help(item.url.path)
       .contextMenu {
-        Button("快速预览") { model.selectedID = item.id; model.togglePreview(model.previewIndex) }
+        Button("快速预览") { preview(item) }
         Button("前移") { model.moveEntry(item.id, by: -1) }
         Button("后移") { model.moveEntry(item.id, by: 1) }
         Button("移出暂存") { model.removeWithUndo([item.id]) }
       }
+  }
+
+  private func preview(_ item: Entry) {
+    guard let index = model.entries.firstIndex(where: { $0.id == item.id }) else { return }
+    if !isSelected(item) { model.selectFile(item.id) }
+    model.togglePreview(index)
   }
 
   var fileFinder: some View {
@@ -348,9 +364,10 @@ struct IslandView: View {
 
   private var shelfToolbar: some View {
     let files = !model.editing && !model.entries.isEmpty
-    let clear = model.editing ? "清空草稿" : "移出文件"
+    let selected = files && !model.selectionIDs.isEmpty
+    let clear = model.editing ? "清空草稿" : selected ? "移出所选 \(model.selectionIDs.count) 项" : "移出全部文件"
     return HStack(spacing: 3) {
-      SlidingPicker(title: "暂存内容", first: "文件 \(model.entries.count)",
+      SlidingPicker(title: "暂存内容", first: selected ? "已选 \(model.selectionIDs.count)" : "文件 \(model.entries.count)",
                     second: model.draft.isEmpty ? "文字" : "文字 •",
                     isSecond: model.editing, duration: model.profile.pageDuration,
                     segmentWidth: 62) { editing in
@@ -361,7 +378,7 @@ struct IslandView: View {
       Spacer(minLength: 2)
       if CommandPalette.smart && (files || (model.editing && !model.draft.isEmpty)) {
         tool("sparkles", "推荐操作") {
-          model.openCommands(model.editing ? .text(model.draft) : .files(model.shelfURLs, origin: .shelf(model.entries)))
+          model.openCommands(model.editing ? .text(model.draft) : .files(model.activeURLs, origin: .shelf(model.activeEntries)))
         }
       }
       if files {
@@ -375,9 +392,11 @@ struct IslandView: View {
         tool("plus", "添加文件或文件夹  ⌘O") { model.choose() }
       }
       tool("doc.on.clipboard", "粘贴  ⌘V") { model.accept(.general) }
-      tool("trash", clear) { model.clearPage() }
-        .disabled(!model.canClearPage)
-        .help(model.editing ? "仅清空文字草稿，10 秒内可撤销" : "仅移出暂存文件，保留草稿和原件，10 秒内可撤销")
+      tool("trash", clear) {
+        if selected { model.removeWithUndo(model.selectionIDs) } else { model.clearPage() }
+      }
+        .disabled(selected ? !model.canRemoveSelection : !model.canClearPage)
+        .help(clear + "，10 秒内可撤销")
       if files {
         Divider().frame(height: 16).padding(.horizontal, 2)
         Label("拖出全部", systemImage: "arrow.up.right")
@@ -385,8 +404,8 @@ struct IslandView: View {
           .foregroundStyle(ButtonTheme.current.color)
           .padding(.horizontal, 8).frame(height: 26)
           .background(ButtonTheme.current.color.opacity(0.10), in: RoundedRectangle(cornerRadius: 7))
-          .overlay(DragSource(urls: model.files, onClick: model.copyShelf, onSuccess: model.finishDrag))
-          .help("直接拖出全部文件，点按可复制全部 ⌘C")
+          .overlay(DragSource(urls: model.files, onClick: { model.copyShelf(all: true) }, onSuccess: model.finishDrag))
+          .help("拖出全部文件，或点按复制全部")
       }
     }.frame(height: 28)
   }
@@ -427,7 +446,7 @@ struct IslandView: View {
         }
         if model.actions.contains(.unpack) {
           SecureField(
-            model.entries.count == 1 ? "解压密码（可选）" : "多个包使用同一密码（可选）", text: $model.settings.password
+            model.activeEntries.count == 1 ? "解压密码（可选）" : "多个包使用同一密码（可选）", text: $model.settings.password
           )
           .textFieldStyle(.roundedBorder)
         }
@@ -501,21 +520,17 @@ struct IslandView: View {
             .font(.caption2).lineLimit(1).truncationMode(.head).foregroundStyle(soft)
         }
         Spacer(minLength: 4)
-      }.contentShape(Rectangle()).overlay(
-        DragSource(
-          urls: [item.url], onClick: { model.selectedID = item.id }, onSuccess: model.finishDrag))
+      }.contentShape(Rectangle()).overlay(rowDrag(item))
         .help(item.url.path)
       // Keep preview and remove stationary when the move buttons appear.
-      if !searching && model.entries.count > 1 && (model.selectedID == item.id || hoveredFile == item.id) {
+      if !searching && model.entries.count > 1 && (isSelected(item) || hoveredFile == item.id) {
         tool("chevron.up", "上移  ⌥↑") { model.moveEntry(item.id, by: -1) }
           .disabled(model.entries.first?.id == item.id)
         tool("chevron.down", "下移  ⌥↓") { model.moveEntry(item.id, by: 1) }
           .disabled(model.entries.last?.id == item.id)
       }
       tool("eye", searching ? "快速预览" : "快速预览  空格") {
-        guard let index = model.entries.firstIndex(where: { $0.id == item.id }) else { return }
-        model.selectedID = item.id
-        model.togglePreview(index)
+        preview(item)
       }
       if searching {
         Button("定位") { model.locateFile(item.id) }.isletLink()
@@ -527,7 +542,7 @@ struct IslandView: View {
     .background(selectionColor(item), in: RoundedRectangle(cornerRadius: 8))
     .onHover { trackHover($0, item) }
     .onDisappear { trackHover(false, item) }
-    .accessibilityAddTraits(model.selectedID == item.id ? .isSelected : [])
+    .accessibilityAddTraits(isSelected(item) ? .isSelected : [])
     .help(item.url.path)
   }
 
@@ -574,12 +589,9 @@ struct IslandView: View {
           NSWorkspace.shared.activateFileViewerSelecting(result.files)
           if !model.pinned { model.hide() }
         }.buttonStyle(.borderedProminent)
-        Button("复制文件") {
-          model.copyResults()
-          if !model.pinned { model.hide() }
-        }.buttonStyle(.bordered)
+        Button("复制文件") { model.copyShelf() }.buttonStyle(.bordered)
         Button("返回") { model.outcome = nil }.buttonStyle(.bordered)
-        Button(model.editing ? "清空草稿" : "移出文件") { model.clearPage() }.buttonStyle(.bordered)
+        Button(model.editing ? "清空草稿" : model.selectionIDs.isEmpty ? "移出文件" : "移出所选") { model.clearPage() }.buttonStyle(.bordered)
           .disabled(!model.canClearPage)
       }
     }
@@ -592,7 +604,7 @@ struct IslandView: View {
         Spacer()
         Button("关闭") { model.error = "" }.buttonStyle(.plain)
       } else if !model.clearNotice.isEmpty && !model.busy && model.outcome == nil && model.archiveScreen == nil {
-        Text(model.clearNotice).foregroundStyle(ink)
+        Text(model.clearNotice).foregroundStyle(ink).lineLimit(1).minimumScaleFactor(0.85)
         Spacer()
         TimelineView(.periodic(from: .now, by: 1)) { context in
           let seconds = max(0, Int(ceil(model.clearDeadline.timeIntervalSince(context.date))))
@@ -603,8 +615,9 @@ struct IslandView: View {
             .fontWeight(.medium).foregroundStyle(ButtonTheme.current.color)
             .padding(.horizontal, 6).frame(height: 22)
         }.buttonStyle(.plain)
+        .help(model.editing ? "撤销最近一次移出或清空" : "撤销最近一次移出或清空  ⌘Z")
         Button("完成") { model.finishClear() }.buttonStyle(.plain)
-          .padding(.leading, 4).help("立即结束撤销期限")
+          .padding(.leading, 4).help("结束当前分组的所有撤销期限")
       } else if model.showingMemory && model.memoryCleanup.running {
         ProgressView().controlSize(.mini)
         Text("正在清理轻屿内存…")
@@ -635,7 +648,13 @@ struct IslandView: View {
             .truncationMode(.middle)
         }.buttonStyle(.plain).disabled(model.busy).help(model.outputRoot.path)
         Spacer()
-        if model.editing && !model.showingLive && model.outcome == nil && !model.busy {
+        if !model.shelfFeedback.isEmpty && !model.busy {
+          Label(model.shelfFeedback, systemImage: "checkmark.circle.fill").foregroundStyle(ButtonTheme.current.color)
+        } else if model.canFindFile && !model.selectionIDs.isEmpty {
+          Text("⌘C 复制所选").fixedSize()
+          Button("取消选择") { model.deselectFiles() }.isletLink()
+            .help("恢复处理全部文件")
+        } else if model.editing && !model.showingLive && model.outcome == nil && !model.busy {
           let bytes = model.draft.utf8.count
           Text(bytes > Action.qrByteLimit
             ? "超出二维码上限 \(bytes - Action.qrByteLimit) 字节"
@@ -649,7 +668,7 @@ struct IslandView: View {
             : model.actions.contains(.gif) && model.outcome == nil
               ? "720p MP4 · GIF 取前 6 秒"
               : (!model.files.isEmpty && !model.editing && model.archiveScreen == nil && !model.busy
-                ? "空格预览  ·  ⌘C 复制全部" : "保留原件"))
+                ? "⌘ / ⇧ 多选  ·  空格预览  ·  ⌘C 复制全部" : "保留原件"))
         }
       }
     }.font(.system(size: 12)).foregroundStyle(soft).frame(height: Layout.footer)

@@ -369,7 +369,7 @@ func checkMemoryMenu(_ desktop: Desktop) async throws {
   let model = desktop.model
   let actions = model.profile.statusActions
   defer {
-    desktop.memoryNotice.dismiss()
+    desktop.model.notice.dismiss()
     model.memoryCleanup.dismissResult()
     model.profile.statusActions = actions
   }

@@ -44,6 +44,17 @@ final class CommandPalette: NSObject, ObservableObject, NSWindowDelegate {
   private var frame = NSRect.zero
   private let unified = UnifiedSearch()
   private var searchTask: Task<Void, Never>?
+  // The result may expire while a command is being chosen. Keep its revision,
+  // never a row number or a snapshot of the clipboard or OCR results.
+  private struct SearchPosition {
+    let scope: SearchScope
+    let query: String
+    let selection: CommandRoute?
+  }
+  private var previousSearch: SearchPosition?
+  private var pendingSelection: CommandRoute?
+  private var loadingContent = false
+  private var selectedRoute: CommandRoute? { rows.indices.contains(index) ? rows[index].route : nil }
   private var captureUpdates: AnyCancellable?
   private var clipUpdates: AnyCancellable?
   private var pinUpdates: AnyCancellable?
@@ -227,6 +238,8 @@ final class CommandPalette: NSObject, ObservableObject, NSWindowDelegate {
     answer = ""
     input = nil
     checkedInput = nil
+    previousSearch = nil
+    pendingSelection = nil
     scope = .all
     query = ""
     searchTask?.cancel()
@@ -264,11 +277,23 @@ final class CommandPalette: NSObject, ObservableObject, NSWindowDelegate {
     }
   }
 
+  func process(_ content: CommandInput, from route: CommandRoute? = nil) {
+    if window != nil, input == nil {
+      previousSearch = SearchPosition(scope: scope, query: query, selection: route ?? selectedRoute ?? pendingSelection)
+    }
+    load(content)
+  }
+
   func load(_ content: CommandInput?) {
     cancelFileAction()
     previewFile = nil
+    let position = content == nil ? previousSearch : nil
+    if content == nil { previousSearch = nil }
+    loadingContent = true
     input = content
-    scope = .all
+    scope = position?.scope ?? .all
+    query = position?.query ?? ""
+    loadingContent = false
     previewTask?.cancel()
     previewTask = nil
     thumbnail = nil
@@ -307,28 +332,20 @@ final class CommandPalette: NSObject, ObservableObject, NSWindowDelegate {
     } else {
       available = PaletteItem.catalog
     }
-    query = ""
-    refresh()
+    refresh(restoring: position)
   }
 
   private func searchChanged() {
+    guard !loadingContent else { return }
     cancelFileAction()
     refresh()
   }
 
-  private func refresh(preservingSelection: Bool = false) {
-    if !preservingSelection { feedback = "" }
-    if scope == .assistant && service != nil {
-      searchTask?.cancel()
-      searching = false
-      index = 0
-      rows = CommandAI.tasks.map { PaletteItem(.ai($0), "AI " + $0, "sparkles") }
-      resize()
-      return
-    }
+  private func matchingCommands() -> [PaletteItem] {
+    guard input != nil || scope == .all || scope == .commands else { return [] }
     let priority = (Self.enabled("favorites") ? favorites : []) + recent
     let items: [PaletteItem]
-    if input == nil, model.entries.count == 1 {
+    if input == nil, model.activeEntries.count == 1 {
       // A bare file command uses this shelf. Don't offer batch-only reports
       // for one document, even when it was starred or recently used.
       items = available.filter { item in
@@ -341,39 +358,71 @@ final class CommandPalette: NSObject, ObservableObject, NSWindowDelegate {
     } else {
       items = available
     }
-    let commands: [PaletteItem]
     if query.isEmpty && input == nil {
       var seen = Set<String>()
-      commands = (priority.compactMap { name in items.first { $0.id == name } } + items).filter
+      return (priority.compactMap { name in items.first { $0.id == name } } + items).filter
       { seen.insert($0.id).inserted }
-    } else {
-      commands = PaletteItem.search(
-        items, query: query, pinyin: Self.enabled("pinyin"), preferred: priority)
     }
+    return PaletteItem.search(items, query: query, pinyin: Self.enabled("pinyin"), preferred: priority)
+  }
+
+  private func showRows(_ results: [PaletteItem], keepingSelection: Bool = true) {
+    // A result can arrive in a later OCR batch. Explicit navigation wins over
+    // the outstanding selection, and Return stays inactive until a match.
+    if keepingSelection, let selectedRoute { pendingSelection = selectedRoute }
+    rows = results
+    if let target = pendingSelection {
+      index = rows.firstIndex { $0.route == target } ?? -1
+      if index >= 0 { pendingSelection = nil }
+    }
+    resize()
+  }
+
+  private func finishSearch() {
+    if let pendingSelection {
+      if case .local(.captures, _) = pendingSelection {
+        feedback = "截图文字已变化，请重新选择"
+      } else {
+        feedback = "原结果已变化，请重新选择"
+      }
+      self.pendingSelection = nil
+    }
+    searching = false
+  }
+
+  private func refresh(preservingSelection: Bool = false, restoring position: SearchPosition? = nil) {
     searchTask?.cancel()
     searching = false
-    if !preservingSelection { index = 0 }
+    if !preservingSelection {
+      feedback = ""
+      pendingSelection = position?.selection
+      index = position == nil ? 0 : -1
+    }
+    if scope == .assistant && service != nil {
+      showRows(CommandAI.tasks.map { PaletteItem(.ai($0), "AI " + $0, "sparkles") },
+               keepingSelection: preservingSelection)
+      finishSearch()
+      return
+    }
+    let commands = matchingCommands()
     let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
     guard window != nil, input == nil, scope != .commands,
       scope != .all || !term.isEmpty else {
-      let selected = preservingSelection && rows.indices.contains(index) ? rows[index].id : nil
-      rows = commands
-      if let selected { index = rows.firstIndex { $0.id == selected } ?? 0 }
-      resize()
+      showRows(commands, keepingSelection: preservingSelection)
+      finishSearch()
       return
     }
-    if !preservingSelection { rows = scope == .all ? commands : [] }
     searching = true
-    resize()
+    if !preservingSelection { showRows(commands, keepingSelection: false) }
     searchTask = Task { [weak self] in
-      try? await Task.sleep(for: .milliseconds(100))
+      if position == nil { try? await Task.sleep(for: .milliseconds(100)) }
       guard !Task.isCancelled, let self, self.window != nil else { return }
-      // A historical image may appear only in a later OCR batch. Remember its
-      // ID until the search finishes, unless the user selects another result.
-      var selected: PaletteItem?
       await unified.find(term, scope: scope, desktop: desktop) { local in
         guard !Task.isCancelled else { return }
-        if self.rows.indices.contains(self.index) { selected = self.rows[self.index] }
+        guard self.scope == .all else {
+          self.showRows(local)
+          return
+        }
         var kinds = Set<SearchScope>()
         var first = [PaletteItem]()
         var rest = [PaletteItem]()
@@ -385,21 +434,12 @@ final class CommandPalette: NSObject, ObservableObject, NSWindowDelegate {
           }
         }
         let leading = commands.prefix(3)
-        self.rows = Array(leading) + first + Array(commands.dropFirst(leading.count)) + rest
-        if self.scope == .all { self.rows.append(.init(.useText, "处理输入的文字", "text.cursor")) }
-        if let selected { self.index = self.rows.firstIndex { $0.id == selected.id } ?? -1 }
-        self.resize()
+        var results = Array(leading) + first + Array(commands.dropFirst(leading.count)) + rest
+        results.append(.init(.useText, "处理输入的文字", "text.cursor"))
+        self.showRows(results)
       }
       guard !Task.isCancelled else { return }
-      if let selected, index < 0 {
-        if case .local(.captures, _) = selected.route {
-          feedback = "截图文字已变化，请重新选择"
-        } else {
-          feedback = "内容已移除，请重新搜索"
-        }
-      }
-      searching = false
-      resize()
+      finishSearch()
     }
   }
 
@@ -471,7 +511,7 @@ final class CommandPalette: NSObject, ObservableObject, NSWindowDelegate {
         if scope == .assistant { return false }
         cancelFileAction()
         if let content = CommandInput.read(desktop.clips.state.history.board) {
-          load(content)
+          process(content)
         } else {
           feedback = "请粘贴文字、图片或一组本地文件"
         }
@@ -550,7 +590,7 @@ final class CommandPalette: NSObject, ObservableObject, NSWindowDelegate {
     unified.execute(kind, key: key, in: self, process: true, ai: task)
   }
 
-  func startAI(_ text: String, task: String) -> String? {
+  func startAI(_ text: String, task: String, from route: CommandRoute? = nil) -> String? {
     guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return "请先输入或选择文字" }
     let checked: CommandAI.Input
     do { checked = try CommandAI.Input(text, reusing: checkedInput) }
@@ -563,7 +603,7 @@ final class CommandPalette: NSObject, ObservableObject, NSWindowDelegate {
       toggle(.text(text))
     } else {
       service = current
-      load(.text(text))
+      if let route { process(.text(text), from: route) } else { load(.text(text)) }
     }
     guard window != nil, service == current else {
       checkedInput = nil
@@ -597,7 +637,7 @@ final class CommandPalette: NSObject, ObservableObject, NSWindowDelegate {
       unified.execute(kind, key: key, in: self, process: keep)
       return
     case .useText:
-      load(.text(query))
+      process(.text(query), from: item.route)
       return
     case .ai(let name):
       if scope == .assistant {
@@ -733,8 +773,8 @@ final class CommandPalette: NSObject, ObservableObject, NSWindowDelegate {
           return
         }
         source = .text(model.draft)
-      } else if !model.shelfURLs.isEmpty {
-        source = .files(model.shelfURLs, origin: .shelf(model.entries))
+      } else if !model.activeURLs.isEmpty {
+        source = .files(model.activeURLs, origin: .shelf(model.activeEntries))
         reuseShelf = true
       } else {
         let picker = NSOpenPanel()
@@ -766,8 +806,12 @@ final class CommandPalette: NSObject, ObservableObject, NSWindowDelegate {
     // Files just picked in the open panel are an explicit new import.
     if case .files(let urls, let origin) = source, content != nil || reuseShelf {
       var sameBatch = true
-      if reuseShelf, case .shelf(let entries) = origin {
-        sameBatch = model.entries.elementsEqual(entries, by: { $0 === $1 })
+      if case .shelf(let entries) = origin {
+        let matches = model.activeEntries.elementsEqual(entries, by: { $0 === $1 })
+        // The shelf's suggested actions pass an explicit input. Reuse the
+        // selection only if these are the very same rows, even after an await.
+        if checked == nil && matches { reuseShelf = true }
+        sameBatch = !reuseShelf || matches
       }
       guard sameBatch, origin.isCurrent(urls, in: desktop), origin.bind(checked ?? [:]) else {
         previewTask?.cancel()
@@ -823,12 +867,13 @@ final class CommandPalette: NSObject, ObservableObject, NSWindowDelegate {
       model.draft = append && !model.draft.isEmpty ? model.draft + "\n" + text : text
       model.editing = true
     case .files(let urls, let origin):
-      if !append && !model.entries.isEmpty && (model.shelfURLs != urls || conflict) { isolate() }
-      // Only implicit commands reuse the current batch and its password.
       if reuseShelf {
         model.closePreview()
         model.editing = false
       } else {
+        // Importing even one external file resets selection. Compare it with
+        // the whole shelf before allowing the resulting batch to run.
+        if !append && !model.entries.isEmpty && (model.shelfURLs != urls || conflict) { isolate() }
         let refreshImages = if case .shelf = origin { false } else { true }
         model.add(urls, refreshImages: refreshImages, checkedImages: checked ?? [:])
       }
@@ -847,9 +892,11 @@ final class CommandPalette: NSObject, ObservableObject, NSWindowDelegate {
     case .rename: model.renameFiles()
     case .share: model.airDrop()
     case .ocr:
-      if let entry = model.entries.first {
+      if let entry = model.activeEntries.first {
+        let selected = !model.selectionIDs.isEmpty
         model.selectedID = entry.id
         model.capture.receive(entry.url, model: model, systemFile: true)
+        if selected { model.selectFile(entry.id) }
       }
     case .process(let action):
       if Self.smart { advice.record(action) }

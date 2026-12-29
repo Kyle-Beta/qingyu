@@ -56,8 +56,8 @@ struct ArchiveView: View {
         } label: {
           Label("返回", systemImage: "chevron.left")
         }.buttonStyle(.plain).frame(width: 72, alignment: .leading)
-        Text(mode == .zip ? "打包 \(model.entries.count) 个项目"
-          : (model.entries.first?.url.lastPathComponent ?? "压缩包"))
+        Text(mode == .zip ? "打包 \(model.activeEntries.count) 个项目"
+          : (model.activeEntries.first?.url.lastPathComponent ?? "压缩包"))
           .font(.headline).lineLimit(1).truncationMode(.middle)
           .frame(maxWidth: .infinity)
         Text(mode == .browse ? "\(model.settings.index?.count ?? 0) 项" : "")

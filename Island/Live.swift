@@ -178,6 +178,7 @@ final class IslandLive: NSObject, ObservableObject {
   private var timer: Timer?
   private var missingPIDs: Set<Int32> = []
   var active: Bool { !rows.isEmpty }
+  static let webPrefix = "网页 · "
   var webFlash: String? { rows.first { $0.id == "web.flash" }?.message }
   var badgePage: Row? {
     let pending = rows.prefix { $0.phase == .attention }
@@ -238,7 +239,7 @@ final class IslandLive: NSObject, ObservableObject {
           id += "." + UUID().uuidString
         }
       }
-      self.put(id, "网页 · " + message, sticky ? .attention : .completed, "", nil, page: page)
+      self.put(id, Self.webPrefix + message, sticky ? .attention : .completed, "", nil, page: page)
       self.update()
     }
     return alerts

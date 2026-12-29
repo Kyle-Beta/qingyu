@@ -1,22 +1,5 @@
 import SwiftUI
 
-struct LiveBadge: View {
-  @ObservedObject var live: IslandLive
-  var body: some View {
-    if !live.failures.isEmpty {
-      Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.red)
-    } else if live.webFlash != nil {
-      Image(systemName: "bell.fill").foregroundStyle(ButtonTheme.current.color)
-    } else if live.jobs.isEmpty {
-      Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
-    } else {
-      Image(systemName: "terminal").foregroundStyle(ButtonTheme.current.color)
-    }
-    Text(live.badge).monospacedDigit().lineLimit(1).minimumScaleFactor(0.8)
-    Spacer(minLength: 0)
-  }
-}
-
 struct LiveBoard: View {
   @ObservedObject var model: Model
   @ObservedObject var live: IslandLive

@@ -2,10 +2,14 @@ import SwiftUI
 
 @MainActor @Observable
 final class ShakeAnimation {
-  let duration: Double
+  let collapseDuration: Double
   private let speed: Double
   let enabled: Bool
-  private(set) var targeted = false
+  private(set) var prompt: ShakePrompt = .waiting
+  var targeted: Bool {
+    if case .targeted = prompt { return true }
+    return false
+  }
   private(set) var acceptedAt: TimeInterval?
   private var origin = ProcessInfo.processInfo.systemUptime
   private var offset = 0.0
@@ -13,28 +17,33 @@ final class ShakeAnimation {
   init(enabled: Bool, speed: Double = 1) {
     self.enabled = enabled
     self.speed = speed
-    duration = 0.26 / speed
+    collapseDuration = enabled ? 0.26 / speed : 0
   }
 
   func phase(at time: TimeInterval) -> Double {
-    enabled ? offset + (time - origin) * speed * (targeted ? 3.8 : 1.45) : 0
+    enabled ? offset + (time - origin) * speed * (prompt == .waiting ? 1.45 : 3.8) : 0
   }
 
-  func target(_ active: Bool, now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
-    guard active != targeted, acceptedAt == nil else { return }
+  func target(_ group: String?, now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+    guard acceptedAt == nil else { return }
+    let next = group.map { ShakePrompt.targeted(group: $0) } ?? .waiting
+    guard next != prompt else { return }
     // Preserve the position of each orbit as its angular speed changes.
     offset = phase(at: now)
     origin = now
-    targeted = active
+    prompt = next
   }
 
-  func accept(now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
-    if enabled { acceptedAt = now }
+  func accept(group: String, total: Int, duplicates: Int, now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+    guard acceptedAt == nil else { return }
+    prompt = .accepted(group: group, total: total, duplicates: duplicates)
+    acceptedAt = now
   }
 
   func collapse(at time: TimeInterval) -> Double {
     guard let acceptedAt else { return 0 }
-    return min(1, max(0, (time - acceptedAt) / duration))
+    guard enabled else { return 1 }
+    return min(1, max(0, (time - acceptedAt) / collapseDuration))
   }
 }
 
@@ -42,9 +51,39 @@ struct ShakeBadge: View {
   let animation: ShakeAnimation
 
   var body: some View {
-    TimelineView(.animation(minimumInterval: 1.0 / 30, paused: !animation.enabled)) { _ in
-      let now = ProcessInfo.processInfo.systemUptime
-      ShakeBadgeFrame(phase: animation.phase(at: now), collapse: animation.collapse(at: now))
+    // Observe the message outside the animation clock, including Reduce Motion.
+    let prompt = animation.prompt
+    let accepted = animation.acceptedAt != nil
+    let targeted = animation.targeted
+    GeometryReader { geo in
+      if !accepted || animation.enabled {
+        TimelineView(.animation(minimumInterval: 1.0 / 30, paused: !animation.enabled)) { _ in
+          let now = ProcessInfo.processInfo.systemUptime
+          let collapse = animation.collapse(at: now)
+          if collapse < 1 {
+            ShakeBadgeFrame(phase: animation.phase(at: now), collapse: collapse, targeted: targeted)
+          }
+        }
+      }
+      if !accepted {
+        VStack(spacing: 5) {
+          Text(verbatim: prompt.title)
+            .font(.system(size: 19, weight: .semibold))
+            .minimumScaleFactor(0.8)
+          if let detail = prompt.detail {
+            Text(verbatim: detail)
+              .font(.system(size: 13, weight: .medium))
+              .truncationMode(.middle)
+              .foregroundStyle(.white.opacity(0.82))
+          }
+        }
+        .lineLimit(1)
+        .foregroundStyle(.white)
+        .padding(.horizontal, 12).padding(.vertical, 10)
+        .frame(maxWidth: geo.size.width * 0.43)
+        .position(x: geo.size.width * 0.74, y: geo.size.height * 0.5)
+        .accessibilityElement(children: .combine)
+      }
     }
     .allowsHitTesting(false)
   }
@@ -53,6 +92,7 @@ struct ShakeBadge: View {
 struct ShakeBadgeFrame: View {
   let phase: Double
   let collapse: Double
+  let targeted: Bool
 
   var body: some View {
     let shape = RoundedRectangle(cornerRadius: 30, style: .continuous)
@@ -82,15 +122,10 @@ struct ShakeBadgeFrame: View {
         .rotationEffect(.radians(-0.19))
         .scaleEffect(1 - collapse * collapse)
         .position(center)
-        Text("松手放入轻屿")
-          .font(.system(size: 19, weight: .semibold))
-          .foregroundStyle(.white)
-          .position(x: geo.size.width * 0.705, y: geo.size.height * 0.45)
-          .opacity(1 - min(1, collapse * 2))
       }
     }
     .clipShape(shape)
-    .overlay(shape.strokeBorder(.white.opacity(0.23), lineWidth: 1))
+    .overlay(shape.strokeBorder(.white.opacity(targeted ? 0.8 : 0.23), lineWidth: targeted ? 2 : 1))
     .opacity(1 - pow(collapse, 3))
   }
 }

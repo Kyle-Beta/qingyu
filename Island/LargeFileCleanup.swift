@@ -137,6 +137,19 @@ enum LargeFileCleanup {
     var fileResultsLimited: Bool { omittedFile != nil }
     var truncated: Bool { traversalPartial || fileResultsLimited }
 
+    /// Use the filtered scan for the selection, confirmation and Trash operation.
+    func selection(_ requested: Set<String>) -> (ids: Set<String>, bytes: Int64) {
+      guard !requested.isEmpty else { return ([], 0) }
+      var ids = Set<String>()
+      var bytes: Int64 = 0
+      for file in files where requested.contains(file.id) {
+        ids.insert(file.id)
+        let (sum, overflow) = bytes.addingReportingOverflow(file.size)
+        bytes = overflow ? Int64.max : sum
+      }
+      return (ids, bytes)
+    }
+
     /// Warnings must describe the filtered results. The last retained size
     /// can be much larger than every discarded entry.
     func filtered(minimumBytes: Int64, directOnly: Bool) -> Scan {
@@ -159,9 +172,17 @@ enum LargeFileCleanup {
     }
   }
 
+  struct SkippedFile: Identifiable, Sendable {
+    let id: String
+    let reason: String
+    // Only offer Finder for paths that passed the identity checks.
+    var revealURL: URL?
+  }
+
   struct Outcome: Sendable {
-    let moved: Int
-    let failed: Int
+    var moved = 0
+    var skipped: [SkippedFile] = []
+    var failed: Int { skipped.count }
   }
 
   enum Failure: LocalizedError {
@@ -312,9 +333,12 @@ enum LargeFileCleanup {
                           home: URL = FileManager.default.homeDirectoryForCurrentUser,
                           move: (URL) throws -> Void = { try FileManager.default.trashItem(at: $0, resultingItemURL: nil) })
     -> Outcome {
-    var moved = 0, failed = 0
+    var result = Outcome()
     for file in scan.files where selected.contains(file.id) {
-      if Task.isCancelled { failed += 1; continue }
+      if Task.isCancelled {
+        result.skipped.append(.init(id: file.id, reason: "操作已取消"))
+        continue
+      }
       do {
         let (rootFD, info) = try rootDescriptor(scan.root, home: home)
         defer { close(rootFD) }
@@ -343,11 +367,20 @@ enum LargeFileCleanup {
               visible(name, current), Identity(current) == file.identity,
               url.standardizedFileURL.resolvingSymlinksInPath().path == url.path,
               lstat(url.path, &byPath) == 0, Identity(byPath) == file.identity
-        else { throw Failure.unsafeFolder }
-        try move(url)
-        moved += 1
-      } catch { failed += 1 }
+        else {
+          result.skipped.append(.init(id: file.id, reason: "文件已变更或无法核实，请重新分析"))
+          continue
+        }
+        do {
+          try move(url)
+          result.moved += 1
+        } catch {
+          result.skipped.append(.init(id: file.id, reason: error.localizedDescription, revealURL: url))
+        }
+      } catch {
+        result.skipped.append(.init(id: file.id, reason: "所在文件夹已变更或无法访问，请检查路径和权限"))
+      }
     }
-    return Outcome(moved: moved, failed: failed)
+    return result
   }
 }

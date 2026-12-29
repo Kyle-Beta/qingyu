@@ -98,7 +98,9 @@ import AppKit
           if term.isEmpty || name.localizedStandardContains(term)
             || group.localizedStandardContains(term)
           {
-            rows.append(.init(.local(.files, entry.searchRevision.uuidString), name, "tray.full", group))
+            let folder = entry.url.deletingLastPathComponent().path
+            rows.append(.init(.local(.files, entry.searchRevision.uuidString), name, "tray.full",
+                              location: (group, folder)))
             if rows.count >= limit { break outer }
           }
         }
@@ -251,9 +253,9 @@ import AppKit
             palette.feedback = "请先选择纯文字"
             return
           }
-          palette.feedback = palette.startAI(text, task: ai) ?? ""
+          palette.feedback = palette.startAI(text, task: ai, from: .local(scope, key)) ?? ""
         } else if process {
-          palette.load(input)
+          palette.process(input, from: .local(scope, key))
         } else {
           palette.copyHistoryItem(card)
         }
@@ -265,7 +267,7 @@ import AppKit
       for (group, entries) in groups {
         guard let file = entries.first(where: { $0.searchRevision.uuidString == key }) else { continue }
         if process {
-          palette.load(.files([file.url], origin: .shelf([file])))
+          palette.process(.files([file.url], origin: .shelf([file])), from: .local(scope, key))
           return
         }
         guard model.canSwitchGroup else {
@@ -280,7 +282,7 @@ import AppKit
         model.editing = false
         model.fileSearch = nil
         model.hoveredID = nil
-        model.selectedID = file.id
+        model.selectFile(file.id)
         return
       }
     case .captures:
@@ -292,9 +294,9 @@ import AppKit
         return
       }
       if let ai {
-        palette.feedback = palette.startAI(value, task: ai) ?? ""
+        palette.feedback = palette.startAI(value, task: ai, from: .local(scope, key)) ?? ""
       } else if process {
-        palette.load(.text(value))
+        palette.process(.text(value), from: .local(scope, key))
       } else {
         let copied = CaptureOCRView.copyTransient(value, to: desktop.clips.state.history.board)
         palette.feedback = copied ? "已复制" : "复制失败"
@@ -303,7 +305,7 @@ import AppKit
     case .pins:
       if let pin = capture.pictures.windows.first(where: { $0.searchID.uuidString == key }) {
         if process, let image = pin.displayedImage, let data = image.tiffRepresentation {
-          palette.load(.image(data, .tiff, masks: .of(image)))
+          palette.process(.image(data, .tiff, masks: .of(image)), from: .local(scope, key))
         } else {
           palette.close()
           capture.pictures.reveal(pin)
