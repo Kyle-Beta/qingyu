@@ -2,6 +2,8 @@ import AppKit
 
 // Search only live app data. Keep OCR results tied to the lifetime of the source image.
 @MainActor final class UnifiedSearch {
+  typealias Reader = @Sendable (CGImage, CaptureRedactions) throws -> [CaptureLine]
+
   final class Recognition {
     let id = UUID().uuidString
     let text: String
@@ -49,15 +51,20 @@ import AppKit
 
   func recognize(
     _ image: NSImage,
-    timeout: DispatchTimeInterval = CaptureVision.idleLimit,
-    using read: (@Sendable (CGImage, CaptureRedactions) throws -> [CaptureLine])? = nil
+    timeout: DispatchTimeInterval? = nil,
+    using read: Reader? = nil
   ) async -> Recognition? {
     guard !Task.isCancelled else { return nil }
     if let cached = cachedRecognition(image) { return cached }
     guard let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return nil }
     let generation = recognitionGeneration
     let redactions = CaptureRedactions.of(image)
-    let outcome = try? await CaptureVision.run(priority: .utility, timeout: timeout) { request, begin in
+    // Only explicit image searches get here. Allow the first Vision segment to
+    // finish compiling the model without extending the queue or later strips.
+    let outcome = try? await CaptureVision.run(
+      priority: .utility, timeout: timeout ?? CaptureVision.idleLimit,
+      firstLimit: timeout == nil ? CaptureVision.firstSegmentLimit : nil
+    ) { request, begin in
       let lines = try read?(cg, redactions)
         ?? CaptureLine.read(cg, excluding: redactions, request: request, beginSegment: begin)
       return lines.map(\.text).joined(separator: "\n")
@@ -73,9 +80,10 @@ import AppKit
     return result
   }
 
-  func find(_ term: String, scope: SearchScope, desktop: Desktop, emit: ([PaletteItem]) -> Void)
-    async
-  {
+  func find(
+    _ term: String, scope: SearchScope, desktop: Desktop, using read: Reader? = nil,
+    emit: ([PaletteItem]) -> Void
+  ) async {
     let model = desktop.model
     func includes(_ s: SearchScope) -> Bool { scope == .all || scope == s }
     let limit = scope == .all ? 12 : 100
@@ -190,11 +198,17 @@ import AppKit
     // The last await may have failed or returned no matches. In that case
     // there is no new hit to trigger publication of any removals.
     defer { publish(added: false) }
+    // A general query can reuse existing, still-valid text. Only a dedicated
+    // image search should submit previously unseen pixels to Vision.
+    func recognition(_ image: NSImage) async -> Recognition? {
+      if scope == .all { return cachedRecognition(image) }
+      return await recognize(image, using: read)
+    }
     var seen = Set([capture.text])
     if includes(.captures) {
       for image in capture.recentImages {
         guard !Task.isCancelled else { return }
-        guard let result = await recognize(image), seen.insert(result.text).inserted,
+        guard let result = await recognition(image), seen.insert(result.text).inserted,
           let hit = Self.excerpt(result.text, term), !hit.isEmpty
         else { continue }
         rows.append(.init(.local(.captures, result.id), hit, "text.viewfinder"))
@@ -209,7 +223,7 @@ import AppKit
           !rows.contains(where: { $0.route == route }), let image = pin.displayedImage else {
           continue
         }
-        guard let result = await recognize(image), let hit = Self.excerpt(result.text, term),
+        guard let result = await recognition(image), let hit = Self.excerpt(result.text, term),
           pin.displayedImage === image
         else { continue }
         pinResults[pin.searchID.uuidString] = result.id

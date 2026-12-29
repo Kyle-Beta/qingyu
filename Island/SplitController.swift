@@ -419,6 +419,7 @@ final class SplitController: NSObject, ObservableObject, NSWindowDelegate {
     dragScreen = nil
     dragQuery?.cancel()
     dragQuery = nil
+    drag?.start.cancel()
     drag = nil
     if let w = panel {
       w.delegate = nil
@@ -600,6 +601,11 @@ final class SplitController: NSObject, ObservableObject, NSWindowDelegate {
           let frame = LayoutTarget.bounds(of: id, pid: pid, primaryHeight: primary.frame.maxY),
           SplitDragGesture(grab: p, requiresShift: true).hitsTitleBar(frame) else { return }
     shiftStart = (id, pid, frame, event.timestamp)
+  }
+
+  func cancelDrag() {
+    shiftStart = nil
+    if drag != nil || dragQuery != nil { dismiss() }
   }
 
   func beginDrag(_ event: NSEvent) {

@@ -46,8 +46,6 @@ final class IslandPreferences {
     window?.makeKeyAndOrderFront(nil)
   }
 
-  func hideForCapture() { window?.orderOut(nil) }
-
   private func chooseFolder() {
     guard let window, window.attachedSheet == nil, !model.isChoosing else { return }
     let dialog = NSOpenPanel()
@@ -141,31 +139,46 @@ enum SettingsPane: String, CaseIterable {
   case commands = "命令面板", split = "窗口分屏", drag = "拖拽与导出", modes = "场景与提醒", clipboard = "剪贴板", web = "网页接入", organizer = "自动整理"
   case permissions = "隐私与权限", data = "数据与存储", disk = "磁盘清理", guide = "上手与诊断", about = "关于"
   // Keep the original raw value for restored panes and saved command IDs.
-  var title: String { self == .commands ? "统一搜索" : rawValue }
+  var title: String {
+    switch self {
+    case .commands: "统一搜索"
+    case .organizer: "文件整理"
+    default: rawValue
+    }
+  }
+
+  // Disk cleanup remains directly searchable and can be opened from Live.
+  // In the regular sidebar it belongs under Data & Storage.
+  static func sidebarItems(matching query: String) -> [Self] {
+    let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
+    return allCases.filter { item in
+      term.isEmpty ? item != .disk : (item.title + " " + item.details.1).localizedCaseInsensitiveContains(term)
+    }
+  }
+
   var details: (String, String) {
     switch self {
     case .statusMenu: ("menubar.rectangle", "右键菜单 图标 命令面板 剪贴板历史 选择文件 截图上岛 截屏贴图 录屏 贴图组 贴出 隐藏 恢复 关闭")
-    case .general: ("gearshape", "登录启动 提醒声音 系统截图 暂存恢复 草稿")
-    case .modes: ("moon", "场景 专注 演示 免打扰 声音 提醒 模块 时间管理 倒计时 番茄钟 AI 终端")
+    case .general: ("gearshape", "登录启动 系统截图 暂存恢复 草稿")
+    case .modes: ("moon", "场景 专注 演示 免打扰 提醒声音 试听 模块 AI 终端")
     case .guide: ("questionmark.circle", "首次使用 引导 快速上手 诊断 状态")
-    case .appearance: ("rectangle.3.group", "主题 按钮主题色 石墨灰 颜色 配色 强调色 跟随系统 深色 浅色 显示器 网格 面板尺寸 顶部工具栏 录屏 固定面板 更多菜单 收起面板 按钮 胶囊 极简 悬停 全屏 动画 隔空投送")
+    case .appearance: ("rectangle.3.group", "主题 按钮主题色 石墨灰 颜色 配色 强调色 跟随系统 深色 浅色 显示器 网格 面板尺寸 顶部工具栏 录屏 固定面板 更多菜单 收起面板 按钮 胶囊 极简 悬停 全屏 高级 动画速度 尺寸 宽度 高度 位置 隔空投送")
     case .commands: ("magnifyingglass", "命令面板 搜索 推荐 拼音 收藏 最近使用 AI API Key 模型 服务")
     case .split: ("rectangle.split.2x1", "窗口分屏 轮盘 贴边 拖动 间距 布局 Loop Option ⌥ 触发键")
     case .shortcuts: ("keyboard", "组合键 热键 截屏贴图 截图上岛 快捷方式 剪贴板历史")
     case .drag: ("arrow.up.doc", "摇动 摇晃 唤出 保存位置 文件夹 接收 移除")
     case .clipboard: ("doc.on.clipboard", "历史 分组 备份 自动粘贴 保留时间 忽略应用 隐私 清理 容量 颜色 暂停")
     case .web: ("globe", "通知 提醒 接口 来源")
-    case .organizer: ("folder", "文件夹 规则 下载")
-    case .permissions: ("hand.raised", "辅助功能 屏幕录制 Chrome 自动化 授权")
-    case .data: ("internaldrive", "内存清理 清理内存 退出应用 强制退出 高占用应用 memory RAM 缓存 容量 存储 导入 导出 配置 重置 默认 备份")
+    case .organizer: ("folder", "文件夹 规则 下载 手动 预览 移动")
+    case .permissions: ("hand.raised", "辅助功能 屏幕录制 授权")
+    case .data: ("internaldrive", "内存清理 清理内存 高占用应用 memory RAM 缓存 容量 存储 导入 导出 配置 重置 默认 备份")
     case .disk: ("internaldrive.fill", "磁盘 大文件 清理文件 硬盘 已用容量 总容量 可用空间 废纸篓 存储 disk cleanup")
-    case .about: ("info.circle", "版本 构建标识 运行位置 访达 检查更新 升级 GitHub")
+    case .about: ("info.circle", "版本 构建标识 运行位置 访达 检查更新 高级 在终端更新 安装脚本 升级 GitHub")
     }
   }
 }
 
 struct PreferencesView: View {
-  @AppStorage("reminderSound") private var reminderSound = true
   @ObservedObject var model: Model
   @ObservedObject var state: PreferencesState
   @FocusState private var searching: Bool
@@ -177,6 +190,8 @@ struct PreferencesView: View {
   @State private var confirmShelf = false
   @State private var checkingUpdate = false
   @State private var applyingUpdate = false
+  @State private var confirmTerminalUpdate = false
+  @State private var openingTerminal = false
   @State private var updateMessage = ""
   @State private var manualArchive: URL?
   let chooseFolder: () -> Void
@@ -192,8 +207,12 @@ struct PreferencesView: View {
   }()
 
   private var matches: [SettingsPane] {
-    let query = state.query.trimmingCharacters(in: .whitespacesAndNewlines)
-    return SettingsPane.allCases.filter { query.isEmpty || ($0.title + " " + $0.details.1).localizedCaseInsensitiveContains(query) }
+    SettingsPane.sidebarItems(matching: state.query)
+  }
+
+  private var sidebarSelection: SettingsPane {
+    state.pane == .disk && state.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+      ? .data : state.pane
   }
 
   private var sidebar: some View {
@@ -240,14 +259,14 @@ struct PreferencesView: View {
           }
           .focusable().focused($navigating).focusEffectDisabled()
           .onMoveCommand { direction in
-            guard let index = items.firstIndex(of: state.pane),
+            guard let index = items.firstIndex(of: sidebarSelection),
                   direction == .up || direction == .down else { return }
             let next = index + (direction == .down ? 1 : -1)
             if items.indices.contains(next) { state.pane = items[next] }
           }
-          .onAppear { proxy.scrollTo(state.pane) }
-          .onChange(of: state.pane) { proxy.scrollTo(state.pane) }
-          .onChange(of: state.query) { if state.query.isEmpty { proxy.scrollTo(state.pane) } }
+          .onAppear { proxy.scrollTo(sidebarSelection) }
+          .onChange(of: state.pane) { proxy.scrollTo(sidebarSelection) }
+          .onChange(of: state.query) { if state.query.isEmpty { proxy.scrollTo(sidebarSelection) } }
         }
       }
     }
@@ -268,7 +287,7 @@ struct PreferencesView: View {
         if item == .commands { sidebarHeading("功能") }
         if item == .permissions { sidebarHeading("管理与支持") }
       }
-      let selected = state.pane == item
+      let selected = sidebarSelection == item
       let theme = ButtonTheme.current
       Button {
         navigating = true
@@ -299,7 +318,7 @@ struct PreferencesView: View {
   @ViewBuilder private var paneContents: some View {
     switch state.pane {
     case .general: general
-    case .statusMenu: StatusMenuSettings(model: model, recorder: model.screenRecorder)
+    case .statusMenu: StatusMenuSettings(model: model)
     case .drag: dragging
     case .clipboard: clipboard
     case .web: WebAlertSettings(alerts: model.live.webAlerts)
@@ -322,6 +341,15 @@ struct PreferencesView: View {
       sidebar
       VStack(alignment: .leading, spacing: 0) {
         HStack {
+          if state.pane == .disk {
+            Button {
+              state.query = ""
+              state.pane = .data
+            } label: {
+              Label("数据与存储", systemImage: "chevron.left")
+            }.isletLink().help("返回数据与存储")
+            Divider().frame(height: 16)
+          }
           Text(state.pane.title).font(.title2.weight(.semibold))
           Spacer()
           SettingsReset(model: model, pane: state.pane).id(state.pane).controlSize(.small)
@@ -345,7 +373,7 @@ struct PreferencesView: View {
       return .handled
     }
     .onChange(of: state.query) {
-      if !matches.contains(state.pane), let first = matches.first { state.pane = first }
+      if !matches.contains(sidebarSelection), let first = matches.first { state.pane = first }
     }
     .onChange(of: state.pane) { model.recording = nil; model.shortcutMessage = "" }
     .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { _ in
@@ -390,9 +418,32 @@ struct PreferencesView: View {
             checkingUpdate = false
           }
         }
-        .disabled(checkingUpdate || applyingUpdate || Self.version.isEmpty)
+        .disabled(checkingUpdate || applyingUpdate || openingTerminal || Self.version.isEmpty)
         Spacer()
         Link("GitHub 发布页 ↗", destination: ReleaseUpdates.releases).isletLink()
+      }
+      DisclosureGroup("高级更新选项") {
+        Button {
+          confirmTerminalUpdate = true
+        } label: {
+          Label(openingTerminal ? "正在打开…" : "在终端更新…", systemImage: "terminal")
+        }
+        .help("用内置安装脚本检查并更新当前副本，在终端查看进度")
+        .disabled(checkingUpdate || applyingUpdate || openingTerminal || Self.version.isEmpty)
+        .alert("在终端更新轻屿？", isPresented: $confirmTerminalUpdate) {
+          Button("取消", role: .cancel) {}
+          Button("打开终端") {
+            openingTerminal = true
+            updateMessage = ""
+            Task {
+              updateMessage = await model.openTerminalUpdate()
+              openingTerminal = false
+            }
+          }
+        } message: {
+          Text("内置脚本将从 GitHub 获取最新正式版，只更新当前副本。校验通过后会请求退出并重新启动，请先保存工作。"
+            + (model.backupClips ? "" : "\n未开启剪贴板备份，退出会清空历史。"))
+        }
       }
       switch updateResult {
       case .available(let version, let url):
@@ -414,14 +465,11 @@ struct PreferencesView: View {
                 applyingUpdate = false
               }
             }
-            .disabled(applyingUpdate)
+            .disabled(applyingUpdate || openingTerminal)
           }
         }
         if !model.backupClips {
           Text("未开启剪贴板备份，重启会清空历史。").foregroundStyle(.secondary)
-        }
-        if !updateMessage.isEmpty {
-          Text(updateMessage).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         }
       case .current:
         Text("当前版本号与 GitHub 最新发布版相同。").foregroundStyle(.secondary)
@@ -439,11 +487,14 @@ struct PreferencesView: View {
       case nil:
         EmptyView()
       }
+      if !updateMessage.isEmpty {
+        Text(updateMessage).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+      }
     }
   }
 
   @ViewBuilder private var general: some View {
-    Section("启动与提醒") {
+    Section("启动") {
       Toggle(
         "登录时启动",
         isOn: Binding(get: { state.status == .enabled }, set: { state.setEnabled($0) })
@@ -468,13 +519,6 @@ struct PreferencesView: View {
       }
       if !state.message.isEmpty {
         Text(state.message).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
-      }
-      HStack {
-        Text("提醒声音")
-        Spacer()
-        Button("试听") { NSSound(named: "Glass")?.play() }.controlSize(.small)
-        Toggle("提醒声音", isOn: $reminderSound).labelsHidden()
-          .help("番茄钟到点连响三声。网页和任务提醒在 1.5 秒内只响一次。")
       }
     }
     Section("暂存与截图") {

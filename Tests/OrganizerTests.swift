@@ -2,14 +2,6 @@ import Foundation
 
 @main @MainActor
 enum OrganizerTests {
-  private static func waitFor(_ reason: String, _ ready: () -> Bool) async throws {
-    let deadline = ContinuousClock.now + .seconds(5)
-    while !ready() {
-      precondition(ContinuousClock.now < deadline, "等待超时 · " + reason)
-      try await Task.sleep(for: .milliseconds(20))
-    }
-  }
-
   static func main() async throws {
     let fm = FileManager.default
     let suite = "OrganizerTests.\(UUID())"
@@ -27,9 +19,8 @@ enum OrganizerTests {
       try Data([1]).write(to: file(name), options: .withoutOverwriting)
     }
     let rules = [FolderRule(extensions: "pdf", destination: "文件")]
-    let organizer = Organizer(defaults: settings, settle: .milliseconds(200))
-    defer { organizer.stop() }
-    precondition(!organizer.enabled && !organizer.canRun)
+    let organizer = Organizer(defaults: settings)
+    precondition(!organizer.canRun)
     organizer.choose(folder)
     organizer.setRules(rules)
     organizer.setRules([FolderRule(extensions: "pdf", destination: "..")])
@@ -40,8 +31,10 @@ enum OrganizerTests {
     await organizer.scan()
     let names = organizer.preview?.moves.map(\.name) ?? []
     precondition(Set(names) == ["原有.pdf", "保留.pdf"] && !exists("文件"))
-    organizer.start()
-    precondition(organizer.locked && !organizer.enabled)
+    organizer.setRules([])
+    precondition(organizer.locked && organizer.rules == rules)
+    await organizer.confirm([])
+    precondition(organizer.preview != nil && !exists("文件"))
     await organizer.confirm(["原有.pdf"])
     precondition(organizer.preview == nil && exists("文件/原有.pdf") && exists("保留.pdf"))
     await organizer.undo()
@@ -101,94 +94,65 @@ enum OrganizerTests {
     precondition(organizer.last == nil)
     print("PASS · retargeting a protected link during a batch protects the new target on move and undo")
 
+    // Old preferences may have enabled the watcher. Keep its folder and rules,
+    // but require an explicit preview and selection for every batch.
+    struct LegacyConfiguration: Encodable {
+      let folder: URL?
+      let rules: [FolderRule]
+      let enabled = true
+    }
+    let key = "folderOrganizer.v1"
+    let legacy = LegacyConfiguration(folder: organizer.folder, rules: rules)
+    settings.set(try JSONEncoder().encode(legacy), forKey: key)
+    let restored = Organizer(defaults: settings)
+    precondition(restored.folder == organizer.folder && restored.rules == rules)
+    precondition(!restored.locked && restored.status.isEmpty && restored.preview == nil)
+    restored.setRules(rules)
+    let saved = try JSONSerialization.jsonObject(with: settings.data(forKey: key)!) as! [String: Any]
+    precondition(saved["enabled"] == nil && Organizer(defaults: settings).rules == rules)
     var notices = [Bool]()
-    organizer.notify = { _, error in notices.append(error) }
-    organizer.protectedPaths = { [file("暂存.pdf").standardizedFileURL.path] }
-    organizer.start()
-    try await waitFor("监听启动") { organizer.status.hasPrefix("监听中") }
-    let restored = Organizer(defaults: settings, settle: .milliseconds(120))
-    precondition(restored.folder == organizer.folder && restored.rules == rules && restored.enabled)
-    organizer.setRules([])
-    precondition(organizer.rules == rules)
-    await organizer.scan()
-    precondition(organizer.preview == nil)
+    restored.notify = { _, error in notices.append(error) }
     try create("暂存.pdf")
     try create("下载.pdf.crdownload")
     try create("新增.pdf")
-    // Keep changing size for longer than two sampling intervals.
-    let writer = try FileHandle(forWritingTo: file("新增.pdf"))
-    try writer.seekToEnd()
-    for _ in 0..<12 {
-      try await Task.sleep(for: .milliseconds(40))
-      precondition(exists("新增.pdf") && !exists("文件/新增.pdf"))
-      try writer.write(contentsOf: Data([2]))
-    }
-    try writer.close()
-    try await waitFor("稳定后自动移动") {
-      !organizer.working && organizer.last?.moves.first?.name == "新增.pdf"
-    }
-    let bytes = try Data(contentsOf: file("文件/新增.pdf"))
-    precondition(bytes.count == 13 && !exists("新增.pdf") && notices.contains(false))
-    precondition(exists("暂存.pdf") && exists("下载.pdf.crdownload") && exists("无关.txt"))
-    precondition(exists("原有.pdf") && exists("保留.pdf"))
-    await organizer.undo()
-    precondition(exists("文件/新增.pdf"), "监听中不应撤销")
-    organizer.stop()
-    await organizer.undo()
-    precondition(exists("新增.pdf") && organizer.last == nil)
-    try create("暂停期间.pdf")
-    try await Task.sleep(for: .milliseconds(450))
-    precondition(exists("暂停期间.pdf") && exists("新增.pdf") && !organizer.enabled)
-    precondition(!Organizer(defaults: settings).enabled)
+    try create("变更.pdf")
+    try Data().write(to: file("空白.pdf"))
+    await restored.confirm(["新增.pdf"])
+    precondition(exists("新增.pdf") && notices.isEmpty)
+    await restored.scan()
+    let preview = Set(restored.preview!.moves.map(\.name))
+    precondition(preview.contains("新增.pdf") && !preview.contains("空白.pdf"))
+    precondition(!preview.contains("下载.pdf.crdownload") && !preview.contains("无关.txt"))
+    restored.preview = nil
+    await restored.confirm(["新增.pdf"])
+    precondition(exists("新增.pdf") && notices.isEmpty)
+    await restored.scan()
+    try create("预览后新增.pdf")
+    try Data([1, 2]).write(to: file("变更.pdf"))
+    restored.protectedPaths = { [file("暂存.pdf").standardizedFileURL.path] }
+    await restored.confirm(["暂存.pdf", "预览后新增.pdf", "变更.pdf", "新增.pdf"])
+    precondition(exists("暂存.pdf") && exists("预览后新增.pdf") && exists("变更.pdf"))
+    precondition(exists("文件/新增.pdf") && notices == [false])
+    await restored.undo()
+    precondition(exists("新增.pdf") && restored.last == nil)
+    print("PASS · legacy rules stay manual, skipped and unconfirmed files remain in place")
 
-    // Simulate launching with the previously saved enabled configuration.
-    defer { restored.stop() }
-    restored.resume()
-    try await waitFor("重启恢复监听") { restored.status.hasPrefix("监听中") }
-    let intervals = (0..<8).map { Organizer.emptyDelay(after: $0, settle: .seconds(6)) }
-    precondition(intervals == [6, 6, 6, 6, 12, 24, 24, 24].map { Duration.seconds($0) })
-    let empty = file("先创建后写入.pdf")
-    try Data().write(to: empty)
-    try await Task.sleep(for: .milliseconds(175))
-    try Data([1, 2]).write(to: empty)
-    try await waitFor("空文件填充后归档") { exists("文件/先创建后写入.pdf") }
-    // A writer can open an empty file well after the original five samples.
-    // No rename or additional directory event should be needed.
-    let delayed = file("延迟写入.pdf")
-    try Data().write(to: delayed)
-    try await Task.sleep(for: .milliseconds(950))
-    let stream = try FileHandle(forWritingTo: delayed)
-    try stream.write(contentsOf: Data([3, 4]))
-    try stream.close()
-    try await waitFor("延迟写入后归档") { exists("文件/延迟写入.pdf") }
-    precondition((try? Data(contentsOf: file("文件/延迟写入.pdf"))) == Data([3, 4]))
-    print("PASS · delayed in-place writes restart settling without another directory event")
-    restored.processing = { true }
-    try fm.moveItem(at: file("下载.pdf.crdownload"), to: file("下载.pdf"))
-    try await Task.sleep(for: .milliseconds(400))
-    precondition(exists("下载.pdf"))
-    restored.processing = { false }
-    try await waitFor("岛内任务结束") { exists("文件/下载.pdf") && !restored.working }
-    precondition(exists("暂停期间.pdf") && exists("新增.pdf"))
-
-    // Become busy after the first move. No additional directory event should
-    // be needed to finish, and a newly protected file must stay in place.
-    var interrupted = false
-    restored.processing = {
-      if exists("文件/101.pdf") { interrupted = true }
-      return interrupted
-    }
+    // A new shelf task interrupts the batch. Only confirmed, successful moves can be undone.
     for name in ["101.pdf", "102.pdf", "103.pdf"] { try create(name) }
-    try await waitFor("整理中途变忙") { interrupted && !restored.working }
-    precondition(exists("102.pdf") && exists("103.pdf"))
-    restored.protectedPaths = { [file("103.pdf").standardizedFileURL.path] }
+    restored.processing = { exists("文件/101.pdf") }
+    await restored.scan()
+    await restored.confirm(["101.pdf", "102.pdf", "103.pdf"])
     restored.processing = { false }
-    try await waitFor("空闲后重新检查未处理文件") { exists("文件/102.pdf") && !restored.working }
-    precondition(exists("103.pdf") && !exists("文件/103.pdf"))
-    print("PASS · interrupted watch batches retry after idle and recheck live protection")
-
-    try fm.moveItem(at: folder, to: root.appendingPathComponent("移动后"))
-    try await waitFor("监听文件夹已移动") { !restored.enabled }
+    precondition(exists("文件/101.pdf") && exists("102.pdf") && exists("103.pdf"))
+    precondition(restored.last?.moves.map(\.name) == ["101.pdf"])
+    await restored.undo()
+    precondition(exists("101.pdf") && restored.last == nil)
+    await restored.scan()
+    let movedFolder = root.appendingPathComponent("移动后")
+    try fm.moveItem(at: folder, to: movedFolder)
+    await restored.confirm(["101.pdf"])
+    precondition(fm.fileExists(atPath: movedFolder.appendingPathComponent("101.pdf").path))
+    precondition(restored.last == nil)
     print("Organizer tests passed")
   }
 }

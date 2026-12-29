@@ -7,12 +7,7 @@ struct CommandAI: Codable, Equatable {
   static let official = "https://api.openai.com/v1/responses"
   static let defaultModel = "gpt-6.3-astra"
   var usesResponses: Bool { endpoint.path.hasSuffix("/responses") }
-  static let samples = [
-    ("问答", "请只回答数字，二加三等于几？"),
-    ("总结", "轻屿新版已发布。新版可以同时搜索文件和剪贴板。请用一句话概括。"),
-    ("润色", "我们明天上午十点开会，麻烦大家都准时来一下。"),
-    ("翻译为中文", "The meeting starts at ten tomorrow morning."),
-  ]
+  static let tasks = ["问答", "总结", "润色", "翻译为中文"]
   static let verifiedKey = "commands.ai.verified"
   static var verified: CommandAI? {
     guard let value = UserDefaults.standard.data(forKey: verifiedKey), let saved,
@@ -321,8 +316,7 @@ struct CommandSettings: View {
           } catch { status = error.localizedDescription }
         }
         if configured {
-          Button(testing ? "测试中…" : "测试连接") { check([("问答", "你好")]) }.disabled(testing)
-          Button("测试全部 AI 功能") { check(CommandAI.samples) }.disabled(testing)
+          Button(testing ? "测试中…" : "测试连接") { checkConnection() }.disabled(testing)
         }
       }
       .disabled(testing)
@@ -346,13 +340,13 @@ struct CommandSettings: View {
     } footer: {
       VStack(alignment: .leading, spacing: 5) {
         Text("搜索在本机完成。点击 AI 操作会直接发送所选文字，截图翻译仅发送识别出的文字。密钥不随设置导出。")
-        Text("连接测试会发送「你好」，全部测试会发送 4 条内置样例，可能产生费用。连接成功后可在截图工具中使用翻译，失败后可重新测试。")
+        Text("连接测试会发送「你好」，可能产生费用。连接成功后可在截图工具中使用翻译，失败后可重新测试。")
         Text("官方接口使用 Responses API，自定义服务可填 Chat Completions 地址。")
       }.fixedSize(horizontal: false, vertical: true)
     }
   }
 
-  private func check(_ samples: [(String, String)]) {
+  private func checkConnection() {
     guard !testing, let service = CommandAI.saved,
       service == (try? CommandAI(address: address, model: model)), key.isEmpty
     else {
@@ -360,23 +354,15 @@ struct CommandSettings: View {
       return
     }
     testing = true
-    status = ""
+    status = "正在测试连接…"
     Task { @MainActor in
       defer { testing = false }
-      var lines = [String]()
-      for (name, sample) in samples {
-        status = (lines + ["正在测试" + name + "…"]).joined(separator: "\n")
-        do {
-          let reply = try await service.run(sample, task: name)
-          lines.append(
-            (samples.count == 1 ? "连接成功 · " + service.model : name) + "  "
-              + String(reply.prefix(160)))
-        } catch {
-          lines.append(name + "失败 · " + error.localizedDescription)
-          if samples.count == 1 { break }
-        }
+      do {
+        let reply = try await service.run("你好", task: "问答")
+        status = "连接成功 · " + service.model + "  " + String(reply.prefix(160))
+      } catch {
+        status = "连接失败 · " + error.localizedDescription
       }
-      status = lines.joined(separator: "\n")
     }
   }
 }

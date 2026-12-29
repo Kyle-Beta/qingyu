@@ -93,6 +93,21 @@ import Darwin
             print(format + " levels 1/5/9 OK")
         }
 
+        // Names are disambiguated before the extension, even for literal glob characters.
+        let original = first.appendingPathComponent("示例 [ ]?.txt")
+        let duplicate = second.appendingPathComponent(original.lastPathComponent)
+        try Data([1]).write(to: original)
+        try Data([2]).write(to: duplicate)
+        let pair = root.appendingPathComponent("pair.zip")
+        try await pack([original, duplicate], pair)
+        let restored = root.appendingPathComponent("pair")
+        try unpack(pair, restored)
+        let a = try Data(contentsOf: restored.appendingPathComponent(original.lastPathComponent))
+        let b = try Data(contentsOf: restored.appendingPathComponent("示例 [ ]? (2).txt"))
+        precondition(a == Data([1]) && b == Data([2]))
+        try fm.removeItem(at: original)
+        try fm.removeItem(at: duplicate)
+
         let archive = root.appendingPathComponent("secure.zip")
         let password = "演示-" + UUID().uuidString
         try await pack([primary], archive, password: password)

@@ -98,7 +98,7 @@ struct CommandView: View {
         state.scope = scope
         focus = true
       }
-      .help("点按或左右拖动，切换搜索范围")
+      .help("点按或拖动切换范围。「全部」只查已有的识别文字。要识别新图片，请选择「截图文字」或「贴图」。")
       if state.service == nil {
         Button("设置 OpenAI", action: settings).isletLink().fixedSize()
       }
@@ -262,7 +262,6 @@ struct CommandView: View {
     case .local(let scope, _):
       let action = scope == .files ? "定位" : scope == .pins ? "显示" : "复制"
       return scope.rawValue + " · " + action
-    case .timer: return state.model.pomodoro.state == .running ? "暂停" : "开始 / 继续"
     case .record: return recorder.phase == .idle ? "录屏设置" : StatusAction.recording.title(recorder.phase)
     case .cleanMemory: return state.model.memoryCleanup.running ? "正在清理…" : "仅清理轻屿缓存和空闲内存"
     case .memoryOverview: return "全机用量与高占用应用"

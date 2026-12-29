@@ -83,12 +83,7 @@ final class Model: NSObject, ObservableObject, NSSharingServiceDelegate {
   }
 
   @Published var profile = SettingsStore.load() {
-    didSet {
-      profile.save()
-      if oldValue.timer && !profile.timer && pomodoro.active {
-        pomodoro.reset(resting: pomodoro.resting)
-      }
-    }
+    didSet { profile.save() }
   }
   @Published var quietApps = UserDefaults.standard.dictionary(forKey: "quietApps") as? [String:String] ?? [:] {
     didSet { UserDefaults.standard.set(quietApps, forKey: "quietApps") }
@@ -197,6 +192,7 @@ final class Model: NSObject, ObservableObject, NSSharingServiceDelegate {
   var openAppearance = {}
   var openDiskCleanup = {}
   var installUpdate: (String, URL) async -> InstalledUpdate.Outcome = { _, _ in .init("当前不能自动更新。") }
+  var openTerminalUpdate: () async -> String = { "当前不能启动终端更新。" }
   var togglePreview: (Int) -> Void = { _ in }
   var closePreview = {}
   var refreshCapsule = {}
@@ -397,7 +393,6 @@ final class Model: NSObject, ObservableObject, NSSharingServiceDelegate {
     return count
   }
 
-  let pomodoro = Pomodoro()
   let live = IslandLive()
   let organizer = Organizer()
   @Published var showingMemory = false

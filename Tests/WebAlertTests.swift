@@ -15,7 +15,11 @@ struct WebAlertTests {
     precondition(WebAlerts.origin(source) == source)
     let web = WebAlerts(defaults: nil)
     var messages = [String]()
-    web.deliver = { message, sticky, _ in messages.append(sticky ? message : "flash: " + message) }
+    var destination: URL?
+    web.deliver = { message, sticky, page in
+      messages.append(sticky ? message : "flash: " + message)
+      destination = page
+    }
 
     func check(
       _ body: String, host: String = "127.0.0.1:17321", path: String = "/v1/notify",
@@ -47,9 +51,10 @@ struct WebAlertTests {
     let sample = source + "/reports/view?item=6#summary"
     precondition(WebAlerts.page(sample, origin: source)?.absoluteString == sample)
     precondition(messages.isEmpty)
-    precondition(check(#"{"message":"  正常  "}"#, type: "application/json; charset=utf-8") == 204)
+    let notice = #"{"message":"  正常  ","url":"\#(sample)"}"#
+    precondition(check(notice, type: "application/json; charset=utf-8") == 204)
     precondition(check(body) == 429)
-    precondition(messages == ["flash: 正常"])
+    precondition(messages == ["flash: 正常"] && destination?.absoluteString == sample)
     print("Web alert request checks passed")
     if CommandLine.arguments.contains("--http") { try await http() }
   }

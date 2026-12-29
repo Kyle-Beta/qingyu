@@ -99,10 +99,10 @@ cp Build/Info.plist "$work/reference.plist"
 plutil -replace CFBundleShortVersionString -string 3.0.0 "$work/reference.plist"
 plutil -replace CFBundleVersion -string 45 "$work/reference.plist"
 cp "$work/reference.plist" "$info"
-for item in MacOS/DropIsland Resources/{island-run,island-ai-hook,Islet.icns,install-latest.sh} _CodeSignature/CodeResources; do
+for item in MacOS/DropIsland Resources/{island-run,island-ai-hook,Islet.icns,install-latest.sh,update.command} _CodeSignature/CodeResources; do
   echo fixture > "$app/Contents/$item"
 done
-chmod +x "$app/Contents/MacOS/DropIsland" "$app/Contents/Resources/"island-*
+chmod +x "$app/Contents/MacOS/DropIsland" "$app/Contents/Resources/"{island-*,install-latest.sh,update.command}
 helper="$app/Contents/Resources/island-run"
 echo "private-note" > "$app/Contents/Resources/.DS_Store"
 xattr -w com.example.note private-metadata "$helper"
@@ -135,7 +135,8 @@ for archive in "$submitted" "$zip"; do
   folder="$work/${archive##*/}.check"
   ditto -x -k "$archive" "$folder"
   restored="$folder/轻屿.app/Contents"
-  [[ -x "$restored/Resources/island-run" && ! -f "$restored/Resources/.DS_Store" ]] || fail "包内容有误"
+  [[ -x "$restored/Resources/install-latest.sh" && -x "$restored/Resources/update.command" &&
+     -x "$restored/Resources/island-run" && ! -f "$restored/Resources/.DS_Store" ]] || fail "包内容有误"
   if xattr -p com.example.note "$restored/Resources/island-run" >/dev/null 2>&1; then fail "泄漏本机扩展属性"; fi
 done
 [[ ! -f "$work/submitted.zip.check/轻屿.app/Contents/CodeResources" ]] || fail "提交顺序错误"
@@ -158,6 +159,11 @@ ln -s "$work/original" "$helper"
 reject_before_upload symlink
 unlink "$helper"
 mv "$work/original" "$helper"
+for name in install-latest.sh update.command; do
+  chmod -x "$app/Contents/Resources/$name"
+  reject_before_upload not-executable
+  chmod +x "$app/Contents/Resources/$name"
+done
 reject_before_upload empty ""
 reject_before_upload extra "$app" unexpected
 for reason in signature architecture multiple team compressed expanded metadata; do reject_before_upload "$reason"; done

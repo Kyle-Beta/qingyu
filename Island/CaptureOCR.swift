@@ -21,7 +21,7 @@ enum CaptureVision {
   private static let pending = Mutex((count: 0, searches: [BlockOperation]()))
   static let idleLimit: DispatchTimeInterval = .seconds(12)
   // Compiling the text model on a new build can take over 24 seconds.
-  // Both cancellable interfaces keep the original request on its worker.
+  // Explicit image reads keep the original request on its worker.
   static let firstSegmentLimit: DispatchTimeInterval = .seconds(45)
   private static let queue: OperationQueue = {
     let queue = OperationQueue()
@@ -71,12 +71,13 @@ enum CaptureVision {
   static func run<Value: Sendable>(
     priority: QualityOfService = .userInitiated,
     timeout: DispatchTimeInterval = idleLimit,
+    firstLimit: DispatchTimeInterval? = nil,
     _ read: @escaping Read<Value>
   ) async throws -> Value {
-    try await perform(priority: priority, timeout: timeout, firstLimit: nil, onSlow: nil, read).value
+    try await perform(priority: priority, timeout: timeout, firstLimit: firstLimit, onSlow: nil, read).value
   }
 
-  // Search, queueing, file decoding and subsequent strips keep the idle limit.
+  // Queueing, file decoding and subsequent strips keep the idle limit.
   static func runForShelf<Value: Sendable>(
     timeout: DispatchTimeInterval = idleLimit,
     firstLimit: DispatchTimeInterval = firstSegmentLimit,

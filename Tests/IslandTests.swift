@@ -53,7 +53,11 @@ struct IslandTests {
         to: output.appendingPathComponent(name + ".png"), options: .atomic)
     }
     do {
-      precondition(ClipSuggestion.classify("2+3*4") == .calculation("14"))
+      for value in ["2+3*4", "2026-12-29", "2026/12/29", "010-12345678"] {
+        precondition(ClipSuggestion.classify(value) == nil)
+        let (_, rows) = PaletteItem.context(.text(value), smart: true, ai: false)
+        precondition(!rows.contains { $0.route == .convert })
+      }
       precondition(ClipSuggestion.classify("1/0") == nil)
       precondition(ClipSuggestion.classify("user@example.org")?.category == "邮箱")
       precondition(ClipSuggestion.classify("~/Documents")?.category == "文件路径")
@@ -199,7 +203,9 @@ struct IslandTests {
       let official = try CommandAI(address:"https://api.openai.com/v1",model:CommandAI.defaultModel)
       precondition(official.endpoint.absoluteString == CommandAI.official)
       let (_,textRows) = PaletteItem.context(.text("测试样例"),smart:true,ai:true)
-      for (task,sample) in CommandAI.samples {
+      let examples = [("问答", "二加三等于几？"), ("总结", "新版已发布。"), ("润色", "我们明天上午十点开会。"), ("翻译为中文", "The meeting starts at ten.")]
+      precondition(CommandAI.tasks == examples.map { $0.0 })
+      for (task, sample) in examples {
         precondition(textRows.contains { $0.route == .ai(task) })
         let request = try official.request(text:sample,task:task,key:"test-only")
         let body = try JSONSerialization.jsonObject(with:request.httpBody!) as! [String:Any]
@@ -227,23 +233,15 @@ struct IslandTests {
       // throughout the snapshot and search debounce.
       guard let searchPanel = commands.preparePanel(nil), let searchView = searchPanel.contentView
       else { preconditionFailure("Could not prepare the initial command search") }
-      let originalTimer = model.profile.timer
-      model.profile.timer = false
-      let timerCommand = catalog.first { $0.route == .timer }!
-      let oldFavorites = commands.favorites
-      commands.favorites = [timerCommand.id]
-      model.profile.timer = true
-      precondition(commands.rows.contains { $0.route == .timer })
-      model.pomodoro.toggle()
-      model.profile.timer = false
-      precondition(!model.pomodoro.active && !commands.rows.contains { $0.route == .timer })
-      commands.execute(timerCommand)
-      precondition(!model.pomodoro.active)
-      commands.favorites = oldFavorites
-      commands.feedback = ""
-      commands.index = 0
-      model.profile.timer = originalTimer
-      print("PASS · time management gates favorites, stale commands and active countdowns")
+      precondition(!catalog.contains { $0.title == "番茄钟" })
+      precondition(!commands.rows.contains { $0.id == "番茄钟" })
+      precondition(SettingsPane.sidebarItems(matching: "").count == SettingsPane.allCases.count - 1)
+      precondition(!SettingsPane.sidebarItems(matching: "").contains(.disk))
+      precondition(SettingsPane.sidebarItems(matching: "磁盘清理") == [.disk])
+      precondition(SettingsPane.sidebarItems(matching: "提醒声音") == [.modes])
+      precondition(SettingsPane.sidebarItems(matching: "文件整理") == [.organizer])
+      precondition(SettingsPane(rawValue: "自动整理") == .organizer)
+      print("PASS · streamlined file actions, text suggestions, settings routes and command catalog")
       try await snap("commands", from: searchView)
       commands.query = "设置"
       for _ in 0..<100 where commands.searching { try await Task.sleep(for: .milliseconds(20)) }
@@ -264,6 +262,16 @@ struct IslandTests {
       commands.scope = .commands
       precondition(commands.rows.isEmpty)
       print("PASS · unified search excludes installed apps and retains command scope")
+      // A single shelf PDF still offers splitting, even if the user has
+      // previously starred a multi-file command.
+      let starred = commands.favorites
+      commands.favorites = [Action.pdf.info.0, Action.duplicates.info.0, Action.stats.info.0]
+      model.entries = [Entry(scratch.appendingPathComponent("report.pdf"))]
+      commands.query = ""
+      precondition(commands.rows.contains { $0.route == .process(.split) })
+      precondition(!commands.rows.contains { commands.favorites.contains($0.id) })
+      model.entries = []
+      commands.favorites = starred
       commands.query = "统一搜索"
       precondition(commands.rows.first?.route == .settings(.commands))
       precondition(commands.rows.first?.id == "设置 · 命令面板")
@@ -428,6 +436,8 @@ struct IslandTests {
     }
     let area = view as! DropArea
     model.renaming = true
+    let blockedUpdate = await model.openTerminalUpdate()
+    precondition(blockedUpdate.contains("正忙"))
     precondition(desktop.applicationShouldTerminate(app) == .terminateCancel)
     precondition(model.organizer.processing())
     model.renaming = false
@@ -461,25 +471,30 @@ struct IslandTests {
     let suite = "Islet.tests." + UUID().uuidString
     let defaults = UserDefaults(suiteName: suite)!
     defer { defaults.removePersistentDomain(forName: suite) }
-    CommandPalette.removeLegacyAppReferences(from: defaults)
+    CommandPalette.removeRetiredCommands(from: defaults)
     precondition(defaults.object(forKey: "commands.stars") == nil)
-    defaults.set(["剪贴板历史", "app|com.apple.calculator", "截图识别文字"], forKey: "commands.stars")
-    defaults.set(["app|com.apple.Terminal"], forKey: "commands.history")
-    for _ in 0..<2 { CommandPalette.removeLegacyAppReferences(from: defaults) }
+    defaults.set(["剪贴板历史", "番茄钟", "app|com.apple.calculator", "截图识别文字"], forKey: "commands.stars")
+    defaults.set(["app|com.apple.Terminal", "番茄钟"], forKey: "commands.history")
+    for _ in 0..<2 { CommandPalette.removeRetiredCommands(from: defaults) }
     precondition(defaults.stringArray(forKey: "commands.stars") == ["剪贴板历史", "截图识别文字"])
     precondition(defaults.stringArray(forKey: "commands.history") == [])
-    print("PASS · legacy application IDs removed without changing command preferences")
+    print("PASS · retired commands removed while keeping other favorites in order")
     defaults.set(true, forKey: "manualOnly")
     defaults.set(false, forKey: "motion")
     var profile = SettingsStore.load(defaults)
-    precondition(!profile.automatic && !profile.motion && !profile.timer)
-    var timerOptions = profile
-    timerOptions.timer = true
-    timerOptions.save(defaults)
-    precondition(SettingsStore.load(defaults).timer)
-    timerOptions.timer = false
-    timerOptions.save(defaults)
-    precondition(!SettingsStore.load(defaults).timer)
+    precondition(!profile.automatic && !profile.motion)
+    precondition(!profile.toolVisible(.recording) && !profile.toolVisible(.share))
+    precondition(profile.order.filter(profile.toolVisible) == [.search, .camera, .clipboard, .pin, .more, .collapse])
+    var oldOptions = try JSONSerialization.jsonObject(with: JSONEncoder().encode(profile)) as! [String: Any]
+    oldOptions["timer"] = true
+    oldOptions["timerSound"] = false
+    for key in ["disableEdgeSnap", "globeWheel", "plainSnap", "hiddenTools"] { oldOptions.removeValue(forKey: key) }
+    let legacyOptions = try SettingsStore.decode(JSONSerialization.data(withJSONObject: oldOptions))
+    precondition(legacyOptions.splitWithOption && legacyOptions.snapWithoutShift && legacyOptions.edgeSnap)
+    precondition(ToolItem.allCases.allSatisfy(legacyOptions.toolVisible))
+    let exported = try JSONSerialization.jsonObject(with: JSONEncoder().encode(legacyOptions)) as! [String: Any]
+    precondition(exported["timer"] == nil && exported["timerSound"] == nil)
+    precondition(legacyOptions.motion == profile.motion && legacyOptions.shortcuts == profile.shortcuts)
     precondition(profile.buttonTheme == .system && ButtonTheme.allCases == [.system, .graphite])
     for (appearance, dark) in [(NSAppearance.Name.aqua, false), (.darkAqua, true),
                                (.accessibilityHighContrastAqua, false), (.accessibilityHighContrastDarkAqua, true)] {
@@ -519,7 +534,7 @@ struct IslandTests {
     let priorColors = try SettingsStore.decode(priorData)
     precondition(priorColors == colors && priorColors.buttonTheme == .system)
     print("PASS · two button themes, independent light/dark mode and legacy profile compatibility")
-    var oldToolbar = priorObject
+    var oldToolbar = oldOptions
     oldToolbar["order"] = ["隔空投送", "截图", "剪贴板"]
     oldToolbar["showCamera"] = false
     oldToolbar["showClipboard"] = true
@@ -538,7 +553,7 @@ struct IslandTests {
     precondition(restoredToolbar.order.first == .collapse && !restoredToolbar.toolVisible(.search))
     precondition(!restoredToolbar.toolVisible(.pin) && restoredToolbar.toolVisible(.more))
     restoredToolbar.resetToolbar()
-    precondition(restoredToolbar.order == ToolItem.allCases && ToolItem.allCases.allSatisfy(restoredToolbar.toolVisible))
+    precondition(restoredToolbar.order == ToolItem.allCases && restoredToolbar.order.filter(restoredToolbar.toolVisible) == profile.order.filter(profile.toolVisible))
     oldToolbar["order"] = ["截图", "截图", "剪贴板"]
     let duplicatedTools = try JSONSerialization.data(withJSONObject: oldToolbar)
     precondition((try? SettingsStore.decode(duplicatedTools)) == nil)
@@ -576,21 +591,21 @@ struct IslandTests {
     precondition(trigger.update(code: 59, flags: [.maskAlternate, .maskControl], visible: true) == .cancel)
     precondition(trigger.update(code: 61, flags: .maskControl, visible: false) == .release)
     var splitProfile = profile
-    precondition(profile.splitWithOption && profile.edgeSnap && profile.snapWithoutShift)
+    precondition(!profile.splitWithOption && !profile.edgeSnap && !profile.snapWithoutShift)
     let defaultSplit = try SettingsStore.decode(JSONEncoder().encode(profile))
-    precondition(defaultSplit.splitWithOption && defaultSplit.snapWithoutShift)
-    splitProfile.splitWithOption = false
-    let withoutOption = try SettingsStore.decode(JSONEncoder().encode(splitProfile))
-    precondition(!withoutOption.splitWithOption && withoutOption.snapWithoutShift)
-    let savedWheel = try JSONSerialization.jsonObject(with: JSONEncoder().encode(splitProfile)) as? [String: Any]
-    precondition(savedWheel?["globeWheel"] as? Bool == false)
-    splitProfile.snapWithoutShift = false
-    let withoutGestures = try SettingsStore.decode(JSONEncoder().encode(splitProfile))
-    precondition(!withoutGestures.splitWithOption && !withoutGestures.snapWithoutShift && withoutGestures.edgeSnap)
+    precondition(defaultSplit == profile && defaultSplit.shortcuts.extra[.split] == Shortcuts.splitKey)
     splitProfile.splitWithOption = true
+    splitProfile.edgeSnap = true
+    let withOption = try SettingsStore.decode(JSONEncoder().encode(splitProfile))
+    precondition(withOption.splitWithOption && withOption.edgeSnap && !withOption.snapWithoutShift)
     splitProfile.snapWithoutShift = true
+    let withGestures = try SettingsStore.decode(JSONEncoder().encode(splitProfile))
+    precondition(withGestures.splitWithOption && withGestures.snapWithoutShift && withGestures.edgeSnap)
+    splitProfile.splitWithOption = false
+    splitProfile.edgeSnap = false
+    splitProfile.snapWithoutShift = false
     precondition(splitProfile == profile)
-    print("PASS · Option wheel and unmodified edge snapping defaults and persisted opt-outs")
+    print("PASS · explicit split shortcut, optional gestures, previous profiles and toolbar defaults")
     splitProfile.shortcuts.extra[.split] = nil
     splitProfile.splitGap = 8
     splitProfile.edgeSnap = false
@@ -733,7 +748,6 @@ struct IslandTests {
     try await snap("web-settings", from: settingsView)
     prefs.pane = .organizer
     try await snap("organizer-settings", from: settingsView)
-    precondition([nil, 0, -1744, -1743, -1].map(PermissionChecks.status) == ["Chrome 未运行", "已允许", "待授权", "未允许", "无法确认"])
     prefs.pane = .permissions
     try await snap("permissions", from: settingsView)
     model.showingLive = true
@@ -746,43 +760,8 @@ struct IslandTests {
     precondition(sounds == 1)
     soundProbe.organizationNotice("test", failed: true)
     precondition(sounds == 1 && NSSound(named: "Glass") != nil)
-    let alarm = Pomodoro()
-    let reminder = IslandLive()
-    var beeps = 0
-    reminder.playReminder = { preconditionFailure("Unexpected ordinary reminder during timer alarm") }
-    alarm.playBeep = { beeps += 1 }
-    alarm.changed = { [weak alarm] in
-      guard let alarm, alarm.state == .finished else { return }
-      reminder.recordCompletion(alarm.label + "结束", timerFinished: true)
-    }
-    let start = Date()
-    alarm.toggle(now: start)
-    alarm.toggle(now: start.addingTimeInterval(1))
-    precondition(beeps == 0)
-    alarm.toggle(now: start)
-    alarm.tick(start.addingTimeInterval(1500))
-    alarm.tick(start.addingTimeInterval(1501))
-    reminder.soundReminder()
-    precondition(beeps == 1 && reminder.recent.count == 1)
-    try await Task.sleep(for: .milliseconds(900))
-    precondition(beeps == 3 && NSSound(named: "Tink") != nil)
-    alarm.toggle(now: start)
-    alarm.tick(start.addingTimeInterval(300))
-    precondition(beeps == 4 && reminder.recent.first?.message == "休息结束")
-    alarm.reset(resting: false)
     let live = model.live
-    try await Task.sleep(for: .milliseconds(650))
-    precondition(beeps == 4)
-    print("PASS · three timer beeps, no extra reminder, reset cancels remaining beeps")
-    let savedTimer = model.profile.timer
-    model.profile.timer = true
     try await snap("live")
-    let timerFrame = panel.frame
-    model.pomodoro.reset(resting: true)
-    try await snap("live-rest")
-    precondition(model.pomodoro.time == "05:00" && panel.frame == timerFrame)
-    model.pomodoro.reset(resting: false)
-    precondition(model.pomodoro.time == "25:00")
     for n in 1...25 { live.recordCompletion("测试 \(n)") }
     precondition(live.recent.count == 20 && !live.active && live.recent.first?.message == "测试 25")
     live.removeHistory()
@@ -790,16 +769,13 @@ struct IslandTests {
     live.recordCompletion("网页导出完成", date: Date().addingTimeInterval(-61))
     model.operation = .compress
     model.progress = 0.68
-    model.pomodoro.toggle()
     try await snap("dynamic")
-    model.pomodoro.reset(resting: false)
-    model.profile.timer = savedTimer
     model.operation = nil
     model.progress = 0
     live.removeHistory()
     precondition(live.recent.isEmpty && !live.active)
     print("PASS · activity groups, progress, timestamps, bounded history and cleanup")
-    let renameFiles = try checkFocusAndRename(in: scratch)
+    let renameFiles = try checkRename(in: scratch)
     model.showingLive = false
     model.add(renameFiles)
     model.renameFiles()
@@ -2073,24 +2049,8 @@ extension IslandTests {
 }
 
 extension IslandTests {
-  static func checkFocusAndRename(in dir: URL) throws -> [URL] {
+  static func checkRename(in dir: URL) throws -> [URL] {
     let model = Model()
-    let clock = model.pomodoro
-    let now = Date()
-    precondition(clock.time == "25:00")
-    clock.configure(1)
-    clock.toggle(now: now)
-    precondition(model.hasBadgeContent && model.showsClock)
-    clock.toggle(now: now.addingTimeInterval(22))
-    precondition(clock.state == .paused && clock.seconds == 38)
-    clock.toggle(now: now.addingTimeInterval(90))
-    clock.tick(now.addingTimeInterval(129))
-    precondition(clock.state == .finished && clock.rounds == 1)
-    clock.toggle(now: now)
-    precondition(clock.resting && clock.time == "05:00")
-    clock.tick(now.addingTimeInterval(301))
-    precondition(clock.state == .finished && clock.rounds == 1)
-    clock.reset(resting: false)
     precondition(!model.hasBadgeContent)
     let files = ["样本甲.txt","样本乙.txt"].map { dir.appendingPathComponent($0) }
     for file in files { try Data(file.lastPathComponent.utf8).write(to:file) }
@@ -2121,7 +2081,7 @@ extension IslandTests {
     try Data("changed".utf8).write(to: files[1], options:.atomic)
     let stale = RenameStep.apply(steps)
     precondition(stale.error != nil && stale.moved.isEmpty)
-    print("PASS · Pomodoro pause, resume, focus and break; rename preview, rollback, collision, stale input and undo")
+    print("PASS · Rename preview, rollback, collision, stale input and undo")
     return files
   }
 }

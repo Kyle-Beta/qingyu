@@ -6,6 +6,13 @@ import CryptoKit
 struct InstalledUpdateTests {
   @MainActor
   static func main() async throws {
+    // /var and /tmp are system links. Test the same no-link path contract
+    // as a real installation without relaxing O_NOFOLLOW_ANY.
+    func physicalDirectory(_ url: URL) -> URL {
+      let path = realpath(url.path, nil)!
+      defer { free(path) }
+      return URL(fileURLWithPath: String(cString: path), isDirectory: true)
+    }
     let build = await InstalledUpdate.runningBuildID()
     #if arch(arm64)
     precondition(build != nil, "The signed test executable should have a build ID")
@@ -73,6 +80,18 @@ struct InstalledUpdateTests {
       let extraArgument = try run(arguments + ["unexpected"])
       precondition(extraArgument.0 != 0 && extraArgument.1.isEmpty)
       print("PASS · bundled script passes exact parent, stage and version to native helper; rejects malformed input")
+
+      let local = physicalDirectory(bundle)
+      let lock = try InstalledUpdate.installerLock(in: local)
+      precondition(lock != nil && InstalledUpdate.terminalUpdateRunning(in: local))
+      try lock?.close()
+      precondition(!InstalledUpdate.terminalUpdateRunning(in: local))
+      let unsafe = try? await InstalledUpdate.terminalCommand(current: local)
+      precondition(unsafe == nil && (try? InstalledUpdate.verifiedCommand(in: local)) == nil)
+      try fm.removeItem(at: script)
+      try fm.createSymbolicLink(at: script, withDestinationURL: executable)
+      precondition((try? InstalledUpdate.installerLock(in: local)) == nil)
+      print("PASS · terminal updater rejects unsigned copies, non-install locations and linked scripts, and shares the installer lock")
     }
 
     let acknowledgement = InstalledUpdate.launchAcknowledgement(pid: 42, version: "3.0.7")
@@ -194,6 +213,23 @@ struct InstalledUpdateTests {
     }
     let first = try stage()
     try await InstalledUpdate.unpack(archive, into: first.stage, target: target, version: first.version)
+    if let version = ReleaseUpdates.Version(nextVersion), version >= ReleaseUpdates.Version("3.1.7")! {
+      let copy = physicalDirectory(first.candidate)
+      let resources = copy.appendingPathComponent("Contents/Resources")
+      let command = resources.appendingPathComponent("update.command")
+      let installer = resources.appendingPathComponent("install-latest.sh")
+      for script in [command, installer] {
+        precondition(fm.isExecutableFile(atPath: script.path))
+        precondition(chmod(script.path, 0o600) == 0)
+      }
+      let checked = try InstalledUpdate.verifiedCommand(in: copy)
+      precondition(checked == command && fm.isExecutableFile(atPath: command.path)
+        && fm.isExecutableFile(atPath: installer.path))
+      let held = try InstalledUpdate.installerLock(in: copy)
+      precondition(held != nil && (try? InstalledUpdate.verifiedCommand(in: copy)) == nil)
+      try held?.close()
+      print("PASS · signed terminal entry survives extraction, repairs legacy permissions and rejects concurrent launches")
+    }
     if !InstalledUpdate.hasDistributionSignature(first.candidate) {
       let allowed = await InstalledUpdate.automaticRestartAllowed(first.candidate)
       precondition(!allowed, "Apple Development builds must not trigger unattended replacement")

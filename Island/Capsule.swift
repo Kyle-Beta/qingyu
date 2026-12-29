@@ -79,19 +79,13 @@ extension Model {
     return !minimalCapsule || (badgeUntil ?? .distantPast) > Date()
   }
 
-  var showsClock: Bool {
-    pomodoro.active && !busy && error.isEmpty && live.attention == nil &&
-      live.failures.isEmpty && live.webFlash == nil && (pomodoro.state == .finished || !showShelfBadge)
-  }
-
   var badgeShowsLive: Bool {
-    if showsClock { return true }
     guard live.active, (!busy || live.attention != nil), error.isEmpty else { return false }
     return live.attention != nil || live.webFlash != nil || !live.failures.isEmpty || !showShelfBadge
   }
 
   var hasBadgeContent: Bool {
-    busy || !error.isEmpty || live.active || pomodoro.active || showShelfBadge
+    busy || !error.isEmpty || live.active || showShelfBadge
   }
 
   fileprivate var badgeSize: NSSize {
@@ -102,13 +96,12 @@ extension Model {
 
 struct ShelfBadge: View {
   @ObservedObject var live: IslandLive
-  @ObservedObject var clock: Pomodoro
-  init(model: Model) { self.model = model; self.live = model.live; self.clock = model.pomodoro }
+  init(model: Model) { self.model = model; self.live = model.live }
   @ObservedObject var model: Model
   var body: some View {
     let compact = model.minimalCapsule
     let showsLive = model.badgeShowsLive
-    let page = showsLive && !model.showsClock ? live.badgePage : nil
+    let page = showsLive ? live.badgePage : nil
     let activate: () -> Void = {
       if let page { model.openWebReminder(page) } else { model.present() }
     }
@@ -129,11 +122,6 @@ struct ShelfBadge: View {
         Text("查看提示")
         Spacer(minLength: 0)
         Image(systemName: "chevron.down").foregroundStyle(.secondary)
-      } else if model.showsClock {
-        Image(systemName: clock.symbol).foregroundStyle(clock.symbolColor).frame(width: 18)
-        Text(clock.label)
-        Spacer(minLength: 0)
-        Text(clock.state == .finished ? "已结束" : clock.time).monospacedDigit()
       } else if showsLive {
         if let attention = live.attention {
           Image(systemName: "bell.badge.fill").foregroundStyle(.orange)

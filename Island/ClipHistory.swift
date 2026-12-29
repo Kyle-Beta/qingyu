@@ -926,13 +926,12 @@ enum ClipPayload: Equatable, Codable {
 }
 
 enum ClipSuggestion: Equatable {
-  case web(URL), mail(URL), path(String), calculation(String), color(Int, Int, Int), json, code
+  case web(URL), mail(URL), path(String), color(Int, Int, Int), json, code
   var title: String {
     switch self {
     case .web: return "打开网页"
     case .mail: return "撰写邮件"
     case .path: return "在访达中显示"
-    case .calculation(let value): return "复制结果 · " + value
     case .color: return "复制 RGB"
     case .json: return "复制格式化 JSON"
     case .code: return "复制 Markdown 代码块"
@@ -943,7 +942,6 @@ enum ClipSuggestion: Equatable {
     case .web: return "网址"
     case .mail: return "邮箱"
     case .path: return "文件路径"
-    case .calculation: return "算式"
     case .color: return "颜色"
     case .json: return "JSON"
     case .code: return "代码"
@@ -973,7 +971,6 @@ enum ClipSuggestion: Equatable {
       mailbox.range(of: #"^[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}$"#,options:.regularExpression) != nil,
       let url = URL(string:"mailto:"+mailbox, encodingInvalidCharacters: false) { return .mail(url) }
     if safeTarget, let path = localPath(text) { return .path(path) }
-    if text.utf8.count <= 100, let result = calculate(text) { return .calculation(result) }
     if text.hasPrefix("{") || text.hasPrefix("["),
       (try? JSONSerialization.jsonObject(with:Data(text.utf8))) != nil { return .json }
     if text.hasPrefix("#!/") || codeMatcher?.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) != nil {
@@ -1087,28 +1084,6 @@ enum ClipSuggestion: Equatable {
     return (kind, String(display.prefix(200)), kind == .link ? (host ?? "链接") : "\(value.count) 个字符", value == address ? value : value + "\n" + address, tip)
   }
 
-  // Accept only decimal arithmetic. Never evaluate pasted text as a script.
-  private static func calculate(_ input: String) -> String? {
-    guard input.contains(where: { "+-*/".contains($0) }), input.first?.isNumber == true,
-      input.range(of: #"^[0-9]+(?:\.[0-9]+)?(?: *[+*/-] *[0-9]+(?:\.[0-9]+)?)+$"#,options:.regularExpression) != nil
-    else { return nil }
-    let parts = input.split(whereSeparator: { "+-*/".contains($0) })
-    let ops = input.filter { "+-*/".contains($0) }
-    let numbers = parts.compactMap { Decimal(string:$0.trimmingCharacters(in:.whitespaces),locale:Locale(identifier:"en_US_POSIX")) }
-    guard numbers.count == ops.count+1 else { return nil }
-    var total: Decimal = 0, term = numbers[0]
-    for (op,number) in zip(ops,numbers.dropFirst()) {
-      switch op {
-      case "+": total += term; term = number
-      case "-": total += term; term = -number
-      case "*": term *= number
-      default: guard number != 0 else { return nil }; term /= number
-      }
-    }
-    let result = total+term
-    return result.isNaN ? nil : NSDecimalNumber(decimal:result).stringValue
-  }
-
   @MainActor func openTarget() -> Bool? {
     switch self {
     case .web(let url), .mail(let url): return NSWorkspace.shared.open(url)
@@ -1124,7 +1099,6 @@ enum ClipSuggestion: Equatable {
   func output(_ original: String) -> String? {
     switch self {
     case .web, .mail, .path: return nil
-    case .calculation(let value): return value
     case let .color(r,g,b): return "rgb(\(r), \(g), \(b))"
     case .json:
       guard let object = try? JSONSerialization.jsonObject(with:Data(original.utf8)),

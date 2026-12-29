@@ -107,11 +107,6 @@ struct IslandAIMenu: View {
       Button("复制 Codex 配置 · ~/.codex/hooks.json") { copy("codex") }
       Text("重启 Codex 后用 /hooks 审核")
       Button("复制 Claude 配置 · ~/.claude/settings.json") { copy("claude") }
-      Divider()
-      Button("模拟 Codex 等待审批") {
-        DistributedNotificationCenter.default().postNotificationName(
-          IslandLive.event, object: "ai|codex|approval", userInfo: nil, deliverImmediately: true)
-      }
       Text("仅提醒，请在原工具中操作")
     } label: {
       Text(status.isEmpty ? "AI 提醒" : status)

@@ -105,16 +105,15 @@ enum Action: String {
   }
 
   static func options(for kinds: [Kind]) -> [Action] {
-    let files: [Action] = [.zip, .stats, .duplicates]
     guard let first = kinds.first else { return [] }
+    let singleFile = kinds.count == 1 && first != .folder
+    let files: [Action] = singleFile ? [.zip] : [.zip, .stats, .duplicates]
     if kinds.allSatisfy({ $0 == first }) {
       switch first {
-      case .archive:
-        return kinds.count == 1
-          ? [.unpack, .browse, .zip, .stats, .duplicates] : [.unpack, .zip, .stats, .duplicates]
+      case .archive: return (singleFile ? [.unpack, .browse] : [.unpack]) + files
       case .movie: return [.compress, .audio, .gif] + files
-      case .pdf: return [.pdf, .split, .render] + files
-      case .image: return [.jpg, .png, .clean, .pdf, .zip, .duplicates]
+      case .pdf: return (singleFile ? [.split, .render] : [.pdf, .split, .render]) + files
+      case .image: return [.jpg, .png, .clean, .pdf, .zip] + (singleFile ? [] : [.duplicates])
       case .text where kinds.count == 1: return [.read] + files
       default: break
       }

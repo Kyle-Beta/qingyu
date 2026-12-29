@@ -29,12 +29,6 @@ struct OrganizerSettings: View {
         Spacer()
         Button("选择文件夹…", action: choose).disabled(organizer.locked)
       }
-      Toggle(
-        "自动整理新增文件",
-        isOn: Binding(
-          get: { organizer.enabled }, set: { if $0 { organizer.start() } else { organizer.stop() } }
-        )
-      ).disabled(organizer.working || !organizer.canRun)
       HStack {
         Button {
           editing = FolderRule()
@@ -56,10 +50,7 @@ struct OrganizerSettings: View {
           horizontal: false, vertical: true)
       }
     } footer: {
-      Text(
-        organizer.enabled
-          ? "暂停自动整理后，可编辑规则、预览或撤销上批。"
-          : "自动整理会把新增文件移入当前目录的子文件夹。同名跳过，子目录不扫描。")
+      Text("仅扫描所选文件夹的顶层。预览并确认后，勾选的文件会移入对应的子文件夹。")
     }
     .alert("把上批文件移回原位置？", isPresented: $confirmUndo) {
       Button("取消", role: .cancel) {}
