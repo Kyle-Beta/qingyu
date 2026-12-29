@@ -4,7 +4,7 @@
 set -euo pipefail
 umask 077
 fail() { printf 'Islet: %s\n' "$*" >&2; exit 1; }
-[[ $# == 0 && "$0" == /*/Contents/Resources/update.command ]] || fail "请从「设置 → 关于」启动终端更新。"
+[[ $# == 0 && "$0" == /*/Contents/Resources/update.command ]] || fail "请从「设置 → 关于与诊断」启动终端更新。"
 bundle="${0%/Contents/Resources/update.command}"
 case "$bundle" in
   "$HOME/Applications/Islet.app"|"$HOME/Applications/轻屿.app"|/Applications/Islet.app|/Applications/轻屿.app) ;;

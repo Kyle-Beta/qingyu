@@ -133,11 +133,13 @@ struct SplitSettings: View {
       }
       Toggle("按住 Option（⌥）打开轮盘", isOn: $model.profile.splitWithOption)
         .help("左右 Option 均可。等轮盘出现后再按方向键，快速组合键仍交给当前应用。")
-      Text("按住触发键，等轮盘出现后移动指针，松键应用。移回起点或按 Esc 取消。轻按组合键或在屏幕边缘唤出时，可直接点选布局。")
-        .foregroundStyle(.secondary)
-      LabeledContent("半屏、三分之一、三分之二", value: "重复按方向键，⇧ 反向")
-      LabeledContent("四分屏", value: "两个方向键同时按，或 Q E Z C")
-      LabeledContent("最大化、居中、还原", value: "空格 / 回车 / R")
+      DisclosureGroup("轮盘操作与快捷键") {
+        Text("按住触发键，等轮盘出现后移动指针，松键应用。移回起点或按 Esc 取消。轻按组合键或在屏幕边缘唤出时，可直接点选布局。")
+          .foregroundStyle(.secondary)
+        LabeledContent("半屏、三分之一、三分之二", value: "重复按方向键，⇧ 反向")
+        LabeledContent("四分屏", value: "两个方向键同时按，或 Q E Z C")
+        LabeledContent("最大化、居中、还原", value: "空格 / 回车 / R")
+      }
     } header: { Text("窗口布局") }
     Section {
       Toggle("拖动窗口贴边", isOn: $model.profile.edgeSnap)
@@ -145,10 +147,12 @@ struct SplitSettings: View {
         Toggle("不按 ⇧ 也能贴边", isOn: $model.profile.snapWithoutShift)
           .help("直接拖至屏幕边缘。Loop 运行时仅保留 ⇧ 拖动。")
       }
-      Stepper("窗口间距  \(model.profile.splitGap) pt", value: $model.profile.splitGap, in: 0...24, step: 2)
-    } footer: {
-      Text("拖动标题栏到左右边缘分半屏，四角分四屏，顶部中央最大化。底边两侧分三分之一，再滑向中间扩至三分之二。按住 ⇧ 拖动时，提前松开 ⇧ 可取消。")
-    }
+      DisclosureGroup("高级分屏设置") {
+        Stepper("窗口间距  \(model.profile.splitGap) pt", value: $model.profile.splitGap, in: 0...24, step: 2)
+        Text("拖到左右边缘分半屏，四角分四屏，顶部中央最大化。底边两侧分三分之一，再滑向中间扩至三分之二。按住 ⇧ 拖动时，提前松开 ⇧ 可取消。")
+          .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+      }
+    } header: { Text("贴边与间距") }
     Section {
       HStack {
         Label(trusted ? "辅助功能已允许" : "调整其他应用需要辅助功能权限",

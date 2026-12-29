@@ -265,12 +265,6 @@ struct CommandSettings: View {
   @AppStorage("commands.smart") var smart = true
   @AppStorage("commands.recent") var recent = true
   @AppStorage("commands.favorites") var favorites = true
-  @State private var address = CommandAI.saved?.endpoint.absoluteString ?? CommandAI.official
-  @State private var model = CommandAI.saved?.model ?? CommandAI.defaultModel
-  @State private var key = ""
-  @State private var status = ""
-  @State private var configured = CommandAI.saved != nil
-  @State private var testing = false
   @State private var cleared = false
 
   var body: some View {
@@ -288,6 +282,18 @@ struct CommandSettings: View {
     } footer: {
       Text("按 ⌘D 收藏命令，按 ⌘V 粘贴待处理内容。全局组合键可在「快捷键」中更改。")
     }
+  }
+}
+
+struct AIServiceSettings: View {
+  @State private var address = CommandAI.saved?.endpoint.absoluteString ?? CommandAI.official
+  @State private var model = CommandAI.saved?.model ?? CommandAI.defaultModel
+  @State private var key = ""
+  @State private var status = ""
+  @State private var configured = CommandAI.saved != nil
+  @State private var testing = false
+
+  var body: some View {
     Section {
       HStack {
         Button("使用 OpenAI 官方接口") {

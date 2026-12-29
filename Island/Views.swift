@@ -148,7 +148,7 @@ struct IslandView: View {
       Button(model.profile.showToolbar ? "隐藏顶部工具栏" : "显示顶部工具栏") {
         model.profile.showToolbar.toggle()
       }
-      Button("自定义顶部工具栏…") { model.openAppearance() }
+      Button("自定义顶部工具栏…") { model.openToolbarSettings() }
       Divider()
       moreActions
     }

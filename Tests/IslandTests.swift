@@ -235,7 +235,7 @@ struct IslandTests {
       else { preconditionFailure("Could not prepare the initial command search") }
       precondition(!catalog.contains { $0.title == "番茄钟" })
       precondition(!commands.rows.contains { $0.id == "番茄钟" })
-      precondition(SettingsPane.sidebarItems(matching: "").count == SettingsPane.allCases.count - 1)
+      try SettingsRegressionTests.run(desktop)
       precondition(!SettingsPane.sidebarItems(matching: "").contains(.disk))
       precondition(SettingsPane.sidebarItems(matching: "磁盘清理") == [.disk])
       precondition(SettingsPane.sidebarItems(matching: "提醒声音") == [.modes])
@@ -728,7 +728,8 @@ struct IslandTests {
     settingsView.frame = NSRect(x: 0, y: 0, width: 752, height: 568)
     let settingsWindow = NSWindow(contentRect: settingsView.frame, styleMask: [.titled], backing: .buffered, defer: false)
     settingsWindow.contentView = settingsView
-    for pane in [SettingsPane.general, .statusMenu, .appearance, .commands, .shortcuts, .modes, .guide, .data, .disk, .about] {
+    for pane in [SettingsPane.general, .statusMenu, .toolbar, .appearance, .commands, .shortcuts,
+                 .split, .drag, .modes, .guide, .data, .disk, .configuration, .about] {
       prefs.pane = pane
       try await snap("settings-" + pane.rawValue, from: settingsView)
       if pane == .appearance {
