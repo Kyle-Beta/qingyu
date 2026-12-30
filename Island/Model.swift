@@ -568,7 +568,9 @@ final class Model: NSObject, ObservableObject, NSSharingServiceDelegate {
     cachedDraftRecommendation = result
     return result
   }
-  @Published var hover = false
+  // An exit from the previous drop view can arrive after the next view entered.
+  @Published var hoverTarget: ObjectIdentifier?
+  var hover: Bool { hoverTarget != nil }
   @Published var translating = false
   @Published var pinned = false
   @Published var error = ""

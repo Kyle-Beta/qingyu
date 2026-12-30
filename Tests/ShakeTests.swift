@@ -95,7 +95,21 @@ enum ShakeTests {
           precondition(popup.maxY == visible.maxY - 3 && abs(popup.midX - x) <= size.width / 2)
         }
         let drag = TopDropTarget.panel(in: screen, visible: visible, safeTop: 38, dragging: true, size: size)
-        precondition(drag.contains(TopDropTarget.strip(in: screen, size: size)))
+        let card = TopDropTarget.panel(in: screen, visible: visible, safeTop: 38, dragging: false, size: size)
+        for visibleCard in [card, drag] {
+          let receiver = TopDropTarget.receiver(in: screen, size: size, card: visibleCard)
+          precondition(receiver == drag && receiver.contains(visibleCard))
+          for y in [receiver.minY, receiver.midY, screen.maxY] {
+            precondition(TopDropTarget.contains(NSPoint(x: receiver.midX, y: y), inReceiver: receiver))
+          }
+          precondition(!TopDropTarget.contains(NSPoint(x: receiver.maxX, y: screen.maxY), inReceiver: receiver))
+          precondition(!TopDropTarget.contains(NSPoint(x: receiver.midX, y: receiver.minY - 1), inReceiver: receiver))
+        }
+        let strip = TopDropTarget.strip(in: screen, size: size)
+        precondition(TopDropTarget.receiver(in: screen, size: size, card: nil) == strip)
+        for offset in [card.offsetBy(dx: 125, dy: 0), card.offsetBy(dx: 0, dy: screen.height)] {
+          precondition(TopDropTarget.receiver(in: screen, size: size, card: offset) == strip)
+        }
       }
       let strip = TopDropTarget.strip(in: screen)
       for safeTop: CGFloat in [0, 38] {

@@ -677,11 +677,7 @@ struct IslandTests {
       print("PASS · fullscreen foreground suppressed automatic opening")
     }
     model.avoidFullScreen = false
-    desktop.updateDrag(down: true, point: top)
-    precondition(desktop.temporary && panel.frame.contains(top))
-    desktop.mostRecentTrigger = .distantPast
-    desktop.updateDrag(down: false, point: top)
-    precondition(!panel.isVisible)
+    try await checkTopReceiver(desktop, on: screen, in: scratch)
     desktop.openPanel()
     precondition(model.showingLive && model.previewRequest != nil)
     let firstRequest = model.previewRequest
@@ -1023,6 +1019,7 @@ struct IslandTests {
     try WorkspaceRegressionTests.run(in: scratch)
     try checkShelfSelection(in: scratch)
     checkDragRegression()
+    try checkTopDrop(in: scratch)
     try checkShakeDrop(in: scratch)
     try await checkExportRegression(in: scratch)
     try await ClipboardRegressionTests.run()
@@ -1727,31 +1724,6 @@ struct IslandTests {
       "PASS · clipboard text/files/image, QR round trip, Markdown, mixed list, PDF, results and reset"
     )
   }
-}
-
-@MainActor
-final class FixtureDrag: NSObject, NSDraggingInfo {
-  init(_ pb: NSPasteboard) { draggingPasteboard = pb }
-  let draggingPasteboard: NSPasteboard
-  var draggingDestinationWindow: NSWindow? { nil }
-  var draggingSourceOperationMask: NSDragOperation { .copy }
-  var draggingLocation: NSPoint { NSPoint(x: 245, y: 190) }
-  var draggedImageLocation: NSPoint { draggingLocation }
-  nonisolated var draggedImage: NSImage? { nil }
-  var draggingSource: Any? { nil }
-  var draggingSequenceNumber: Int { 1 }
-  func slideDraggedImage(to: NSPoint) {}
-  nonisolated override func namesOfPromisedFilesDropped(atDestination: URL) -> [String]? { nil }
-  var draggingFormation: NSDraggingFormation = .none
-  var animatesToDestination: Bool = false
-  var numberOfValidItemsForDrop: Int = 1
-  func enumerateDraggingItems(
-    options: NSDraggingItemEnumerationOptions, for view: NSView?, classes: [AnyClass],
-    searchOptions: [NSPasteboard.ReadingOptionKey: Any],
-    using block: (NSDraggingItem, Int, UnsafeMutablePointer<ObjCBool>) -> Void
-  ) {}
-  var springLoadingHighlight: NSSpringLoadingHighlight { .none }
-  func resetSpringLoading() {}
 }
 
 extension IslandTests {
