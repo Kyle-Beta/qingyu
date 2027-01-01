@@ -98,9 +98,22 @@ enum TopDropTarget {
     NSRect(x: floor(screen.midX - size.width / 2), y: screen.maxY - 152, width: size.width, height: 152)
   }
 
+  static func receiver(in screen: NSRect, size: NSSize, card: NSRect?) -> NSRect {
+    let strip = strip(in: screen, size: size)
+    // A pinned shelf starts below the menu bar. Never bridge the distance
+    // to a menu popover or to a card on a different display.
+    guard let card, card.minX == strip.minX, card.width == strip.width,
+      card.intersects(strip) else { return strip }
+    return strip.union(card)
+  }
+
   static func contains(_ point: NSPoint, in screen: NSRect, size: NSSize = PanelSize.standard.size) -> Bool {
-    let target = strip(in: screen, size: size)
-    // Include the exact top pixel, even when another display begins at that edge.
+    contains(point, inReceiver: strip(in: screen, size: size))
+  }
+
+  static func contains(_ point: NSPoint, inReceiver target: NSRect) -> Bool {
+    // Opening and releasing must both include the exact top pixel, even
+    // when another display begins at that edge.
     return point.x >= target.minX && point.x < target.maxX
       && point.y >= target.minY && point.y <= target.maxY
   }

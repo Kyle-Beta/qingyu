@@ -283,7 +283,9 @@ extension Desktop {
   }
 
   func updateHover() {
-    guard let capsule, !DragSource.Source.draggingOut, NSEvent.pressedMouseButtons == 0,
+    // Mouse-up can precede AppKit's drop callbacks. A previous auto-fold
+    // must not hide the destination while the new drop is pending.
+    guard tracking == nil, let capsule, !DragSource.Source.draggingOut, NSEvent.pressedMouseButtons == 0,
       !model.isChoosing, !model.translating, !model.sharing, !preferences.isVisible,
       !clips.isVisible,
       !quickLook.isVisible
