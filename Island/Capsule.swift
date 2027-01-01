@@ -119,7 +119,9 @@ struct ShelfBadge: View {
     let activate: () -> Void = {
       if let page { model.openWebReminder(page) } else { model.present() }
     }
-    let draggable = !model.busy && !showsLive && model.error.isEmpty && !model.files.isEmpty
+    let batch = model.transferURLs
+    let draggable = !model.busy && !showsLive && model.error.isEmpty && !batch.isEmpty
+    let scope = model.outcome == nil ? model.activeFileScope : "\(batch.count) 项处理结果"
     Group {
       if let notice = model.badgeNotice {
         NoticeBanner(title: notice.title, message: notice.message)
@@ -131,9 +133,9 @@ struct ShelfBadge: View {
     }
     .overlay(
       DragSource(
-        urls: draggable ? model.files : [], onClick: activate, onSuccess: model.finishDrag)
+        urls: draggable ? batch : [], onClick: activate, onSuccess: model.finishDrag)
     )
-    .help(page != nil ? "打开提醒网页" : draggable ? "点击展开，拖动胶囊可取出全部项目" : "点击展开轻屿")
+    .help(page != nil ? "打开提醒网页" : draggable ? "点按展开，拖动取出\(scope)" : "点击展开轻屿")
     .accessibilityElement(children: .combine)
     .accessibilityAction { activate() }
   }
@@ -155,7 +157,7 @@ struct ShelfBadge: View {
         Image(systemName: "terminal").foregroundStyle(ButtonTheme.current.color)
         Text(live.badge).monospacedDigit().minimumScaleFactor(0.8)
         Spacer(minLength: 0)
-      } else if model.files.isEmpty {
+      } else if model.transferURLs.isEmpty {
         Image(systemName: "note.text").foregroundStyle(ButtonTheme.current.color)
         Text("文字草稿")
         Spacer()
@@ -166,7 +168,7 @@ struct ShelfBadge: View {
             Image(systemName: "checkmark.circle.fill").font(.system(size: 22)).foregroundStyle(
               .green)
           } else {
-            let small = Array(model.entries.prefix(3))
+            let small = Array(model.activeEntries.prefix(3))
             ForEach(Array(small.enumerated()), id: \.element.id) { offset, entry in
               Image(nsImage: model.previews[entry.id] ?? entry.icon).resizable().scaledToFit()
                 .frame(width: 23, height: 23).clipShape(RoundedRectangle(cornerRadius: 4))
@@ -176,10 +178,14 @@ struct ShelfBadge: View {
             }
           }
         }.frame(width: 37)
-        Text("\(model.files.count) 项").fontWeight(.medium)
+        let selected = model.outcome == nil && !model.selectionIDs.isEmpty
+        Text((selected ? "已选 " : "") + "\(model.transferURLs.count) 项")
+          .monospacedDigit().minimumScaleFactor(0.8).layoutPriority(1)
         Spacer(minLength: 1)
-        Label("拖出", systemImage: "arrow.up.right").font(.system(size: 11, weight: .medium))
-          .foregroundStyle(ButtonTheme.current.color)
+        ViewThatFits(in: .horizontal) {
+          Label("拖出", systemImage: "arrow.up.right").fixedSize()
+          Image(systemName: "arrow.up.right").accessibilityLabel("拖出")
+        }.font(.system(size: 11, weight: .medium)).foregroundStyle(ButtonTheme.current.color)
       }
     }
     .lineLimit(1)
@@ -219,9 +225,9 @@ extension Desktop {
     capsule = badge
   }
 
-  func bounce(_ window: NSWindow, from scale: CGFloat) {
+  func bounce(_ window: NSWindow, from scale: CGFloat, content: NSView? = nil) {
     guard model.motion, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
-      let view = window.contentView
+      let view = content ?? window.contentView
     else { return }
     view.wantsLayer = true
     guard let layer = view.layer else { return }

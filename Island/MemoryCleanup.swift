@@ -11,24 +11,38 @@ final class MemoryCleanup {
     let after: UInt64?
     let thumbnails: Int
     let recognitions: Int
+    // The allocator's count and the change in physical footprint overlap.
+    // Show them separately, never add them to estimate freed RAM.
+    var allocatorBytes: UInt64 = 0
+    var filterCacheReleased = false
 
     var comparison: String {
-      guard let before, let after else { return "暂时无法读取内存占用" }
-      return MemoryCleanup.size(before) + " → " + MemoryCleanup.size(after)
+      guard before != nil || after != nil else { return "暂时无法读取内存占用" }
+      return (before.map(MemoryCleanup.size) ?? "无法读取") + " → "
+        + (after.map(MemoryCleanup.size) ?? "无法读取")
     }
 
     var summary: String {
-      guard let before, let after else { return "已完成清理" }
-      // Report only changes at least as large as one displayed decimal place.
-      guard before > after, before - after >= (1 << 20) / 10 else { return "占用未明显下降" }
-      return "占用减少 " + MemoryCleanup.size(before - after)
+      guard let before, let after else { return "净变化未知" }
+      guard let delta = MemoryCleanup.difference(before, after) else { return "占用基本不变" }
+      return (before > after ? "净减 " : "净增 ") + delta
+    }
+
+    var notice: String {
+      let count = thumbnails + recognitions + (filterCacheReleased ? 1 : 0)
+      let action = count > 0 ? "已清 \(count) 项" : "无闲置缓存"
+      return action + " · " + summary
     }
 
     var cacheSummary: String {
       var items = [String]()
       if thumbnails > 0 { items.append("\(thumbnails) 张缩略图") }
       if recognitions > 0 { items.append("\(recognitions) 条截图搜索缓存") }
-      return items.isEmpty ? "没有闲置的缩略图或截图搜索缓存。" : "已清理 " + items.joined(separator: "和") + "。"
+      if filterCacheReleased { items.append("贴图滤镜缓存") }
+      let caches = items.isEmpty ? "没有闲置的缩略图或截图搜索缓存。" : "已清理 " + items.joined(separator: "、") + "。"
+      guard allocatorBytes > 0 else { return caches + "分配器本次未回收空闲内存。" }
+      let size = allocatorBytes < (1 << 20) / 10 ? "不足 0.1 MB" : MemoryCleanup.size(allocatorBytes)
+      return caches + "分配器回收了 \(size) 空闲内存。"
     }
   }
 
@@ -37,8 +51,22 @@ final class MemoryCleanup {
   private(set) var showingResult = false
   @ObservationIgnored private var dismissal: Task<Void, Never>?
 
+  nonisolated private static func tenths(_ bytes: UInt64) -> Int64 {
+    Int64((Double(bytes) * 10 / 1_048_576).rounded(.toNearestOrEven))
+  }
+
+  nonisolated private static func format(tenths: Int64) -> String {
+    "\(tenths / 10).\(tenths % 10) MB"
+  }
+
   nonisolated static func size(_ bytes: UInt64) -> String {
-    String(format: "%.1f MB", Double(bytes) / 1_048_576)
+    format(tenths: tenths(bytes))
+  }
+
+  // Ignore sub-0.1 MB fluctuations and match the precision of the displayed readings.
+  nonisolated static func difference(_ before: UInt64, _ after: UInt64) -> String? {
+    guard max(before, after) - min(before, after) > (1 << 20) / 10 else { return nil }
+    return format(tenths: abs(tenths(before) - tenths(after)))
   }
 
   func dismissResult() {
@@ -48,23 +76,27 @@ final class MemoryCleanup {
   }
 
   func start(_ model: Model, onFinish: ((Report) -> Void)? = nil) {
-    guard !running else { return }
+    guard !running, !model.memoryExits.running else { return }
+    model.memoryExits.dismissResult()
     dismissResult()
     running = true
     let before = SystemMemory.footprint()
-    let thumbnails = model.releaseIdleThumbnails()
+    let (thumbnails, recognitions, filterCacheReleased) = autoreleasepool {
+      (model.releaseIdleThumbnails(), model.releaseIdleSearchCache(), PinnedPictures.releaseFilterCache())
+    }
     let release = model.thumbnailRelease
-    let recognitions = model.releaseIdleSearchCache()
     Task { [self] in
       // Let AppKit drain its autorelease pool and SwiftUI retire the old views
       // before asking all malloc zones to return unused pages on a worker.
-      try? await Task.sleep(for: .milliseconds(100))
       await release?.value
-      let after = await Task.detached(priority: .utility) {
-        _ = malloc_zone_pressure_relief(nil, 0)
-        return SystemMemory.footprint()
+      try? await Task.sleep(for: .milliseconds(100))
+      let (allocatorBytes, after) = await Task.detached(priority: .utility) {
+        let bytes = malloc_zone_pressure_relief(nil, 0)
+        return (UInt64(bytes), SystemMemory.footprint())
       }.value
-      let report = Report(before: before, after: after, thumbnails: thumbnails, recognitions: recognitions)
+      let report = Report(before: before, after: after, thumbnails: thumbnails,
+                          recognitions: recognitions, allocatorBytes: allocatorBytes,
+                          filterCacheReleased: filterCacheReleased)
       last = report
       running = false
       showingResult = true

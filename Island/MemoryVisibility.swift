@@ -58,11 +58,11 @@ import SwiftUI
 }
 
 extension View {
-  func memoryWindowTask(session: MemorySessionMonitor? = nil, enabled: Bool = true,
+  func memoryWindowTask(session: MemorySessionMonitor? = nil, enabled: Bool = true, revision: Int = 0,
                         priority: TaskPriority = .userInitiated,
                         changed: @escaping @MainActor (Bool) -> Void = { _ in },
                         _ action: @escaping @MainActor () async -> Void) -> some View {
-    modifier(MemoryWindowTask(session: session ?? .shared, enabled: enabled,
+    modifier(MemoryWindowTask(session: session ?? .shared, enabled: enabled, revision: revision,
       priority: priority, changed: changed, action: action))
   }
 
@@ -86,6 +86,7 @@ private struct MemoryWindowTask: ViewModifier {
   @State private var activity = Activity()
   let session: MemorySessionMonitor
   let enabled: Bool
+  let revision: Int
   let priority: TaskPriority
   let changed: @MainActor (Bool) -> Void
   let action: @MainActor () async -> Void
@@ -96,6 +97,11 @@ private struct MemoryWindowTask: ViewModifier {
       update()
       changed(visible)
     }.onChange(of: enabled) { update() }
+      .onChange(of: revision) {
+        activity.task?.cancel()
+        activity.task = nil
+        update()
+      }
   }
 
   private func update() {

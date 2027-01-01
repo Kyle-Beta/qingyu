@@ -36,7 +36,7 @@ func checkClipMemory(in scratch: URL) async throws {
   }
   func expectUnavailable(_ item: ClipItem, line: UInt = #line) {
     precondition(!item.canPreview && !item.hasImageCard && !item.needsThumbnail, line: line)
-    precondition(item.kind == .files && item.spaceAction(smart: true) == .unavailable, line: line)
+    precondition(item.kind == .files && item.previewTitle == nil, line: line)
   }
 
   let large = image(1024), small = image(68)
@@ -58,10 +58,10 @@ func checkClipMemory(in scratch: URL) async throws {
   var opened = false
   state.commands = { _ in opened = true }
   state.showPreview = { _ in opened = true }
-  state.performSpace(on: history.items[0], smart: true)
+  state.performSpace(on: history.items[0])
   let lost = try await current()
   expectUnavailable(lost)
-  state.performSpace(on: lost, smart: true)
+  state.performSpace(on: lost)
   precondition(!opened && board.changeCount == generation && ClipPosition(lost) == ClipPosition(initial))
   precondition(lost.payload == initial.payload && lost.title != second.lastPathComponent)
   print("PASS · clearing mixed previews never changes the source or reroutes a waiting Space action")
@@ -160,7 +160,7 @@ func checkClipMemory(in scratch: URL) async throws {
   var shown = [UUID]()
   state.showPreview = { shown.append($0.searchRevision) }
   precondition(state.releaseIdleThumbnails() == 1)
-  state.performSpace(on: history.items[0], smart: false)
+  state.performSpace(on: history.items[0])
   try large.write(to: first, options: .atomic)
   copy(selection)
   let pending = history.items[0]
@@ -172,7 +172,7 @@ func checkClipMemory(in scratch: URL) async throws {
   state.requestPreview(pending)
   precondition(shown == [updated.searchRevision])
   precondition(state.releaseIdleThumbnails() == 1)
-  state.performSpace(on: history.items[0], smart: false)
+  state.performSpace(on: history.items[0])
   try await wait { shown.count == 2 }
   precondition(shown.last == updated.searchRevision)
   print("PASS · queued Space and open menus stay with their original copy while fresh actions show the new file")
@@ -262,9 +262,12 @@ func checkClipMemory(in scratch: URL) async throws {
     batch.cancelRemoval()
     batch.requestClear()
     batch.cancelRemoval()
+    precondition(!batch.canMergeSelection)
     batch.useSelection()
+    batch.select(copyOnly: true)
+    batch.select(plain: true)
     batch.island(file)
-    precondition(copied == [file.searchRevision, currentText.searchRevision] && transferred == copied)
+    precondition(copied.isEmpty && transferred == [file.searchRevision, currentText.searchRevision])
     batch.clear()
     precondition(batch.history.items.isEmpty && batch.marked.isEmpty)
     print("PASS · changed multi-selections cancel as a batch, current selections survive refresh and dialog cancellation")

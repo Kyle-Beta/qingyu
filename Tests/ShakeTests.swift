@@ -3,6 +3,26 @@ import AppKit
 @main
 enum ShakeTests {
   static func main() {
+    let desktop = NSRect(x: -1920, y: 200, width: 1920, height: 1080)
+    let center = NSPoint(x: desktop.midX, y: desktop.maxY)
+    let size = PanelSize.compact.size
+    precondition(DropTracking.approaching(center, in: desktop, size: size))
+    precondition(DropTracking.approaching(NSPoint(x: center.x, y: center.y - 200), in: desktop, size: size))
+    precondition(!DropTracking.approaching(NSPoint(x: desktop.minX, y: center.y), in: desktop, size: size))
+    precondition(!DropTracking.approaching(NSPoint(x: center.x, y: center.y + 1), in: desktop, size: size))
+    precondition(!DropTracking.approaching(NSPoint(x: center.x, y: desktop.midY), in: desktop, size: size))
+    for down in [false, true] {
+      for ready in [false, true] {
+        precondition(DropTracking.permitsCopy(.copy, negotiated: ready, buttonDown: down))
+        precondition(!DropTracking.permitsCopy(.move, negotiated: ready, buttonDown: down))
+        precondition(DropTracking.permitsCopy([], negotiated: ready, buttonDown: down) == (ready && !down))
+      }
+    }
+    precondition(DropTracking.waitForDrop(sinceRelease: 0.15, entered: false))
+    precondition(!DropTracking.waitForDrop(sinceRelease: 0.3, entered: false))
+    precondition(DropTracking.waitForDrop(sinceRelease: 0.8, entered: true))
+    precondition(!DropTracking.waitForDrop(sinceRelease: 1.1, entered: true))
+    print("PASS · top approach bounds, final copy negotiation and late delivery limits")
     func detect(_ xs: [CGFloat], step: Double = 0.1, ys: [CGFloat]? = nil,
                 sensitivity: Int = 1, confirmedAt: Int = 0) -> Bool {
       var shake = HorizontalShake()
@@ -82,6 +102,17 @@ enum ShakeTests {
     }
     let upper = CGRect(x: -1280, y: bounds.maxY, width: 1280, height: 1080)
     let seam = NSPoint(x: bounds.midX, y: bounds.maxY)
+    let edge = TopDropTarget.strip(in: bounds)
+    let padded = TopDropTarget.windowFrame(for: edge, in: bounds, displays: [bounds])
+    precondition(padded.contains(seam) && padded.maxY == bounds.maxY + 2 && padded.minY == edge.minY)
+    precondition(padded.width == edge.width && padded.minX == edge.minX)
+    precondition(TopDropTarget.windowFrame(for: edge, in: bounds, displays: [bounds, upper]) == edge)
+    let offsetUpper = upper.offsetBy(dx: bounds.width / 2, dy: 0)
+    precondition(TopDropTarget.windowFrame(for: edge, in: bounds, displays: [offsetUpper]) == edge)
+    let side = bounds.offsetBy(dx: bounds.width, dy: 0)
+    precondition(TopDropTarget.windowFrame(for: edge, in: bounds, displays: [bounds, side]) == padded)
+    let icon = CGRect(x: bounds.maxX - 90, y: bounds.maxY - 24, width: 28, height: 24)
+    precondition(TopDropTarget.windowFrame(for: icon, in: bounds, displays: [bounds]).maxY == padded.maxY)
     let matched = [upper, bounds].first { TopDropTarget.contains(seam, in: $0) }
     precondition(matched == bounds)
     for screen in [bounds, upper, CGRect(x: 0, y: -1080, width: 1920, height: 1080)] {

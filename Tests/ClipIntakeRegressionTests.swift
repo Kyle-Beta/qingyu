@@ -68,12 +68,8 @@ func checkClipIntake(in scratch: URL) async throws {
   state.island()
   state.deleteSelection()
   precondition(chosen.isEmpty && state.spaceTarget == nil && state.filtered.map(\.title) == ["Older"])
-  // A stationary pointer can enter the first card as the strip appears.
-  state.hoveredID = state.filtered.first?.id
-  precondition(state.spaceTarget == nil && state.spaceHint(smart: true) == nil)
+  precondition(state.spaceTarget == nil && state.spaceHint == nil)
   try await settle()
-  precondition(state.spaceTarget?.title == "Older")
-  state.hoveredID = nil
   precondition(state.spaceTarget?.title == "Opening")
   state.select()
   precondition(chosen == ["Opening"])

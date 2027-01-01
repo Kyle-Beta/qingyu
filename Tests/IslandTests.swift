@@ -37,6 +37,9 @@ struct IslandTests {
     defer { try? FileManager.default.removeItem(at: scratch) }
     let panel = desktop.panel!
     let view = panel.contentView!
+    desktop.openPanel()
+    precondition(panel.isVisible && model.showingLive, "A fresh profile should open on Live")
+    desktop.hide()
     // Exercise creation of a fresh preview directory even on a default run.
     let output = CommandLine.arguments.count > 1
       ? URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
@@ -240,6 +243,9 @@ struct IslandTests {
       precondition(SettingsPane.sidebarItems(matching: "磁盘清理") == [.disk])
       precondition(SettingsPane.sidebarItems(matching: "提醒声音") == [.modes])
       precondition(SettingsPane.sidebarItems(matching: "文件整理") == [.organizer])
+      let screenshotSettings = SettingsPane.sidebarItems(matching: "截图")
+      precondition(screenshotSettings.contains(.permissions) && screenshotSettings.contains(.toolbar))
+      precondition(StatusAction.capture.label.0 == "截图")
       precondition(SettingsPane(rawValue: "自动整理") == .organizer)
       print("PASS · streamlined file actions, text suggestions, settings routes and command catalog")
       try await snap("commands", from: searchView)
@@ -305,6 +311,11 @@ struct IslandTests {
     try await checkSideNotices(desktop)
     try await checkMemoryMenu(desktop)
     try await checkMemorySampling()
+    try await checkMemoryAppControl()
+    try await checkMemoryChildren()
+    checkMemoryBrowser()
+    try await checkMemoryBatchExit()
+    try await checkMemoryExitSession()
     try await checkClipIntake(in: scratch)
     try await checkClipMemory(in: scratch)
     try await checkShelfVision(in: scratch)
@@ -367,6 +378,7 @@ struct IslandTests {
       precondition(nativeControls.compactMap { $0 as? NSHostingView<RecordingAudioSwitch> }.first?.rootView.audio.enabled == false)
       nativeControls.compactMap { $0 as? NSButton }.first { $0.title == "取消" }!.performClick(nil)
       precondition(model.screenRecorder.phase == .idle && !model.isChoosing && !native.isVisible)
+      precondition(panel.isVisible && model.showingLive, "Cancelling recording should restore the last page")
       precondition(NSApp.sendAction(staleSetup.action!, to: staleSetup.target, from: staleSetup))
       precondition(model.screenRecorder.phase == .idle && !model.isChoosing)
       precondition(!RecordingOptionsPanel.isAvailable(nil) && !RecordingOptionsPanel.isAvailable(kCGNullDirectDisplay))
@@ -656,7 +668,8 @@ struct IslandTests {
     let button = NSRect(x: screen.visibleFrame.maxX - 42, y: screen.visibleFrame.maxY, width: 24, height: 22)
     desktop.lastScreen = screen
     desktop.menuAnchor = button
-    desktop.show(on: screen)
+    desktop.openPanel()
+    precondition(model.showingLive, "Reanchoring a visible panel should preserve its page")
     precondition(panel.frame == TopDropTarget.popup(button: button, visible: screen.visibleFrame, size: model.profile.size.size))
     desktop.dismissPopup()
     desktop.show(on: screen)
@@ -679,9 +692,9 @@ struct IslandTests {
     model.avoidFullScreen = false
     try await checkTopReceiver(desktop, on: screen, in: scratch)
     desktop.openPanel()
-    precondition(model.showingLive && model.previewRequest != nil)
+    precondition(!model.showingLive && model.previewRequest != nil, "A completed drop opened the shelf")
     let firstRequest = model.previewRequest
-    model.showingLive = false
+    model.editing = true
     desktop.openPanel()
     precondition(!model.showingLive && model.previewRequest == firstRequest)
     desktop.applicationWillHide(Notification(name: NSApplication.willHideNotification))
@@ -692,14 +705,25 @@ struct IslandTests {
     precondition(model.previewRequest == nil)
     model.draft = "保留草稿"
     desktop.openPanel()
-    precondition(model.showingLive && model.draft == "保留草稿" && model.previewRequest != nil
+    precondition(!model.showingLive && model.editing && model.draft == "保留草稿" && model.previewRequest != nil
       && model.previewRequest != firstRequest)
+    model.showingLive = true
     desktop.hide()
     desktop.show(on: screen, forDrop: true)
     precondition(!model.showingLive && model.draft == "保留草稿")
     desktop.hide()
+    desktop.show(on: screen, peek: true)
+    desktop.hide()
+    desktop.openPanel()
+    precondition(model.showingLive, "A peek and a cancelled drop must preserve the last page")
+    desktop.show(on: screen, forDrop: true)
+    desktop.show(on: screen, restorePage: true)
+    precondition(model.showingLive, "Cancelling a temporary drop should restore a visible panel")
+    model.showingLive = false
+    model.editing = false
+    desktop.hide()
     model.draft = ""
-    print("PASS · manual opens default to Live, visible pages and shelf drops stay intact")
+    print("PASS · manual opens remember shelf, draft and Live without persisting temporary views")
     let pb = NSPasteboard.withUniqueName()
     defer { pb.releaseGlobally() }
     let sample = "hello world - 你好"
@@ -725,7 +749,7 @@ struct IslandTests {
     settingsView.frame = NSRect(x: 0, y: 0, width: 752, height: 568)
     let settingsWindow = NSWindow(contentRect: settingsView.frame, styleMask: [.titled], backing: .buffered, defer: false)
     settingsWindow.contentView = settingsView
-    for pane in [SettingsPane.general, .statusMenu, .toolbar, .appearance, .commands, .shortcuts,
+    for pane in [SettingsPane.general, .statusMenu, .toolbar, .appearance, .commands, .shortcuts, .capture,
                  .split, .drag, .modes, .guide, .data, .disk, .configuration, .about] {
       prefs.pane = pane
       try await snap("settings-" + pane.rawValue, from: settingsView)
@@ -1020,7 +1044,9 @@ struct IslandTests {
     try checkShelfSelection(in: scratch)
     checkDragRegression()
     try checkTopDrop(in: scratch)
+    try await checkShelfTransfers(in: scratch)
     try checkShakeDrop(in: scratch)
+    try await checkShakeTransfer(in: scratch)
     try await checkExportRegression(in: scratch)
     try await ClipboardRegressionTests.run()
     try await checkSearchRegression(in: output)
@@ -1213,7 +1239,11 @@ struct IslandTests {
       var files: [URL]?
       model.openCommands = { if case .files(let urls, _) = $0 { files = urls } }
       key(49, " ")
-      precondition(files == note.files && clips.previewID == nil && state.query.isEmpty)
+      let paths = strip.childWindows?.first(where: { $0.isVisible })?.contentView as? NSScrollView
+      precondition(files == nil && clips.previewID == state.selectedID && state.query.isEmpty)
+      precondition((paths?.documentView as? NSTextView)?.string == note.files.map(\.path).joined(separator: "\n"))
+      key(49, " ")
+      precondition(clips.previewID == nil && clips.isVisible)
     }
     pb.clearContents()
     precondition(pb.writeObjects([pictureURL as NSURL]))
@@ -1243,11 +1273,11 @@ struct IslandTests {
     }
     key(49, " ")
     let pictureHost = previewHost(fileID)
-    state.hoveredID = screenshotID
-    key(49, " ")
+    precondition(state.spaceTarget?.id == fileID)
+    key(124, "")
     _ = previewHost(screenshotID)
     key(123, "")
-    precondition(state.hoveredID == nil)
+    precondition(state.spaceTarget?.id == fileID)
     _ = previewHost(fileID)
     if CommandLine.arguments.count > 1 {
       try await snap("clipboard-preview", from: pictureHost)
@@ -1280,26 +1310,29 @@ struct IslandTests {
     }
     print("PASS · image cache rebuild and repeated preview navigation")
     state.filter = nil
-    state.hoveredID = fileID
+    state.selectedID = fileID
     key(49, " ")
     _ = previewHost(fileID)
     key(123, "")
     precondition(state.selectedID == favorite.id && clips.previewID == nil && clips.isVisible)
     do {
-      // Hovering a link while a picture is open must target the link just once.
+      // Space can inspect a link but may never launch an external app.
       let link = state.filtered.first { $0.kind == .link }!
       let useSuggestion = state.useSuggestion
       defer { state.useSuggestion = useSuggestion }
       var opened: [UUID] = []
       state.useSuggestion = { opened.append($0.id) }
-      state.hoveredID = fileID
+      state.selectedID = fileID
       key(49, " ")
       _ = previewHost(fileID)
-      state.hoveredID = link.id
-      precondition(opened.isEmpty && clips.previewID == fileID)
+      key(49, " ")
+      state.selectedID = link.id
+      precondition(opened.isEmpty && clips.previewID == nil)
       key(49, " ")
       key(49, " ", repeating: true)
-      precondition(opened == [link.id] && clips.previewID == nil)
+      precondition(opened.isEmpty && clips.previewID == link.id)
+      key(49, " ")
+      precondition(clips.previewID == nil)
     }
     key(53, "")
     precondition(!clips.isVisible && pb.changeCount == beforePreview)
@@ -1345,8 +1378,9 @@ struct IslandTests {
     state.choose(history.items[0], modifiers: .command)
     state.choose(history.items.first { $0.id == screenshotID }!, modifiers: .command)
     let previous = pb.changeCount
+    precondition(state.marked.count == 2 && !state.canMergeSelection && state.feedback.isEmpty)
     key(36, "\r")
-    precondition(clips.isVisible && !state.feedback.isEmpty && pb.changeCount == previous)
+    precondition(clips.isVisible && state.feedback.contains("未合并") && pb.changeCount == previous)
     state.island()
     precondition(model.entries.count == former + 1 && model.draft.hasSuffix(phrase))
     precondition(pb.changeCount == previous)
@@ -1412,16 +1446,17 @@ struct IslandTests {
     try await snap("smart",from:clipView)
     let color = history.items[0]
     let json = history.items[1]
-    state.hoveredID = json.id
-    key(49, " ")
-    precondition(clips.previewID == nil && state.query.isEmpty)
-    precondition(pb.string(forType: .string) == ClipSuggestion.json.output(json.searchable))
-    let converted = pb.changeCount
-    key(49, " ", repeating: true)
-    precondition(pb.changeCount == converted)
-    state.hoveredID = nil
+    let unchanged = pb.changeCount
     state.selectedID = color.id
     key(49, " ")
+    precondition(clips.previewID == color.id && state.query.isEmpty)
+    key(49, " ", repeating: true)
+    precondition(clips.previewID == color.id && pb.changeCount == unchanged)
+    key(49, " ")
+    precondition(clips.previewID == nil && pb.changeCount == unchanged)
+    state.useSuggestion(json)
+    precondition(pb.string(forType: .string) == ClipSuggestion.json.output(json.searchable))
+    state.useSuggestion(color)
     precondition(pb.string(forType: .string) == "rgb(51, 170, 255)")
     do {
       let commands = state.commands
@@ -1429,10 +1464,11 @@ struct IslandTests {
       var requested: UUID?
       state.commands = { requested = $0.id }
       let unchanged = pb.changeCount
-      state.performSpace(on: color, smart: false)
-      precondition(requested == color.id && pb.changeCount == unchanged)
+      state.performSpace(on: color)
+      precondition(requested == nil && clips.previewID == color.id && pb.changeCount == unchanged)
+      key(49, " ")
     }
-    print("PASS · Space follows hovered and selected suggestions, ignores repeat and respects smart settings")
+    print("PASS · Space previews the focused card without opening links, running commands or changing the pasteboard")
     let staleCard = history.items[0]
     let savedDraft = model.draft
     let savedChange = pb.changeCount
@@ -1608,9 +1644,8 @@ struct IslandTests {
       var requested: String?
       model.openCommands = { requested = $0?.text }
       key(49, " ")
-      precondition(requested == longText && clips.previewID == nil)
+      precondition(requested == nil && clips.previewID == longCard.id)
     }
-    state.requestPreview(longCard)
     let scroll = strip.childWindows?.first(where: { $0.isVisible })?.contentView as? NSScrollView
     precondition(clips.previewID == longCard.id && (scroll?.documentView as? NSTextView)?.string == longText)
     key(53, "")
@@ -1618,9 +1653,15 @@ struct IslandTests {
     state.remove(longCard)
     precondition(state.canUndoRemoval)
     clips.dismiss()
-    precondition(!state.canUndoRemoval && !state.searchingHistory)
-    print("PASS · undo, group restoration, latest search, full text preview and dismiss cleanup")
+    precondition(state.canUndoRemoval && !state.searchingHistory)
+    clips.toggle()
+    key(6, "z", .command)
+    precondition(history.items.contains { $0.id == longCard.id })
+    state.remove(longCard)
+    precondition(state.canUndoRemoval)
     clips.stop()
+    precondition(!state.canUndoRemoval)
+    print("PASS · undo across dismissal, group restoration, latest search, full text preview and stop cleanup")
     print("PASS · clipboard keyboard select all, protected search editing, confirm/cancel batch, and single delete")
     print("PASS · bottom clipboard, search, filters, arrows, return, quick pick and escape")
     let pdf = try await Worker.process(
@@ -1630,6 +1671,19 @@ struct IslandTests {
     precondition(model.actions.contains(.pdf) && !model.actions.contains(.clean))
     try await snap("mixed")
     desktop.show()
+    do {
+      let previous = model.profile.size
+      model.profile.size = .compact
+      model.selectFile(model.entries[0].id)
+      model.selectFile(model.entries[1].id, modifiers: .command)
+      precondition(model.transferURLs.count == 2 && model.actions.contains(.jpg))
+      try await snap("selected-compact")
+      model.outcome = pdf
+      try await snap("result-compact")
+      model.outcome = nil
+      model.deselectFiles()
+      model.profile.size = previous
+    }
     model.outcome = pdf
     try await snap("result")
     model.resultReady()
@@ -1826,6 +1880,12 @@ extension IslandTests {
     precondition(area.shakeAnimation?.prompt == .waiting)
     precondition(area.draggingEntered(drag) == .copy && !model.hover)
     precondition(area.shakeAnimation?.prompt == .targeted(group: "投送测试"))
+    desktop.tracking = Timer(timeInterval: 1, repeats: false) { _ in }
+    let outside = NSPoint(x: screen.frame.minX, y: screen.frame.minY)
+    desktop.releaseDrag(at: outside, now: 20)
+    desktop.releaseDrag(at: outside, now: 20.4)
+    precondition(desktop.tracking != nil && desktop.shakePanel === receiver && area.receivingExternalDrag)
+    desktop.resumeDrag(generation: desktop.dragGeneration)
     model.isChoosing = true
     precondition(area.draggingUpdated(drag).isEmpty && area.shakeAnimation?.prompt == .waiting)
     model.isChoosing = false

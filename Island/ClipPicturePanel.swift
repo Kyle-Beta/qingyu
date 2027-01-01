@@ -75,8 +75,15 @@ final class ClipPicturePanel {
         ? .monospacedSystemFont(ofSize: 14, weight: .regular) : .systemFont(ofSize: 16)
       text.drawsBackground = false
       text.textColor = .textColor
-      text.string = item.searchable
-      text.setAccessibilityLabel("剪贴板全文")
+      if case .files(let urls) = item.payload {
+        // Display only paths already recorded. Preview never opens a file or
+        // asks Finder to resolve an alias or mount a remote location.
+        text.string = urls.map(\.path).joined(separator: "\n")
+        text.setAccessibilityLabel("文件路径")
+      } else {
+        text.string = item.searchable
+        text.setAccessibilityLabel("剪贴板全文")
+      }
       scroll.wantsLayer = true
       scroll.layer?.cornerRadius = 14
       scroll.layer?.masksToBounds = true
@@ -97,7 +104,7 @@ final class ClipPicturePanel {
     window.hidesOnDeactivate = false
     window.isReleasedWhenClosed = false
     window.isRestorable = false
-    window.title = item.isImagePreview ? "剪贴板图片预览" : "剪贴板全文预览"
+    window.title = item.isImagePreview ? "剪贴板图片预览" : item.kind == .files ? "文件路径" : "剪贴板全文预览"
     window.dismissOnClick = item.isImagePreview && !item.isLongImagePreview
     window.dismiss = { [weak self] in self?.close() }
     window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]

@@ -86,6 +86,24 @@ enum PanelSize: String, Codable, CaseIterable {
   }
 }
 
+// A motion near the strip can precede AppKit publishing its drag pasteboard.
+// Preflight is invisible. Only a verified drag may open the shelf.
+enum DropTracking {
+  static func approaching(_ point: NSPoint, in screen: NSRect, size: NSSize) -> Bool {
+    let strip = TopDropTarget.strip(in: screen, size: size)
+    return TopDropTarget.contains(point, inReceiver: strip.insetBy(dx: -96, dy: -110))
+      && TopDropTarget.contains(point, inReceiver: screen)
+  }
+
+  static func permitsCopy(_ mask: NSDragOperation, negotiated: Bool, buttonDown: Bool) -> Bool {
+    mask.contains(.copy) || (mask.isEmpty && negotiated && !buttonDown)
+  }
+
+  static func waitForDrop(sinceRelease: TimeInterval, entered: Bool) -> Bool {
+    sinceRelease < (entered ? 1 : 0.18)
+  }
+}
+
 enum TopDropTarget {
   static func popup(button: NSRect, visible: NSRect, size: NSSize) -> NSRect {
     let x = min(max(floor(button.midX - size.width / 2), visible.minX + 8),
@@ -105,6 +123,16 @@ enum TopDropTarget {
     guard let card, card.minX == strip.minX, card.width == strip.width,
       card.intersects(strip) else { return strip }
     return strip.union(card)
+  }
+
+  // WindowServer can pass the outermost point of a transparent window
+  // through to the window beneath it. Put the display edge inside the
+  // receiver, without covering even one pixel on a display stacked above.
+  static func windowFrame(for target: NSRect, in screen: NSRect, displays: [NSRect]) -> NSRect {
+    guard target.maxY == screen.maxY else { return target }
+    let extensionArea = NSRect(x: target.minX, y: target.maxY, width: target.width, height: 2)
+    guard !displays.contains(where: { !$0.intersection(extensionArea).isEmpty }) else { return target }
+    return target.union(extensionArea)
   }
 
   static func contains(_ point: NSPoint, in screen: NSRect, size: NSSize = PanelSize.standard.size) -> Bool {

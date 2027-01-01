@@ -105,7 +105,9 @@ final class IslandPanel: NSPanel {
   override var canBecomeMain: Bool { false }
   var model: Model!
   override func cancelOperation(_ sender: Any?) {
-    if model.showingMemory { model.showingMemory = false }
+    if model.showingMemory && !model.memoryBrowser.selected.isEmpty { model.memoryBrowser.clearSelection() }
+    else if model.showingMemory && !model.memoryBrowser.query.isEmpty { model.memoryBrowser.query = "" }
+    else if model.showingMemory { model.showingMemory = false }
     else if model.fileSearch != nil { model.fileSearch = nil }
     else { model.hide() }
   }
@@ -114,6 +116,11 @@ final class IslandPanel: NSPanel {
     let editor = firstResponder as? NSTextView
     guard editor?.hasMarkedText() != true else { return false }
     let flags = event.modifierFlags.intersection([.command, .control, .option, .shift])
+    if model.showingMemory, flags == .command, event.charactersIgnoringModifiers == "f" {
+      if let editor { editor.selectAll(nil) }
+      else { model.memoryBrowser.focusRequest += 1 }
+      return true
+    }
     if editor == nil, !model.showingLive, !model.editing, model.fileSearch == nil,
        model.canSwitchGroup, !model.clearNotice.isEmpty, flags == .command, event.keyCode == 6 {
       if !event.isARepeat { model.undoClear() }
@@ -200,6 +207,9 @@ final class IslandPanel: NSPanel {
       }
     }
     if event.keyCode == 53 && !model.translating {
+      if model.showingMemory, (firstResponder as? NSTextView)?.hasMarkedText() == true {
+        return super.performKeyEquivalent(with: event)
+      }
       cancelOperation(nil)
       return true
     }
@@ -233,6 +243,7 @@ final class DropArea: NSView {
   var compact = false
   var onEnter: (() -> Void)?
   var didDrop: (() -> Void)?
+  var presentShakeDrop: ((NSScreen?) -> Void)?
   private(set) var shakeAnimation: ShakeAnimation?
 
   func installShakeBadge(size: NSSize) {
@@ -272,13 +283,21 @@ final class DropArea: NSView {
     registerForDraggedTypes([.fileURL, .URL, .string] + Model.pasteImageFormats.map { $0.0 })
   }
   required init?(coder: NSCoder) { fatalError() }
+  // Only the transient shake window is a single drop target. Its SwiftUI
+  // animation must not become a separate drag destination under the cursor.
+  override func hitTest(_ point: NSPoint) -> NSView? {
+    guard shakeAnimation != nil else { return super.hitTest(point) }
+    return !isHidden && frame.contains(point) ? self : nil
+  }
+
   override func draw(_ dirtyRect: NSRect) {
-    if compact { return }
-    if subviews.isEmpty {
+    if shakeAnimation != nil || (!compact && subviews.isEmpty) {
+      // Keep the window hittable before the first animation frame is drawn.
       NSColor(white: 0, alpha: 0.012).setFill()
       bounds.fill()
       return
     }
+    if compact { return }
     // Keep the gap above the visible card hit-testable during a drag.
     let cardHeight = model.cardSize.height
     if bounds.height > cardHeight {
@@ -287,8 +306,10 @@ final class DropArea: NSView {
     }
   }
   private var externalSequence: Int?
+  var receivingExternalDrag: Bool { externalSequence != nil }
   private var canImport: Bool {
     !model.busy && !model.sharing && !model.isChoosing && !model.translating
+      && (shakeAnimation == nil || window?.ignoresMouseEvents != true)
   }
 
   private func leaveExternalDrag() {
@@ -298,7 +319,11 @@ final class DropArea: NSView {
   }
 
   private func updateExternalDrag(_ sender: NSDraggingInfo) -> NSDragOperation {
-    guard canImport, sender.draggingSourceOperationMask.contains(.copy) else {
+    // The source can clear its mask in the last update after mouse-up.
+    // Never promote a move-only drag or a new sequence to a copy.
+    let sameSession = externalSequence == sender.draggingSequenceNumber
+    guard canImport, DropTracking.permitsCopy(sender.draggingSourceOperationMask,
+      negotiated: sameSession && canFinishImport(sender), buttonDown: NSEvent.pressedMouseButtons & 1 != 0) else {
       leaveExternalDrag()
       return []
     }
@@ -307,6 +332,7 @@ final class DropArea: NSView {
     if !compact && model.hoverTarget != ObjectIdentifier(self) {
       model.hoverTarget = ObjectIdentifier(self)
     }
+    if !sameSession { onEnter?() }
     return .copy
   }
 
@@ -352,9 +378,7 @@ final class DropArea: NSView {
 
   override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
     if sender.draggingSource is DragSource.Source { return reorder(sender, commit: false) }
-    let operation = updateExternalDrag(sender)
-    if operation == .copy { onEnter?() }
-    return operation
+    return updateExternalDrag(sender)
   }
   override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
     if sender.draggingSource is DragSource.Source { return reorder(sender, commit: false) }
@@ -381,21 +405,26 @@ final class DropArea: NSView {
       let message = [receipt.title, receipt.detail].compactMap { $0 }.joined(separator: " · ")
       if let shakeAnimation {
         shakeAnimation.accept(group: model.groupName, total: total, duplicates: duplicates)
-        model.notice.show(message, for: .drop)
+        model.showShelfFeedback(message, source: .drop)
       } else {
         model.showShelfFeedback(message)
       }
     }
     if success {
       didDrop?()
-    } else if shakeAnimation == nil {
-      model.showShelfFeedback("")
+    } else {
+      model.showShelfFeedback("", source: shakeAnimation == nil ? .shelf : .drop)
     }
     // A regular collapsed shelf uses the compact drop area too. It must
     // remain clickable after a drop. Only the transient shake receiver retires.
     if shakeAnimation != nil { window?.ignoresMouseEvents = true }
+    let screen = window?.screen
     DispatchQueue.main.async {
-      self.model.present()
+      if let presentShakeDrop = self.presentShakeDrop {
+        presentShakeDrop(screen)
+      } else {
+        self.model.present()
+      }
       if success { self.model.receivedDrop() }
     }
     return success
@@ -421,6 +450,7 @@ final class Desktop: NSObject, NSApplicationDelegate {
   var hoverSince: TimeInterval?
   var lastInsidePanel: TimeInterval = 0
   var peeking = false
+  private var lastPageWasLive = UserDefaults.standard.object(forKey: "lastPanelWasLive") as? Bool ?? true
   var foldAfterDrop = false
   var localInput: Any?
   let quickLook = IslandPreview()
@@ -468,9 +498,12 @@ final class Desktop: NSObject, NSApplicationDelegate {
   var timer: Timer?
   var mostRecentTrigger = Date.distantPast
   var restoring = false
-  // These panels exist only during a system drag. They are in place before
-  // the cursor arrives, even when the first motion into the strip is the last.
+  // The clear receivers are armed while dragging, before the pointer enters.
+  // A click or a window move alone never reveals the shelf.
   var sensors: [NSPanel] = []
+  private var statusReceiver: NSPanel?
+  private var previousDragPoint: NSPoint?
+  private var dragOrigin: NSPoint?
   var tracking: Timer?
   private var releasedAt: TimeInterval?
   private var lastDragEventAt: TimeInterval?
@@ -556,6 +589,7 @@ final class Desktop: NSObject, NSApplicationDelegate {
     }.store(in: &subscriptions)
     model.hide = { [weak self] in self?.dismissPopup() }
     model.present = { [weak self] in self?.show() }
+    model.reopenPanel = { [weak self] in self?.openPanel() }
     model.shelfBadgeVisible = { [weak self] in self?.capsule?.isVisible == true }
     model.openHistory = { [weak self] in
       guard let self, !self.model.isChoosing, !self.model.sharing else { return }
@@ -748,7 +782,7 @@ final class Desktop: NSObject, NSApplicationDelegate {
     CaptureOCRView.translationProvider = { CommandAI.captureProvider() }
     screenEvents.start(self)
     clips.start()
-    captureHotkey.pressed = { [weak self] in self?.takeScreenshot() }
+    captureHotkey.pressed = { [weak self] in self?.beginCapture(pin: false, fromShortcut: true) }
     clipboardHotkey.pressed = { [weak self] in self?.model.openHistory() }
     hotkey.pressed = { [weak self] in
       guard let self, !self.model.isChoosing else { return }
@@ -761,7 +795,7 @@ final class Desktop: NSObject, NSApplicationDelegate {
     }.store(in: &subscriptions)
     extras[.split]?.pressed = { [weak self] in self?.split.show(holding: .shortcut) }
     extras[.split]?.released = { [weak self] in self?.split.release() }
-    extras[.pinCapture]?.pressed = { [weak self] in self?.pinScreenshot() }
+    extras[.pinCapture]?.pressed = { [weak self] in self?.beginCapture(pin: true, fromShortcut: true) }
     extras[.live]?.pressed = { [weak self] in
       self?.show()
       self?.model.showingMemory = false
@@ -887,6 +921,10 @@ final class Desktop: NSObject, NSApplicationDelegate {
         return
       }
       let click = SplitController.location(of: event)
+      if event.type == .leftMouseDown, self.tracking != nil {
+        // A distinct mouse-down ends the previous release grace period.
+        self.endTracking()
+      }
       guard !self.clips.containsClick(at: click) else { return }
       if self.menuAnchor?.contains(click) == true ||
           (self.panel.isVisible && self.panel.frame.contains(click)) { return }
@@ -925,6 +963,7 @@ final class Desktop: NSObject, NSApplicationDelegate {
       return
     }
     dropCommitted = false
+    dragOrigin = point ?? NSEvent.mouseLocation
     if let point, model.shakeEnabled {
       _ = shake.record(point, at: ProcessInfo.processInfo.systemUptime, dragConfirmed: false)
     }
@@ -939,17 +978,15 @@ final class Desktop: NSObject, NSApplicationDelegate {
   // drag event. A short drag can cross the strip between two timer ticks.
   func dragMoved(to point: NSPoint, now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
     guard canTrack, !DragSource.Source.draggingOut else { return }
+    if releasedAt != nil { resumeDrag(generation: NSPasteboard(name: .drag).changeCount) }
     if tracking == nil { beginTracking(at: point) }
     guard !dropCommitted else { return }
     lastDragEventAt = now
-    if !dragActive {
-      let generation = NSPasteboard(name: .drag).changeCount
-      guard generation != dragGeneration else { return }
-      sampleDrag(at: point, generation: generation, now: now)
-    } else if model.automatic {
-      // Keep shake samples on the timer's cadence.
-      updateDrag(down: true, point: point)
-    }
+    // A complete reversal may occur between timer ticks. Retain these
+    // points even when the drag pasteboard has not been published yet.
+    let generation = dragActive ? dragGeneration : NSPasteboard(name: .drag).changeCount
+    if !dragActive && generation == dragGeneration { prepareTopReceiver(near: point, now: now) }
+    sampleDrag(at: point, generation: generation, now: now)
   }
 
   private func makeReceiver(_ frame: NSRect, compact: Bool, enter: (() -> Void)? = nil) -> NSPanel {
@@ -966,13 +1003,22 @@ final class Desktop: NSObject, NSApplicationDelegate {
     sensor.hidesOnDeactivate = false
     sensor.isReleasedWhenClosed = false
     let area = DropArea(model: model, sensor: true)
-    if compact { area.installShakeBadge(size: frame.size) }
+    if compact {
+      area.installShakeBadge(size: frame.size)
+      area.presentShakeDrop = { [weak self] screen in
+        guard let self else { return }
+        self.show(on: self.model.preferredScreen ?? screen, shakeResult: true)
+      }
+    }
     area.onEnter = enter
     area.didDrop = { [weak self] in self?.dropCommitted = true }
     sensor.contentView = area
     sensor.setFrame(frame, display: true)
     sensor.orderFrontRegardless()
-    if compact { bounce(sensor, from: 0.88) }
+    if compact {
+      sensor.display()
+      bounce(sensor, from: 0.88, content: area.subviews.first)
+    }
     return sensor
 
   }
@@ -982,6 +1028,7 @@ final class Desktop: NSObject, NSApplicationDelegate {
       if target.frame.contains(point) {
         lastInsideShake = now
       } else if now - lastInsideShake > 0.3 {
+        (target.contentView as? DropArea)?.draggingExited(nil)
         target.orderOut(nil)
         shakePanel = nil
         shake = HorizontalShake()
@@ -999,16 +1046,62 @@ final class Desktop: NSObject, NSApplicationDelegate {
     lastInsideShake = now
   }
 
-  func armSensors() {
-    guard sensors.isEmpty else { return }
+  private func prepareTopReceiver(near point: NSPoint, now: TimeInterval) {
+    guard model.automatic, previousDragPoint != point || suppressedTop != nil else { return }
+    previousDragPoint = point
+    guard let screen = NSScreen.screens.first(where: {
+      DropTracking.approaching(point, in: $0.frame, size: model.cardSize)
+    }), !hasReceiver(on: screen) else { return }
+    if let suppressedTop, suppressedTop.screen == screen, now < suppressedTop.until { return }
+    guard !obscured(screen) else {
+      suppressedTop = (screen, now + 0.2)
+      return
+    }
+    suppressedTop = nil
+    armReceiver(on: screen)
+  }
+
+  private func hasReceiver(on screen: NSScreen) -> Bool {
+    sensors.contains { $0.screen == screen }
+  }
+
+  private func receiverFrame(_ target: NSRect, on screen: NSScreen) -> NSRect {
+    TopDropTarget.windowFrame(for: target, in: screen.frame, displays: NSScreen.screens.map(\.frame))
+  }
+
+  private func armReceiver(on screen: NSScreen) {
+    guard !hasReceiver(on: screen) else { return }
     let card = panel.isVisible && closing == nil && menuAnchor == nil ? panel.frame : nil
-    for screen in NSScreen.screens where !obscured(screen) {
-      let frame = TopDropTarget.receiver(in: screen.frame, size: model.cardSize, card: card)
-      let sensor = makeReceiver(frame, compact: false) { [weak self] in
-        guard let self, !self.dropCommitted else { return }
-        self.reveal(on: screen)
-      }
-      sensors.append(sensor)
+    let frame = TopDropTarget.receiver(in: screen.frame, size: model.cardSize, card: card)
+    let sensor = makeReceiver(receiverFrame(frame, on: screen), compact: false) { [weak self] in
+      self?.enteredReceiver(on: screen)
+    }
+    sensors.append(sensor)
+  }
+
+  private func enteredReceiver(on screen: NSScreen) {
+    guard !dropCommitted, model.automatic, canTrack else { return }
+    // An actual matching AppKit destination callback is authoritative even
+    // when the drag pasteboard generation has not changed between polls.
+    dragActive = true
+    dragGeneration = NSPasteboard(name: .drag).changeCount
+    reveal(on: screen)
+  }
+
+  func armSensors() {
+    for screen in NSScreen.screens where !hasReceiver(on: screen) && !obscured(screen) {
+      armReceiver(on: screen)
+    }
+    // Accept a direct drop onto the visible menu bar icon as well. Cover only
+    // the actual icon, never the gap between it and the center of the screen.
+    guard statusReceiver == nil, let button = status?.button, let window = button.window,
+      window.isVisible, let screen = window.screen, hasReceiver(on: screen) else { return }
+    let frame = window.convertToScreen(button.convert(button.bounds, to: nil))
+    guard !frame.isEmpty, screen.frame.contains(frame),
+      screen.frame.maxY - frame.maxY <= NSStatusBar.system.thickness,
+      !sensors.contains(where: { $0.frame.intersects(frame) }) else { return }
+    statusReceiver = makeReceiver(receiverFrame(frame, on: screen), compact: false) { [weak self] in
+      self?.enteredReceiver(on: screen)
     }
   }
 
@@ -1017,7 +1110,8 @@ final class Desktop: NSObject, NSApplicationDelegate {
   private func fitTopSensors(to card: NSRect?) {
     for sensor in sensors {
       guard let screen = sensor.screen else { continue }
-      let frame = TopDropTarget.receiver(in: screen.frame, size: model.cardSize, card: card)
+      let target = TopDropTarget.receiver(in: screen.frame, size: model.cardSize, card: card)
+      let frame = receiverFrame(target, on: screen)
       if sensor.frame != frame { sensor.setFrame(frame, display: true) }
     }
   }
@@ -1027,6 +1121,8 @@ final class Desktop: NSObject, NSApplicationDelegate {
     tracking = nil
     releasedAt = nil
     lastDragEventAt = nil
+    previousDragPoint = nil
+    dragOrigin = nil
     dragActive = false
     suppressedTop = nil
     shake = HorizontalShake()
@@ -1036,7 +1132,12 @@ final class Desktop: NSObject, NSApplicationDelegate {
       sensor.orderOut(nil)
     }
     sensors.removeAll()
+    (statusReceiver?.contentView as? DropArea)?.draggingExited(nil)
+    statusReceiver?.orderOut(nil)
+    statusReceiver = nil
     guard let receiver = shakePanel else { return }
+    (receiver.contentView as? DropArea)?.draggingExited(nil)
+    receiver.ignoresMouseEvents = true
     shakePanel = nil
     DispatchQueue.main.asyncAfter(deadline: .now() + 0.09) {
       if let animation = (receiver.contentView as? DropArea)?.shakeAnimation,
@@ -1055,14 +1156,26 @@ final class Desktop: NSObject, NSApplicationDelegate {
       if !dropCommitted {
         // A fresh drag event can arrive ahead of the system button state.
         // Keep the receiver in place while the source is still moving.
-        if dragActive, let lastDragEventAt, now - lastDragEventAt < 0.09 { return }
+        if let lastDragEventAt, now - lastDragEventAt < 0.09 { return }
+        // A fast release may be the first poll to see the drag pasteboard
+        // change. Allow a late enter, but never import data on mouse-up.
+        if !dragActive, releasedAt == nil, model.automatic, !DragSource.Source.draggingOut {
+          let generation = NSPasteboard(name: .drag).changeCount
+          if generation != dragGeneration {
+            dragGeneration = generation
+            armSensors()
+          }
+        }
         // The first enter may follow mouse-up. Once entered, allow AppKit
         // time to deliver prepare/perform even if the pointer has moved.
-        if releasedAt != nil || model.hover ||
+        let entered = model.hover || (shakePanel?.contentView as? DropArea)?.receivingExternalDrag == true
+        let nearShake = shakePanel.map { $0.frame.contains(point) || now - lastInsideShake < 0.18 } ?? false
+        if releasedAt != nil || entered || nearShake ||
+          statusReceiver?.frame.contains(point) == true ||
           sensors.contains(where: { TopDropTarget.contains(point, inReceiver: $0.frame) }) {
           let start = releasedAt ?? now
           releasedAt = start
-          if now - start < (model.hover ? 1 : 0.09) { return }
+          if DropTracking.waitForDrop(sinceRelease: now - start, entered: entered) { return }
           model.hoverTarget = nil
         }
       }
@@ -1070,6 +1183,17 @@ final class Desktop: NSObject, NSApplicationDelegate {
       endTracking()
     }
     if temporary && !dropCommitted { updateDrag(down: false, point: point) }
+  }
+
+  func resumeDrag(generation: Int) {
+    guard releasedAt != nil else { return }
+    // Button polling can briefly report up during a trackpad drag. Retain
+    // the negotiated receiver until a new gesture or generation is observed.
+    if !dropCommitted && generation == dragGeneration {
+      releasedAt = nil
+    } else {
+      endTracking()
+    }
   }
 
   func checkDrag() {
@@ -1083,10 +1207,7 @@ final class Desktop: NSObject, NSApplicationDelegate {
       }
       return
     }
-    if releasedAt != nil {
-      model.hoverTarget = nil
-      endTracking()
-    }
+    if releasedAt != nil { resumeDrag(generation: NSPasteboard(name: .drag).changeCount) }
     if tracking == nil { beginTracking() }
     guard !dropCommitted, !DragSource.Source.draggingOut else { return }
     let generation = dragActive ? dragGeneration : NSPasteboard(name: .drag).changeCount
@@ -1098,6 +1219,9 @@ final class Desktop: NSObject, NSApplicationDelegate {
       dragGeneration = generation
       dragActive = true
       if model.automatic { armSensors() }
+    } else if !dragActive, let origin = dragOrigin,
+              abs(point.x - origin.x) + abs(point.y - origin.y) >= 5 {
+      prepareTopReceiver(near: point, now: now)
     }
     if dragActive && model.automatic { updateDrag(down: true, point: point) }
     if model.shakeEnabled { trackShake(at: point, now: now) }
@@ -1117,11 +1241,14 @@ final class Desktop: NSObject, NSApplicationDelegate {
       suppressedTop = (screen, now + 0.2)
       return
     }
+    // A drag may cross from a suppressed full-screen space onto this desktop.
+    if dragActive && model.automatic { armReceiver(on: screen) }
+    (shakePanel?.contentView as? DropArea)?.draggingExited(nil)
     shakePanel?.orderOut(nil)
     shakePanel = nil
     shake = HorizontalShake()
     mostRecentTrigger = Date()
-    if panel.isVisible && closing == nil && panel.screen == screen { return }
+    if panel.isVisible && closing == nil && panel.screen == screen && menuAnchor == nil { return }
     if !temporary || panel.screen != screen {
       if !temporary { restoring = panel.isVisible && closing == nil }
       show(on: screen, forDrop: true)
@@ -1130,6 +1257,13 @@ final class Desktop: NSObject, NSApplicationDelegate {
 
   func updateDrag(down: Bool, point: NSPoint) {
     if down {
+      // The shake window can overlap the automatic top strip. Do not
+      // replace the active destination while the pointer is inside it.
+      if shakePanel?.frame.contains(point) == true { return }
+      if statusReceiver?.frame.contains(point) == true, let screen = statusReceiver?.screen {
+        reveal(on: screen)
+        return
+      }
       if panel.isVisible && closing == nil && !temporary && panel.frame.contains(point) { return }
       if let screen = NSScreen.screens.first(where: { TopDropTarget.contains(point, in: $0.frame, size: model.cardSize) }) {
         reveal(on: screen)
@@ -1140,11 +1274,22 @@ final class Desktop: NSObject, NSApplicationDelegate {
     if temporary && !dropCommitted
       && Date().timeIntervalSince(mostRecentTrigger) > (down ? 0.55 : 0.32)
     {
-      if restoring { show(on: panel.screen) } else { hide() }
+      if restoring { show(on: panel.screen, restorePage: true) } else { hide() }
     }
   }
 
-  func show(on screen: NSScreen? = nil, forDrop: Bool = false, peek: Bool = false, reanchor: Bool = false) {
+  // A passive hover or a cancelled drag isn't a page choice. Keep the
+  // remembered tab separate from the hidden panel's transient routing state.
+  private func rememberPanelPage() {
+    guard panel?.isVisible == true, !temporary, !peeking, lastPageWasLive != model.showingLive else { return }
+    lastPageWasLive = model.showingLive
+    #if !INTEGRATION
+    UserDefaults.standard.set(lastPageWasLive, forKey: "lastPanelWasLive")
+    #endif
+  }
+
+  func show(on screen: NSScreen? = nil, forDrop: Bool = false, peek: Bool = false,
+            reanchor: Bool = false, restorePage: Bool = false, shakeResult: Bool = false) {
     guard !model.capture.selecting else { return }
     // A successful drop is presented on the next main-loop turn. The
     // pointer may already have left the display that accepted it.
@@ -1156,12 +1301,18 @@ final class Desktop: NSObject, NSApplicationDelegate {
     else { return }
     let reversing = closing != nil
     closing = nil
-    if forDrop || peek || display != lastScreen {
+    if forDrop || shakeResult || peek || display != lastScreen {
       if menuAnchor != nil { setMenuExpanded(false) }
       menuAnchor = nil
     }
-    if forDrop { model.showingLive = false }
-    else if !panel.isVisible && model.badgeShowsLive && !recentShelf && !model.capture.selecting {
+    if forDrop || shakeResult {
+      rememberPanelPage()
+      model.showingLive = false
+    } else if restorePage {
+      if (!panel.isVisible || temporary || peeking) && model.archiveScreen == nil {
+        model.showingLive = lastPageWasLive
+      }
+    } else if !panel.isVisible && model.badgeShowsLive && !recentShelf {
       model.showingLive = true
     }
     if !peek { clips.dismiss() }
@@ -1263,8 +1414,10 @@ final class Desktop: NSObject, NSApplicationDelegate {
   }
 
   func dismissPopup() {
+    // A capture can be requested while the previous closing animation is in flight.
+    if model.capture.selecting { hide(); return }
     guard closing == nil else { return }
-    guard panel.isVisible, !temporary, !model.capture.selecting, !model.sharing else { hide(); return }
+    guard panel.isVisible, !temporary, !model.sharing else { hide(); return }
     if menuAnchor != nil { setMenuExpanded(false) }
     let token = UUID()
     closing = token
@@ -1281,6 +1434,7 @@ final class Desktop: NSObject, NSApplicationDelegate {
   }
 
   func hide() {
+    rememberPanelPage()
     closing = nil
     menuAnchor = nil
     setMenuExpanded(false)
@@ -1360,10 +1514,7 @@ final class Desktop: NSObject, NSApplicationDelegate {
         dismissPopup()
         return
       }
-      if !panel.isVisible && model.archiveScreen == nil && !model.capture.selecting {
-        model.showingLive = true
-      }
-      show(on: screen, reanchor: true)
+      show(on: screen, reanchor: true, restorePage: true)
     } else if panel.isVisible {
       dismissPopup()
     } else {
@@ -1378,17 +1529,27 @@ final class Desktop: NSObject, NSApplicationDelegate {
 
   @objc func stopRecording() { model.screenRecorder.stop() }
 
-  @objc func pinScreenshot() {
-    clips.dismiss()
-    model.capture.start(model, pin: true)
-  }
+  @objc func pinScreenshot() { beginCapture(pin: true) }
   @objc func pinClipboard() { model.capture.pinClipboard(model) }
   @objc func togglePictures() { model.capture.pictures.toggleVisibility() }
   @objc func restorePicture() { model.capture.pictures.restoreLast() }
   @objc func closePictures() { model.capture.pictures.closeAll() }
 
-  @objc func takeScreenshot() {
+  @objc func takeScreenshot() { beginCapture(pin: false) }
+
+  private func beginCapture(pin: Bool, fromShortcut: Bool = false) {
     guard !model.isChoosing, !model.busy, !model.sharing, !model.translating else { return }
+    // Inspect the windows before closing anything. A menu or a departing
+    // preview needs time to leave the compositor before the desktop is read.
+    let trigger: CaptureShortcut?
+    if fromShortcut {
+      let key = model.profile.shortcuts[pin ? .pinCapture : .capture]
+      let icon = status?.button?.window
+      let visible = NSApp.windows.contains { $0 !== icon && $0.isVisible }
+      trigger = CaptureShortcut(key.modifiers, pressed: NSEvent.modifierFlags, needsDismissal: visible)
+    } else {
+      trigger = nil
+    }
     clips.dismiss()
     quickLook.close()
     guard model.archiveScreen == nil else {
@@ -1397,19 +1558,12 @@ final class Desktop: NSObject, NSApplicationDelegate {
       model.error = "请先返回暂存，再使用截图功能。"
       return
     }
-    model.capture.start(model)
+    model.capture.start(model, pin: pin, shortcut: trigger)
   }
   @objc func openCommands() { commands.toggle(nil) }
   @objc func openClips() { model.openHistory() }
   @objc func settings() { model.openSettings() }
-  // Normal launches and manual opens start on Live. Content-specific actions
-  // use show() directly so imports, drops and results keep their destination.
-  @objc func openPanel() {
-    if !panel.isVisible && model.archiveScreen == nil && !model.capture.selecting {
-      model.showingLive = true
-    }
-    show()
-  }
+  @objc func openPanel() { show(restorePage: true) }
   @objc func pickFiles() {
     show()
     model.choose()
@@ -1563,6 +1717,7 @@ final class Desktop: NSObject, NSApplicationDelegate {
     return .terminateNow
   }
   func applicationWillTerminate(_ notification: Notification) {
+    rememberPanelPage()
     // Closing a pin editor publishes its final state. It must not reinstall shortcuts.
     subscriptions.removeAll()
     if let monitor { NSEvent.removeMonitor(monitor) }

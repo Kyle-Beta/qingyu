@@ -145,10 +145,11 @@ private struct MemorySettings: View {
         }.buttonStyle(.borderless).help("刷新内存占用").accessibilityLabel("刷新内存占用")
           .disabled(cleanup.running)
         Spacer()
-        Button("内存概览") { model.openMemoryOverview() }.disabled(!model.canOpenMemoryOverview)
         if cleanup.running { ProgressView().controlSize(.small) }
-        Button(cleanup.running ? "正在清理…" : "清理内存") { cleanup.start(model) }
-          .buttonStyle(.borderedProminent).disabled(cleanup.running)
+        Button(cleanup.running ? "正在清理…" : "清理轻屿缓存") { cleanup.start(model) }
+          .disabled(!model.canCleanMemory)
+        Button("内存概览") { model.openMemoryOverview() }
+          .buttonStyle(.borderedProminent).disabled(!model.canOpenMemoryOverview)
       }
       .onMemoryWindowVisibilityChange { visible in
         windowVisible = visible
@@ -159,14 +160,14 @@ private struct MemorySettings: View {
       }
       if let report = cleanup.last {
         VStack(alignment: .leading, spacing: 4) {
-          Text("上次清理  " + report.comparison + " · " + report.summary).monospacedDigit()
+          Text("上次清理前后  轻屿 " + report.comparison + " · " + report.summary).monospacedDigit()
           Text(report.cacheSummary).foregroundStyle(.secondary)
         }
       }
     } header: {
       Text("内存")
     } footer: {
-      Text("释放轻屿的空闲内存，清理闲置缩略图和截图搜索缓存。保留正在使用的预览、草稿、历史和原文件。")
+      Text("在「内存概览」查看并退出高占用应用。清理缓存只影响轻屿，保留预览、草稿、历史和原文件。回收空闲内存时，其他任务可能同时占用内存。")
     }
   }
 }

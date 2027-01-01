@@ -153,7 +153,7 @@ final class ScreenRecorder: NSObject, ObservableObject, SCRecordingOutputDelegat
       self.phase = .idle
       model.isChoosing = false
       if let choice { confirmed(choice) }
-      else { model.present() }
+      else { model.reopenPanel() }
     }
     options = panel
     panel.front()
@@ -199,7 +199,7 @@ final class ScreenRecorder: NSObject, ObservableObject, SCRecordingOutputDelegat
           defer { model.isChoosing = false }
           guard let selected = try await RecordingWindowPicker().select() else {
             finish(error: nil)
-            model.present()
+            model.reopenPanel()
             return
           }
           guard selected.style == .window else {
@@ -216,7 +216,7 @@ final class ScreenRecorder: NSObject, ObservableObject, SCRecordingOutputDelegat
             model.isChoosing = false
             guard region != nil else {
               finish(error: nil)
-              model.present()
+              model.reopenPanel()
               return
             }
           }

@@ -60,7 +60,7 @@ final class IslandCapture: ObservableObject {
     model.hide()
   }
 
-  func start(_ model: Model, pin: Bool = false) {
+  func start(_ model: Model, pin: Bool = false, shortcut: CaptureShortcut? = nil) {
     guard !selecting, !model.busy, !model.isChoosing, !model.sharing, !model.translating,
       model.archiveScreen == nil else { return }
     guard CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess() else {
@@ -84,8 +84,11 @@ final class IslandCapture: ObservableObject {
         if showPanel && !Task.isCancelled { model.present() }
       }
       do {
-        try await Task.sleep(for: .milliseconds(180))
-        let result = try await captureEditor.select(pin: pin)
+        if shortcut?.needsDismissal ?? true {
+          try await Task.sleep(for: .milliseconds(180))
+        }
+        try Task.checkCancellation()
+        let result = try await captureEditor.select(pin: pin, shortcut: shortcut)
         try Task.checkCancellation()
         guard case .finish(let image, let action) = result else {
           showPanel = false
@@ -383,6 +386,22 @@ final class IslandCapture: ObservableObject {
     model.error = ""
   }
 
+  func activeEntry(in model: Model) -> Entry? {
+    guard sourceModel === model, !model.editing, let entry = sourceEntry else { return nil }
+    let included = model.selectionIDs.isEmpty
+      ? model.selectedID == entry.id : model.selectionIDs.contains(entry.id)
+    return included ? entry : nil
+  }
+
+  // A mixed batch has no JPG action. Narrow it to the screenshot before
+  // processing so the result's remove action cannot clear unrelated files.
+  func compressOnly(_ entry: Entry, in model: Model) {
+    guard model.canFindFile, model.fileSearch == nil, activeEntry(in: model) === entry,
+          entry.kind == .image, !model.actions.contains(.jpg) else { return }
+    model.selectFile(entry.id)
+    model.start(.jpg)
+  }
+
   func prune() {
     // Another group can have a different entry (and different exclusions)
     // at the same path. Never transfer a result or pending read by URL alone.
@@ -408,18 +427,24 @@ final class IslandCapture: ObservableObject {
   }
 }
 
+struct CapturePinActions: View {
+  @ObservedObject var model: Model
+  var body: some View {
+    Button(StatusAction.pin.label.0) { model.capture.start(model, pin: true) }
+    Button(StatusAction.paste.label.0) { model.capture.pinClipboard(model) }
+  }
+}
+
 struct CaptureButton: View {
   @ObservedObject var model: Model
   @ObservedObject var capture: IslandCapture
   var body: some View {
     Button { capture.start(model) } label: {
       IslandToolGlyph(symbol: "camera.viewfinder")
-    }.buttonStyle(.plain).accessibilityLabel("截图上岛")
-      .contextMenu {
-        Button("截屏贴图") { capture.start(model, pin: true) }
-        Button("贴出剪贴板内容") { capture.pinClipboard(model) }
-      }
-      .help("截图上岛 "+(model.captureKey ? model.profile.shortcuts.capture.title : "")+" · 拖动框选或点击窗口，回车复制，⌘↩ 上岛，Esc 取消 · 右键贴图")
+    }.buttonStyle(.plain).accessibilityLabel(StatusAction.capture.label.0)
+      .contextMenu { CapturePinActions(model: model) }
+      .help("截图" + (model.captureKey && !model.captureKeyFailed ? " " + model.profile.shortcuts.capture.title : "")
+        + " · 回车复制，⌘↩ 放入暂存，右键贴图")
       .disabled(capture.selecting || model.busy || model.outcome != nil || model.archiveScreen != nil)
   }
 }
@@ -431,8 +456,7 @@ struct CaptureActions: View {
   @ObservedObject var model: Model
   @ObservedObject var capture: IslandCapture
   var body: some View {
-    if let url = capture.image, !model.editing,
-      model.entries.contains(where: { $0.url == url && $0.id == model.selectedID }) {
+    if let entry = capture.activeEntry(in: model) {
       HStack(spacing: 8) {
         Image(systemName: "text.viewfinder").foregroundStyle(ButtonTheme.current.color)
         Text(capture.recognitionStatus)
@@ -469,8 +493,10 @@ struct CaptureActions: View {
             .help("AI 翻译 · 识别的文字将发送给 AI 服务")
           }
         }
-        Button("压缩截图") { model.start(.jpg, inputs: [url]) }
-          .help("只压缩本次截图，保存为 JPG 副本")
+        if entry.kind == .image, !model.actions.contains(.jpg) {
+          Button("仅压缩 1 张截图") { capture.compressOnly(entry, in: model) }
+            .help("仅选中并压缩这 1 张截图，另存为 JPG 副本")
+        }
       }.buttonStyle(.bordered).controlSize(.small).font(.system(size: 12)).frame(height: 24)
     }
   }

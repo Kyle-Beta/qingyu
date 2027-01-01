@@ -29,6 +29,13 @@ struct CaptureEditorTests {
     let a = panel(left), b = panel(right), router = CaptureDisplayRouter()
     let panels = [a, b]
     defer { router.stop(); panels.forEach { $0.orderOut(nil) } }
+    var prepared = false
+    router.start(panels: { [a] in [a] }, canSwitch: { _ in true }, prepare: { panel, _ in
+      precondition(panel === a && !panel.isVisible, "Set the initial highlight before ordering the panel")
+      prepared = true
+    })
+    precondition(prepared && a.isVisible && a.animationBehavior == .none)
+    print("PASS · screenshot overlay prepares its first frame before presentation without transitions")
     let lp = CGPoint(x: left.midX, y: left.midY), rp = CGPoint(x: right.midX, y: right.midY)
     precondition(CaptureDisplayRouter.choose(panels, current: nil, at: lp, canSwitch: true, pressed: 0) === a)
     router.show(a, among: panels)
@@ -53,6 +60,11 @@ struct CaptureEditorTests {
     let input = NSTextField(frame: CGRect(x: 4, y: 4, width: 60, height: 24))
     canvas.addSubview(input)
     _ = b.makeFirstResponder(input)
+    let inputResponder = b.firstResponder
+    if b.isKeyWindow {
+      router.show(b, among: panels)
+      precondition(b.firstResponder === inputResponder, "An active overlay must keep its text input")
+    }
     b.sendEvent(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
       timestamp: 0, windowNumber: b.windowNumber, context: nil, characters: "\u{1b}",
       charactersIgnoringModifiers: "\u{1b}", isARepeat: false, keyCode: 53)!)
@@ -614,17 +626,17 @@ struct CaptureEditorTests {
     preview("CaptureToolbar")
     click(.tools)
     let readIcon = canvas.button(.ocr), translateIcon = canvas.button(.translate)
-    precondition(readIcon.width >= 32 && readIcon.width <= 40 && readIcon.height >= 32)
-    precondition(readIcon.size == translateIcon.size && readIcon.midY == translateIcon.midY)
+    precondition(readIcon.width >= 160 && readIcon.height >= 28)
+    precondition(readIcon.size == translateIcon.size && readIcon.midX == translateIcon.midX)
     let scrollIcon = canvas.button(.scroll)
-    precondition(scrollIcon.size == readIcon.size && scrollIcon.midY == readIcon.midY)
-    precondition(readIcon.maxX <= translateIcon.minX && translateIcon.maxX <= scrollIcon.minX)
+    precondition(scrollIcon.size == readIcon.size && scrollIcon.midX == readIcon.midX)
+    precondition(readIcon.minY >= translateIcon.maxY && translateIcon.minY >= scrollIcon.maxY)
     func tip(_ rect: CGRect) -> String {
       canvas.view(canvas, stringForToolTip: 0, point: CGPoint(x: rect.midX, y: rect.midY), userData: nil)
     }
     precondition(tip(readIcon).contains("⇧⌘O") && tip(translateIcon).contains("发送给 AI"))
     precondition(tip(scrollIcon).contains("截长屏 (L)") && tip(scrollIcon).contains("⌥"))
-    print("PASS · three equal screenshot icons preserve shortcuts and translation disclosure")
+    print("PASS · labeled screenshot menu preserves shortcuts and translation disclosure")
     preview("CaptureTools")
     let strip = readIcon.union(scrollIcon).union(canvas.button(.tools))
     preview("CaptureToolIcons", area: strip.insetBy(dx: -18, dy: -16).intersection(bounds))
@@ -635,6 +647,12 @@ struct CaptureEditorTests {
     click(.tools)
     mouse(130, 350)
     precondition(!canvas.toolsOpen && result == nil)
+    click(.tools)
+    key(125)
+    key(125)
+    key(36, "\r", .option)
+    precondition(!canvas.toolsOpen && result == nil && sent == nil && CaptureOCRView.current(in: canvas) == nil,
+                 "Option-Return is reserved for exact long capture, never AI")
     click(.tools)
     key(125)
     key(125)
@@ -671,7 +689,7 @@ struct CaptureEditorTests {
       RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.02))
     }
     precondition(scrollRegion != nil && !canvas.refineScroll && sent == nil)
-    print("PASS · horizontal icon navigation wraps without sending a translation")
+    print("PASS · More menu navigation wraps without sending a translation")
     let window = CGRect(x: 100, y: 120, width: 800, height: 320)
     let left = CGRect(x: 100, y: 120, width: 540, height: 320)
     let right = CGRect(x: 640, y: 140, width: 260, height: 280)
@@ -886,6 +904,9 @@ struct CaptureEditorTests {
         let originalCopy = button("复制", in: source.enclosingScrollView!.superview!)
         let translationCopy = button("复制", in: translated.enclosingScrollView!.superview!)
         let retranslate = button("重新翻译", in: ocr)
+        // Translation inserts the second editor asynchronously. Flush the
+        // pending AppKit layout pass before measuring either copy button.
+        ocr.layoutSubtreeIfNeeded()
         precondition(retranslate.image == nil && retranslate.frame.width >= retranslate.fittingSize.width)
         for icon in [originalCopy, translationCopy] {
           precondition(icon.imagePosition == .imageOnly && icon.image != nil && icon.toolTip != nil)
@@ -1138,7 +1159,9 @@ struct CaptureEditorTests {
       }
     }
     func click(_ action: CaptureCanvas.Action) {
+      if action != .tools && !canvas.toolsOpen && canvas.button(action).isEmpty { click(.tools) }
       let r = canvas.button(action), p = CGPoint(x: r.midX, y: r.midY)
+      precondition(!r.isEmpty && canvas.bounds.contains(r))
       drag(p, p)
     }
     click(.pen)
@@ -1376,15 +1399,30 @@ struct CaptureEditorTests {
           characters: text, charactersIgnoringModifiers: text, isARepeat: false, keyCode: code)!)
       }
       key(0, "a", .command)
-      let buttons = CaptureEditor.Action.allCases.map { canvas.button($0) }.filter { !$0.isEmpty }
-      precondition(buttons.count == 15 && buttons.allSatisfy { frame.contains($0) })
+      let primary: [CaptureEditor.Action] = [
+        .tools, .shape, .arrow, .mosaic, .text, .undo, .cancel, .shelf, .pin, .save, .copy,
+      ]
+      let actions = CaptureEditor.Action.allCases
+      precondition(actions.filter { !canvas.button($0).isEmpty }.count == primary.count)
+      precondition(primary.allSatisfy { canvas.button($0).width >= 25 })
+      func toggleMore() {
+        let more = canvas.button(.tools)
+        canvas.mouseDown(with: NSEvent.mouseEvent(with: .leftMouseDown,
+          location: CGPoint(x: more.midX, y: more.midY), modifierFlags: [], timestamp: 1,
+          windowNumber: panel.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!)
+      }
+      toggleMore()
+      let buttons = actions.map { canvas.button($0) }
+      precondition(buttons.allSatisfy { !$0.isEmpty && frame.contains($0) })
       for (i, button) in buttons.enumerated() {
         precondition(!buttons.dropFirst(i + 1).contains(where: { button.intersects($0) }))
       }
+      toggleMore()
+      precondition(!canvas.toolsOpen && result == nil)
       let shelf = canvas.button(.shelf)
       let center = CGPoint(x: shelf.midX, y: shelf.midY)
       let tip = canvas.view(canvas, stringForToolTip: 0, point: center, userData: nil)
-      precondition(tip.contains("上岛") && tip.contains("⌘↩"))
+      precondition(tip.contains("放入暂存") && tip.contains("⌘↩"))
       canvas.mouseDown(with: NSEvent.mouseEvent(with: .leftMouseDown, location: center, modifierFlags: [],
         timestamp: 1, windowNumber: panel.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!)
       guard case .finish(let image, .shelf) = result else { fatalError("Missing shelf button") }
@@ -1508,6 +1546,7 @@ struct CaptureEditorTests {
       }
     }
     func click(_ action: CaptureEditor.Action) {
+      if action != .tools && !canvas.toolsOpen && canvas.button(action).isEmpty { click(.tools) }
       let rect = canvas.button(action)
       precondition(!rect.isEmpty && canvas.bounds.contains(rect))
       mouse(.leftMouseDown, Int(rect.midX), Int(rect.midY))
@@ -1515,10 +1554,13 @@ struct CaptureEditorTests {
     }
     var result: CaptureEditor.Result?
     canvas.complete = { result = $0 }
+    precondition(canvas.helpRows.first?.1.contains("拖动框选") == true)
     mouse(.leftMouseDown, 910, 124)
     mouse(.leftMouseDragged, 100, 460)
     mouse(.leftMouseUp, 100, 460)
     precondition(result == nil)
+    precondition(canvas.helpRows.first?.1 == "复制选区")
+    precondition(canvas.helpRows.contains { $0.0 == ["⌘", "↩"] && $0.1.contains("暂存") })
     let preview = canvas.bitmapImageRepForCachingDisplay(in: bounds)!
     canvas.cacheDisplay(in: bounds, to: preview)
     if CommandLine.arguments.contains("--preview") {
@@ -1560,6 +1602,7 @@ struct CaptureEditorTests {
     mouse(.leftMouseDown, 30, 30)
     mouse(.leftMouseUp, 130, 90)
     precondition(result == nil, "Selecting a pin must leave the toolbar open")
+    precondition(canvas.helpRows.first?.1 == "置顶贴图")
     key(36, "\r")
     guard case .finish(let pinned, .pin) = result else { fatalError("Expected pin") }
     precondition(pinned.size == NSSize(width: 100, height: 60))
@@ -1578,7 +1621,19 @@ struct CaptureEditorTests {
         with: .mouseMoved, location: CGPoint(x: 200, y: 200), modifierFlags: [], timestamp: 1,
         windowNumber: panel.windowNumber, context: nil, eventNumber: 0, clickCount: 0, pressure: 0)!
     )
+    func insideLeftHandle() -> NSColor {
+      let image = canvas.bitmapImageRepForCachingDisplay(in: bounds)!
+      canvas.cacheDisplay(in: bounds, to: image)
+      // Two points inside the left edge, clear of both border strokes.
+      return image.colorAt(x: 102 * scale, y: (560 - 292) * scale)!.usingColorSpace(.sRGB)!
+    }
+    let candidate = insideLeftHandle()
+    precondition(min(candidate.redComponent, candidate.greenComponent, candidate.blueComponent) > 0.95)
+    precondition(canvas.button(.tools).isEmpty)
     key(49, " ")
+    let selected = insideLeftHandle()
+    precondition(min(selected.redComponent, selected.greenComponent, selected.blueComponent) < 0.9)
+    print("PASS · hovering shows an outline only, selecting a window enables resize handles")
     precondition(result == nil)
     click(.arrow)
     mouse(.leftMouseDown, 150, 200)
@@ -1773,6 +1828,20 @@ struct CaptureEditorTests {
           charactersIgnoringModifiers: "", isARepeat: false, keyCode: 59)!)
       RunLoop.main.run(until: Date().addingTimeInterval(0.2))
     }
+    let trigger = CaptureShortcut([.control, .option], pressed: [.control, .option], needsDismissal: false)
+    precondition(trigger.activeModifiers([.control, .option, .shift]) == .shift)
+    canvas.shortcut = trigger
+    // Releasing Option first must not shrink the window to an inner control.
+    inspect(.control)
+    mouse(.leftMouseDown, 120, 90)
+    mouse(.leftMouseUp, 120, 90)
+    key(36, "\r")
+    guard case .finish(let initialWindow, .copy) = result else { fatalError("Missing initial window") }
+    precondition(initialWindow.size == NSSize(width: 320, height: 180))
+    canvas.clearSelection()
+    result = nil
+    inspect([])
+    precondition(trigger.activeModifiers(.option) == .option)
     inspect(.control, x: 85)
     inspect(.control)
     mouse(.leftMouseDown, 120, 90)
@@ -1780,6 +1849,8 @@ struct CaptureEditorTests {
     key(36, "\r")
     guard case .finish(let controlImage, .copy) = result else { fatalError("control") }
     precondition(controlImage.size == NSSize(width: 80, height: 22))
+    print("PASS · shortcut release keeps window selection stable and a fresh Control press selects a control")
+    canvas.shortcut = nil
     canvas.clearSelection()
     inspect([])
     mouse(.leftMouseDown, 120, 90)
@@ -1804,7 +1875,7 @@ struct CaptureEditorTests {
     precondition(sample(output(), 275, 275).redComponent > 0.7)
     if CommandLine.arguments.contains("--preview") {
       let actions: [CaptureEditor.Action] = [.shape, .arrow, .pen, .marker, .mosaic, .text, .eraser]
-      let row = CGRect(x: canvas.button(.tools).minX - 4, y: 40, width: 580, height: 82)
+      let row = CGRect(x: canvas.bounds.maxX - 580, y: 40, width: 580, height: 82)
       let strip = NSImage(size: NSSize(width: row.width, height: CGFloat(actions.count) * row.height))
       strip.lockFocus()
       for (i, action) in actions.enumerated() {
@@ -1823,9 +1894,9 @@ struct CaptureEditorTests {
     select()
     click(.shape)
     func option(_ offset: Int) {
-      let x = Int(canvas.button(.shape).minX) + offset
-      mouse(.leftMouseDown, x, 63)
-      mouse(.leftMouseUp, x, 63)
+      let x = Int(canvas.palette.minX) + offset, y = Int(canvas.palette.midY)
+      mouse(.leftMouseDown, x, y)
+      mouse(.leftMouseUp, x, y)
     }
     option(48)  // fill
     option(117)  // ellipse
@@ -2279,10 +2350,16 @@ struct CaptureEditorTests {
           windowNumber: testPin.windowNumber, context: nil, characters: "",
           charactersIgnoringModifiers: "", isARepeat: false, keyCode: key)!)
     }
+    PinnedPictures.releaseFilterCache()
+    precondition(!PinnedPictures.releaseFilterCache())
     let before = channels()
     filterKey(23)
     let grayChannels = channels()
     precondition(grayChannels.max()! - grayChannels.min()! < 0.01)
+    let grayImage = testPin.displayedImage
+    precondition(PinnedPictures.releaseFilterCache())
+    precondition(!PinnedPictures.releaseFilterCache())
+    precondition(testPin.displayedImage === grayImage && channels() == grayChannels)
     filterKey(22)
     let both = channels()
     precondition(abs(grayChannels[0] + both[0] - 1) < 0.03, "gray=\(grayChannels) inverted=\(both)")
@@ -2295,10 +2372,12 @@ struct CaptureEditorTests {
     precondition(
       zip(before, inverted).allSatisfy { abs($0 + $1 - 1) < 0.03 },
       "original=\(before) inverted=\(inverted)")
+    precondition(PinnedPictures.releaseFilterCache())
     precondition(testPin.copyImage(to: board))
     precondition(channels(NSImage(pasteboard: board)!)[0] < 0.25)
     filterKey(88)
     precondition(testPin.displayedImage === sample)
+    precondition(!PinnedPictures.releaseFilterCache())
     testPin.close()
     precondition(sets.renameGroup("Next", to: "Photos"))
     precondition(!sets.renameGroup("Photos", to: "Test"))

@@ -50,6 +50,7 @@ private func checkSamplingApplications() async {
       app.policy = .regular
       let active = await sampler.snapshot()
       precondition(active?.applications.map(\.id) == [getpid()] && active?.applications.first?.icon === app.image)
+      precondition(active?.applications.first?.name == "轻屿" && active?.applications.first?.searchName == "Islet")
       _ = await sampler.snapshot()
       precondition(app.iconReads == 1)
       app.exited = true
@@ -182,6 +183,8 @@ func checkMemorySampling() async throws {
   }
   precondition(valid == [1, 3, 4, 5, 6, 7, 8, 10, 11, 12])
   precondition(resolved == (1...12).map { pid_t($0) })
+  let expanded: [pid_t] = MemorySnapshot.top(ranks, limit: ranks.count) { pid, _ in pid }
+  precondition(expanded == (1...14).map { pid_t($0) })
   precondition(MemorySnapshot.top([-1: 1, 0: 2, 1: 0]).isEmpty)
   precondition(MemorySnapshot.displayName(" \tApp\n测试\u{202e} 名称\u{2028} ") == "App 测试 名称")
   precondition(MemorySnapshot.displayName("\u{0}\u{2066}\n") == nil)

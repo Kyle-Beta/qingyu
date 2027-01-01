@@ -15,7 +15,8 @@ final class PinnedPictures: NSObject {
   private(set) var activeGroup = "Default"
   private let defaults: UserDefaults?
   private let sessionDirectory: URL?
-  private var resumePins: Bool { defaults?.bool(forKey: "disablePictureResume") != true }
+  static let disableResumeKey = "disablePictureResume"
+  private var resumePins: Bool { defaults?.bool(forKey: Self.disableResumeKey) != true }
   fileprivate struct Snapshot: Codable {
     let file: UUID
     let size: CGSize
@@ -32,9 +33,12 @@ final class PinnedPictures: NSObject {
     let items: [Snapshot]
   }
   @objc private func toggleResume(_ sender: NSMenuItem) {
-    defaults?.set(resumePins, forKey: "disablePictureResume")
+    setResumePins(!resumePins)
     sender.state = resumePins ? .on : .off
-    if !resumePins { clearSession() }
+  }
+  func setResumePins(_ enabled: Bool) {
+    defaults?.set(!enabled, forKey: Self.disableResumeKey)
+    if !enabled { clearSession() }
   }
   private func clearSession() {
     if let sessionDirectory { try? FileManager.default.removeItem(at: sessionDirectory) }
@@ -587,13 +591,29 @@ final class PinnedPictures: NSObject {
     hidden = false
   }
 
+  // Filter results are already rendered into each pin's own CGImage. The
+  // shared renderer can be discarded without re-rendering any active pins.
+  @discardableResult
+  static func releaseFilterCache() -> Bool {
+    guard let context = PictureView.cachedContext else { return false }
+    context.clearCaches()
+    PictureView.cachedContext = nil
+    return true
+  }
+
   private final class PictureView: NSImageView {
     override var acceptsFirstResponder: Bool { true }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     var smooth = true
     // Invert encoded sRGB values even when the source uses a different display profile.
     private static let rgb = CGColorSpace(name: CGColorSpace.sRGB)!
-    private static let context = CIContext(options: [.workingColorSpace: rgb])
+    static var cachedContext: CIContext?
+    private static var context: CIContext {
+      if let cachedContext { return cachedContext }
+      let context = CIContext(options: [.workingColorSpace: rgb, .cacheIntermediates: false])
+      cachedContext = context
+      return context
+    }
     private(set) var monochrome = false
     private(set) var inverted = false
     private var filtered: NSImage?

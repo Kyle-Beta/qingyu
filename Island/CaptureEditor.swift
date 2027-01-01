@@ -124,8 +124,8 @@ final class CaptureEditor: NSObject {
       [
         "形状（矩形 / 椭圆）", "箭头 / 直线 (Tab) · 单击绘制折线", "画笔", "荧光笔", "马赛克", "文字", "橡皮擦",
         "撤销", "重做", "取消 (Esc)", "置顶贴图 (⌘T)", "另存为 (⌘S) · 快速保存 (⇧⌘S)", "复制 (⌘C)",
-        "截图工具 · 识别文字、翻译、截长屏", "识别文字 (⇧⌘O) · 仅在本机识别",
-        "AI 翻译 · 识别的文字将发送给 AI 服务", "截长屏 (L) · ⌥ 点击保留原框", "上岛并识别文字 (⌘↩)",
+        "更多截图工具 · 识别文字、翻译、画笔、荧光笔、橡皮擦、重做、截长屏", "识别文字 (⇧⌘O) · 仅在本机识别",
+        "AI 翻译 · 识别的文字将发送给 AI 服务", "截长屏 (L) · ⌥ 点击保留原框", "放入暂存并识别文字 (⌘↩)",
       ][rawValue]
     }
     var symbol: String {
@@ -133,7 +133,7 @@ final class CaptureEditor: NSObject {
         "square.on.circle", "arrow.up.right", "pencil", "highlighter", "square.grid.3x3.fill",
         "textformat", "eraser.fill", "arrowshape.turn.up.left.fill",
         "arrowshape.turn.up.right.fill",
-        "xmark", "pin.fill", "square.and.arrow.down", "doc.on.doc", "text.viewfinder",
+        "xmark", "pin.fill", "square.and.arrow.down", "doc.on.doc", "ellipsis",
         "text.viewfinder", "character.bubble",
         "rectangle.expand.vertical", "tray.and.arrow.down",
       ][rawValue]
@@ -388,7 +388,7 @@ final class CaptureEditor: NSObject {
   private var pending: CheckedContinuation<Result, Never>?
 
   private var scrolling: ScrollSession?
-  func select(pin: Bool) async throws -> Result {
+  func select(pin: Bool, shortcut: CaptureShortcut? = nil) async throws -> Result {
     let previousApp = NSWorkspace.shared.frontmostApplication
     let content = try await SCShareableContent.excludingDesktopWindows(
       false, onScreenWindowsOnly: true)
@@ -441,6 +441,7 @@ final class CaptureEditor: NSObject {
       panel.isOpaque = true
       panel.backgroundColor = .black
       let canvas = CaptureCanvas(frame: CGRect(origin: .zero, size: screen.frame.size))
+      canvas.shortcut = shortcut
       canvas.blockedAreas = blocks
       if screen.frame.contains(cursorPosition) {
         canvas.cursorSnapshot = (
@@ -521,8 +522,8 @@ final class CaptureEditor: NSObject {
           self?.scrolling = nil
           guard let self, let canvas, let panel = canvas.window as? EditorPanel,
                 self.pending != nil else { return }
-          self.displayRouter.show(panel, among: self.panels)
           if let image { canvas.installLong(image, inspect: true) }
+          self.displayRouter.show(panel, among: self.panels)
         }
         session.startLive(screen: screen, display: display, rect: rect)
       }
@@ -554,8 +555,8 @@ final class CaptureEditor: NSObject {
         guard let self, self.pending != nil, self.scrolling == nil,
               let canvas = panel.contentView as? CaptureCanvas else { return false }
         return canvas.canSwitchDisplays
-      }, onShow: { panel in
-        (panel.contentView as? CaptureCanvas)?.trackCurrentPosition()
+      }, prepare: { panel, point in
+        (panel.contentView as? CaptureCanvas)?.trackCurrentPosition(at: point)
       })
     }
   }
@@ -587,6 +588,7 @@ final class EditorPanel: NSPanel {
 
 final class CaptureCanvas: NSView, NSTextViewDelegate {
   typealias Action = CaptureEditor.Action
+  var shortcut: CaptureShortcut?
   var recent: [NSImage] = []
   private var replayIndex = -1
   private var replayImage: NSImage? { replayIndex >= 0 ? recent[replayIndex] : nil }
@@ -1215,12 +1217,12 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
     }
     needsDisplay = true
   }
-  private var buttons: [Action] {
-    editingPin
-      ? [.tools, .shape, .arrow, .pen, .marker, .mosaic, .text, .eraser, .undo, .redo, .save, .copy, .pin]
-      : [.tools, .shape, .arrow, .pen, .marker, .mosaic, .text, .eraser, .undo, .redo, .cancel, .shelf, .pin, .save, .copy]
-  }
-  private let tools: [Action] = [.ocr, .translate, .scroll]
+  private static let commonButtons: [Action] = [.tools, .shape, .arrow, .mosaic, .text, .undo]
+  private static let captureButtons = commonButtons + [.cancel, .shelf, .pin, .save, .copy]
+  private static let pinButtons = commonButtons + [.save, .copy, .pin]
+  private var buttons: [Action] { editingPin ? Self.pinButtons : Self.captureButtons }
+  // Preserve keyboard entry: Down opens OCR first, Up goes straight to long capture.
+  private let tools: [Action] = [.ocr, .translate, .pen, .marker, .eraser, .redo, .scroll]
   private(set) var toolsOpen = false {
     didSet {
       hover = nil
@@ -1247,7 +1249,7 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
   private var focusedTool: Action? {
     didSet { if oldValue != focusedTool { needsDisplay = true } }
   }
-  private let toolsWidth: CGFloat = 44
+  private let toolsWidth: CGFloat = 52
   private var vertex: CGPoint?
   var cursorSnapshot: (NSCursor, CGPoint)?
   private var includeCursor = false
@@ -1637,11 +1639,15 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
       x: max(0, min(bounds.width - width, region.maxX - width)), y: y, width: width, height: 32)
   }
   private var toolsFrame: CGRect {
-    let h: CGFloat = 44
-    let w = min(CGFloat(tools.count) * 36 + 10, bounds.width - 12)
-    let y = bar.minY >= h + 12 ? bar.minY - 6 - h : bar.maxY + 6
-    return CGRect(x: max(6, min(bounds.maxX - w - 6, bar.minX)),
-                  y: max(6, min(bounds.maxY - h - 6, y)), width: w, height: h)
+    let anchor = bar
+    let below = anchor.minY - 12, above = bounds.maxY - anchor.maxY - 12
+    let count = CGFloat(tools.count)
+    let rowHeight = min(30, max(1, floor((max(below, above) - 10) / count)))
+    let h = rowHeight * count + 10, w = min(202, bounds.width - 12)
+    // Prefer the side away from the selection, keeping the main toolbar clickable.
+    let down = below >= h && (anchor.minY < region.minY || above < h)
+    return CGRect(x: max(6, min(bounds.maxX - w - 6, anchor.minX)),
+                  y: down ? anchor.minY - h - 6 : anchor.maxY + 6, width: w, height: h)
   }
   func button(_ action: Action) -> CGRect {
     guard !bar.isEmpty else { return .zero }
@@ -1651,12 +1657,13 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
     if let i = tools.firstIndex(of: action) {
       guard toolsOpen else { return .zero }
       let frame = toolsFrame.insetBy(dx: 5, dy: 5)
-      let side = frame.width / CGFloat(tools.count)
-      let x = frame.minX + CGFloat(i) * side
-      return CGRect(x: x, y: frame.minY, width: side, height: frame.height)
+      let height = frame.height / CGFloat(tools.count)
+      return CGRect(x: frame.minX, y: frame.maxY - CGFloat(i + 1) * height,
+                    width: frame.width, height: height)
     }
     guard let i = buttons.firstIndex(of: action) else { return .zero }
-    let offset = CGFloat(i - 1) * buttonWidth + CGFloat((i >= 8 ? 5 : 0) + (i >= 10 ? 5 : 0))
+    let gap: CGFloat = i >= Self.commonButtons.count ? 10 : action == .undo ? 5 : 0
+    let offset = CGFloat(i - 1) * buttonWidth + gap
     return CGRect(
       x: bar.minX + toolsWidth + offset,
       y: bar.minY, width: buttonWidth,
@@ -1693,8 +1700,14 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
     mask.windingRule = .evenOdd
     NSColor.black.withAlphaComponent(0.55).setFill()
     if !editingPin && !longCapture { mask.fill() }
-    if !highlight.isEmpty { drawSelection(highlight) }
-    if !longCapture && pixels != nil && drag == nil
+    // A hover candidate cannot be resized or exported until it is selected.
+    if !highlight.isEmpty {
+      accent.setStroke()
+      let outline = NSBezierPath(rect: highlight.insetBy(dx: 0.5, dy: 0.5))
+      outline.lineWidth = 1
+      outline.stroke()
+    }
+    if !longCapture && pixels != nil && drag == nil && !toolsOpen
       && !region.intersects(helpFrame) && !bar.intersects(helpFrame)
     {
       drawHelp()
@@ -1790,6 +1803,7 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
   private func drawBar() {
     IslandGlass.drawSurface(bar.insetBy(dx: -2, dy: -1), shadowed: true)
     let primary: Action = editingPin || pinOnReturn ? .pin : .copy
+    let secondaryTool = tool.flatMap { tools.contains($0) ? $0 : nil }
     for a in buttons {
       let r = button(a)
       if a == .undo || a == (editingPin ? .save : .cancel) || a == .shape {
@@ -1797,7 +1811,7 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
         let x = a == .shape ? r.minX : r.minX - 2.5
         CGRect(x: x - 0.5, y: r.midY - 8, width: 1, height: 16).fill()
       }
-      let active = toolsOpen ? a == .tools : a == tool
+      let active = a == .tools ? toolsOpen || secondaryTool != nil : !toolsOpen && a == tool
       if active || (a == hover && enabled(a)) { highlightCell(r, active: active) }
       let color: NSColor = active ? ButtonTheme.current.selectedInk : !enabled(a) ? .disabledControlTextColor
         : a == primary ? ButtonTheme.current.nsColor : .labelColor
@@ -1810,8 +1824,16 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
         continue
       }
       if a == .tools {
-        drawSymbol(a.symbol, x: r.midX - 5, y: r.midY, color: color)
-        drawSymbol(toolsOpen ? "chevron.up" : "chevron.down", x: r.midX + 11, y: r.midY,
+        if let secondaryTool {
+          drawSymbol(secondaryTool.symbol, x: r.midX - 6, y: r.midY, color: color)
+        } else {
+          let title = NSAttributedString(string: "更多", attributes: [
+            .font: NSFont.systemFont(ofSize: 13, weight: .medium), .foregroundColor: color,
+          ])
+          title.draw(at: IslandGlass.pixelAligned(CGPoint(
+            x: r.midX - 6 - title.size().width / 2, y: r.midY - title.size().height / 2)))
+        }
+        drawSymbol(toolsOpen ? "chevron.up" : "chevron.down", x: r.midX + 14, y: r.midY,
                    color: color, size: 8)
       } else {
         drawSymbol(editingPin && a == .pin ? "checkmark" : a.symbol, x: r.midX, y: r.midY, color: color)
@@ -1836,9 +1858,29 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
     for action in tools {
       let r = button(action)
       let available = enabled(action)
+      if action == .pen || action == .scroll {
+        NSColor.separatorColor.setFill()
+        CGRect(x: r.minX + 8, y: r.maxY, width: r.width - 16, height: 1).fill()
+      }
       if available && (focusedTool ?? hover) == action { highlightCell(r, active: false) }
-      let ink: NSColor = available ? .labelColor : .disabledControlTextColor
-      drawSymbol(action.symbol, x: r.midX, y: r.midY, color: ink)
+      let ink: NSColor = !available ? .disabledControlTextColor : action == tool ? accent : .labelColor
+      drawSymbol(action.symbol, x: r.minX + 17, y: r.midY, color: ink, size: 13)
+      let (name, hint): (String, String) = switch action {
+      case .ocr: ("识别文字", "⇧⌘O")
+      case .translate: ("AI 翻译", available ? "发送文字给 AI" : "AI 未连接")
+      case .scroll: ("截长屏", "L")
+      case .redo: ("重做", "⇧⌘Z")
+      default: (action.title, action == tool ? "✓" : "")
+      }
+      let label = NSAttributedString(string: name, attributes: [
+        .font: NSFont.systemFont(ofSize: 13), .foregroundColor: ink,
+      ])
+      label.draw(at: IslandGlass.pixelAligned(CGPoint(x: r.minX + 34, y: r.midY - label.size().height / 2)))
+      let detail = NSAttributedString(string: hint, attributes: [
+        .font: NSFont.systemFont(ofSize: 12), .foregroundColor: available ? NSColor.secondaryLabelColor : ink,
+      ])
+      detail.draw(at: IslandGlass.pixelAligned(CGPoint(
+        x: r.maxX - detail.size().width - 10, y: r.midY - detail.size().height / 2)))
     }
   }
 
@@ -2469,7 +2511,7 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
         // Hover alone must never turn Return or ⌘Return into an AI request.
         let action = focusedTool
         toolsOpen = false
-        if modifiers.isEmpty || modifiers == .option {
+        if modifiers.isEmpty || (modifiers == .option && action == .scroll) {
           if let action { performAction(action, modifiers: modifiers) }
           return
         }
@@ -2489,7 +2531,7 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
     {
       guard !event.isARepeat else { return }
       if region.isEmpty {
-        trackCurrentPosition()
+        trackCurrentPosition(at: NSEvent.mouseLocation)
         begin?()
       }
       beginScroll(exact: false, atPointer: true)
@@ -2872,7 +2914,7 @@ final class CaptureCanvas: NSView, NSTextViewDelegate {
 }
 
 extension CaptureCanvas {
-  private var palette: CGRect {
+  var palette: CGRect {
     guard !toolsOpen, let tool, !bar.isEmpty else { return .zero }
     let width: CGFloat
     switch tool {
@@ -3299,9 +3341,12 @@ extension CaptureCanvas {
     guard !toolsOpen, CaptureOCRView.current(in: self) == nil else { return }
     if tool != nil && event.scrollingDeltaY != 0 { adjustWidth(event.scrollingDeltaY > 0) }
   }
-  func trackCurrentPosition() {
-    inspectControls = NSEvent.modifierFlags.contains(.control)
-    if let window { updatePointer(window.convertPoint(fromScreen: NSEvent.mouseLocation)) }
+  func trackCurrentPosition(at point: CGPoint) {
+    let flags = NSEvent.modifierFlags
+    let active = shortcut?.activeModifiers(flags) ?? flags
+    inspectControls = active.contains(.control)
+    magnify = active.contains(.option)
+    if let window { updatePointer(window.convertPoint(fromScreen: point)) }
   }
   private func updatePointer(_ point: CGPoint) {
     defer { pointer = point }
@@ -3331,12 +3376,13 @@ extension CaptureCanvas {
     hoveredWindow = rect
   }
   override func flagsChanged(with event: NSEvent) {
+    let flags = shortcut?.activeModifiers(event.modifierFlags) ?? event.modifierFlags
     if region.isEmpty && drag == nil {
-      inspectControls = event.modifierFlags.contains(.control)
+      inspectControls = flags.contains(.control)
       if !inspectControls { control = .zero }
       updatePointer(convert(event.locationInWindow, from: nil))
     }
-    magnify = event.modifierFlags.contains(.option)
+    magnify = flags.contains(.option)
     if [56, 60].contains(event.keyCode), event.modifierFlags.contains(.shift), showLoupe {
       hexColor.toggle()
     }
@@ -3692,21 +3738,39 @@ extension CaptureCanvas {
 
 extension CaptureCanvas {
   private var helpFrame: CGRect { CGRect(x: 12, y: 12, width: 300, height: 211) }
-  private func drawHelp() {
-    let rows = [
-      (["W", "A", "S", "D"], "将鼠标指针移动 1 像素"), (["←", "↑", "↓", "→"], "将截屏区域移动 1 像素"),
-      (["L"], "识别鼠标所在区域并长截图"),
+  var helpRows: [([String], String)] {
+    if region.isEmpty {
+      return [
+        ([], "拖动框选，或单击选取窗口"),
+        (["⌘", "A"], "选取整个屏幕"), (["L"], "截取滚动内容"),
+        ([",", "."], "回看最近的截图"), (["W", "A", "S", "D"], "移动指针 1 像素"),
+        (["`", "/", "!"], "显示或隐藏截图中的指针"), (["⎋"], "退出截图"),
+      ]
+    }
+    return [
+      (["↩"], pinOnReturn ? "置顶贴图" : "复制选区"),
+      (["⌘", "↩"], "放入暂存并识别文字"),
+      (["⌘", "S"], "另存为"),
+      pinOnReturn ? (["⌘", "C"], "复制选区") : (["⌘", "T"], "置顶贴图"),
       (["⇧", "⌘", "O"], "在本机识别选区文字"),
-      (["⌘", "A"], "设置截屏区域为当前屏幕"), ([",", "."], "回溯截屏历史"), (["`", "/", "!"], "显示/隐藏捕获的鼠标指针"),
+      (["←", "↑", "↓", "→"], "移动选区 1 像素"), (["⎋"], "退出截图"),
     ]
+  }
+  private func drawHelp() {
     let rect = helpFrame
     guard !rect.contains(pointer), bounds.contains(rect) else { return }
     IslandGlass.drawSurface(rect)
     let attributes: [NSAttributedString.Key: Any] = [
       .font: NSFont.systemFont(ofSize: 13), .foregroundColor: NSColor.labelColor,
     ]
-    for (index, row) in rows.enumerated() {
+    for (index, row) in helpRows.enumerated() {
       let y = rect.maxY - 29 - CGFloat(index) * 28
+      if row.0.isEmpty {
+        (row.1 as NSString).draw(at: IslandGlass.pixelAligned(CGPoint(x: rect.minX + 16, y: y)),
+          withAttributes: [.font: NSFont.systemFont(ofSize: 13, weight: .semibold),
+                           .foregroundColor: NSColor.labelColor])
+        continue
+      }
       for (offset, key) in row.0.reversed().enumerated() {
         let keyRect = CGRect(x: rect.minX + 79 - CGFloat(offset) * 21, y: y, width: 18, height: 17)
         if key != "/" {

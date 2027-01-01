@@ -6,7 +6,7 @@ enum SettingsRegressionTests {
     let primary = SettingsPane.sidebarItems(matching: "")
     precondition(primary.map(\.title) == [
       "通用", "外观与布局", "菜单与工具栏", "快捷键", "统一搜索",
-      "剪贴板", "拖拽与文件", "场景与提醒", "隐私与存储", "关于与诊断",
+      "剪贴板", "截图与贴图", "拖拽与文件", "场景与提醒", "隐私与存储", "关于与诊断",
     ])
     precondition(SettingsPane.sidebarItems(matching: " \n ") == primary)
     let tabs = SettingsPane.groups.flatMap { $0 }
@@ -39,6 +39,7 @@ enum SettingsRegressionTests {
       (" API Key ", SettingsPane.aiService), ("工具栏", .toolbar), ("网页提醒", .web),
       ("导出配置", .configuration), ("分屏", .split), ("内存清理", .data),
       ("磁盘清理", .disk), ("终端更新", .about), ("文件整理", .organizer),
+      ("截图", .capture), ("贴图", .capture), ("系统截图", .capture), ("OCR", .capture),
     ] {
       precondition(SettingsPane.sidebarItems(matching: query).first == pane, query)
       state.query = query
@@ -48,7 +49,7 @@ enum SettingsRegressionTests {
     precondition(SettingsPane.disk.parent == .data && SettingsPane.disk.root == .permissions)
     precondition(SettingsPane.configuration.parent == .data && SettingsPane.web.parent == .modes)
     precondition(SettingsPane.aiService.parent == .commands && SettingsPane.guide.root == .about)
-    print("PASS · ten settings rows, every secondary destination, search, old links and stable command IDs")
+    print("PASS · screenshot settings, every secondary destination, search, old links and stable command IDs")
 
     try checkToolbar()
     checkMenus(desktop)
