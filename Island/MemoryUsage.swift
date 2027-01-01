@@ -65,12 +65,29 @@ struct MemorySnapshot {
     let name: String
     let bytes: UInt64
     let icon: NSImage?
+    let quitTarget: MemoryAppControl.Target?
+    let mainBytes: UInt64
+    let childCount: Int
+    let searchName: String
+
+    init(id: pid_t, name: String, bytes: UInt64, icon: NSImage?, quitTarget: MemoryAppControl.Target?,
+         mainBytes: UInt64? = nil, childCount: Int = 0, searchName: String? = nil) {
+      self.id = id
+      self.name = name
+      self.bytes = bytes
+      self.icon = icon
+      self.quitTarget = quitTarget
+      self.mainBytes = mainBytes ?? bytes
+      self.childCount = childCount
+      self.searchName = MemorySnapshot.displayName(searchName) ?? name
+    }
   }
 
   let system: SystemMemory?
   let own: UInt64?
   let applications: [Application]
   let skipped: Int
+  let hasMore: Bool
 
   static func top(_ values: [pid_t: UInt64]) -> [pid_t] {
     top(values) { pid, _ in pid }
@@ -78,13 +95,14 @@ struct MemorySnapshot {
 
   // Resolve only enough candidates to fill the visible list. An app can exit
   // between reading its footprint and resolving its name or icon.
-  static func top<Row>(_ values: [pid_t: UInt64], resolving: (pid_t, UInt64) -> Row?) -> [Row] {
+  static func top<Row>(_ values: [pid_t: UInt64], limit: Int = 10,
+                       resolving: (pid_t, UInt64) -> Row?) -> [Row] {
     let ranked = values.sorted {
       $0.value == $1.value ? $0.key < $1.key : $0.value > $1.value
     }
     var result = [Row]()
     for (pid, bytes) in ranked {
-      if result.count == 10 || Task.isCancelled { break }
+      if result.count >= limit || Task.isCancelled { break }
       if pid > 0, bytes > 0, let row = resolving(pid, bytes) { result.append(row) }
     }
     return result
@@ -99,12 +117,108 @@ struct MemorySnapshot {
   }
 }
 
+// Only follow direct parent links to helpers shipped inside the same bundle.
+// A name match alone would also charge terminals for arbitrary child jobs.
+enum MemoryChildren {
+  struct Identity: Equatable {
+    let parent: pid_t
+    let owner: uid_t
+    let seconds: UInt64
+    let micros: UInt64
+  }
+
+  struct Usage {
+    var bytes: UInt64 = 0
+    var count = 0
+    var executable: String?
+  }
+
+  private static func identity(of pid: pid_t) -> Identity? {
+    var info = proc_bsdinfo()
+    let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+    guard pid > 1, proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size,
+          info.pbi_pid == UInt32(pid), info.pbi_uid == info.pbi_ruid,
+          info.pbi_start_tvsec > 0, let parent = pid_t(exactly: info.pbi_ppid) else { return nil }
+    return Identity(parent: parent, owner: info.pbi_uid, seconds: info.pbi_start_tvsec,
+                    micros: info.pbi_start_tvusec)
+  }
+
+  private static func executable(of pid: pid_t) -> String? {
+    var buffer = [UInt8](repeating: 0, count: 4 * Int(MAXPATHLEN))
+    let length = buffer.withUnsafeMutableBytes { proc_pidpath(pid, $0.baseAddress, UInt32($0.count)) }
+    guard length > 0, length < buffer.count else { return nil }
+    return String(bytes: buffer.prefix(Int(length)), encoding: .utf8)
+  }
+
+  private static let limit = 512
+  private static func children(of pid: pid_t) -> [pid_t] {
+    var ids = [pid_t](repeating: 0, count: limit)
+    let bytes = ids.withUnsafeMutableBytes {
+      proc_listpids(UInt32(PROC_PPID_ONLY), UInt32(pid), $0.baseAddress, Int32($0.count))
+    }
+    guard bytes > 0 else { return [] }
+    return Array(ids.prefix(Int(bytes) / MemoryLayout<pid_t>.stride))
+  }
+
+  private static func isHelper(_ path: String, in contents: String) -> Bool {
+    guard path.hasPrefix(contents) else { return false }
+    let parts = path.dropFirst(contents.count).split(separator: "/", omittingEmptySubsequences: false)
+    guard parts.count >= 5, let location = parts.first,
+          ["Frameworks", "Helpers", "XPCServices"].contains(location),
+          parts.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." }),
+          parts.dropLast(4).allSatisfy({ !$0.lowercased().hasSuffix(".app") && !$0.lowercased().hasSuffix(".xpc") }),
+          parts[parts.count - 3] == "Contents", parts[parts.count - 2] == "MacOS" else { return false }
+    let bundle = parts[parts.count - 4].lowercased()
+    return bundle.hasSuffix(".xpc") || (bundle.hasSuffix(".app") && bundle.contains("helper"))
+  }
+
+  static func sample(pid: pid_t, bundle: String, independent: Set<pid_t>, user: uid_t = getuid(),
+                     children: (pid_t) -> [pid_t] = children(of:),
+                     identity: (pid_t) -> Identity? = identity(of:),
+                     executable: (pid_t) -> String? = executable(of:),
+                     footprint: (pid_t) -> UInt64? = SystemMemory.footprint(of:)) -> Usage {
+    let contents = bundle + "/Contents/"
+    let macOS = contents + "MacOS/"
+    guard !Task.isCancelled, user != 0, pid > 1,
+          let root = identity(pid), root.owner == user,
+          let main = executable(pid), main.hasPrefix(macOS) else { return Usage() }
+    let name = main.dropFirst(macOS.count)
+    guard !name.isEmpty, !name.contains("/") else { return Usage() }
+    var seen: Set<pid_t> = [pid]
+
+    func visit(_ parent: pid_t, depth: Int) -> Usage {
+      var result = Usage()
+      guard depth < 4, !Task.isCancelled, seen.count <= limit else { return result }
+      for child in children(parent) {
+        guard !Task.isCancelled, seen.count <= limit else { break }
+        guard child > 1, !independent.contains(child), seen.insert(child).inserted,
+              let before = identity(child), before.owner == user, before.parent == parent,
+              let path = executable(child), isHelper(path, in: contents),
+              let bytes = footprint(child), bytes > 0 else { continue }
+        let nested = visit(child, depth: depth + 1)
+        // Discard the entire branch on exit, PID reuse, exec or reparenting.
+        guard !Task.isCancelled, executable(child) == path, identity(child) == before,
+              bytes <= .max - result.bytes, nested.bytes <= .max - result.bytes - bytes else { continue }
+        result.bytes += bytes + nested.bytes
+        result.count += 1 + nested.count
+      }
+      return result
+    }
+
+    var result = visit(pid, depth: 0)
+    guard !Task.isCancelled, executable(pid) == main, identity(pid) == root else { return Usage() }
+    result.executable = String(name)
+    return result
+  }
+}
+
 // One reader per open detail view. Resolving bundle paths and app icons may
 // involve Launch Services, so refresh those separately from the byte counters.
 actor MemorySampler {
   private var observation: NSKeyValueObservation?
   private var needsReload = true
-  private var candidates = [NSRunningApplication]()
+  private var candidates = [(app: NSRunningApplication, bundle: String)]()
+  private var nestedApps = [NSRunningApplication]()
   private typealias Icon = (app: NSRunningApplication, image: NSImage)
   private var icons = [pid_t: Icon]()
 
@@ -115,7 +229,7 @@ actor MemorySampler {
     return !url.path.localizedCaseInsensitiveContains(".app/Contents/")
   }
 
-  func sample() -> MemorySnapshot? {
+  func sample(all: Bool = false) -> MemorySnapshot? {
     autoreleasepool {
       guard !Task.isCancelled else { return nil }
       if observation == nil {
@@ -125,7 +239,7 @@ actor MemorySampler {
       }
       guard !Task.isCancelled else { return nil }
       if needsReload { reload(NSWorkspace.shared.runningApplications) }
-      return snapshot()
+      return snapshot(all: all)
     }
   }
 
@@ -134,10 +248,13 @@ actor MemorySampler {
   // Cache bundle checks and re-read eligibility on each visible sample.
   func reload(_ applications: [NSRunningApplication]) {
     candidates.removeAll(keepingCapacity: true)
+    nestedApps.removeAll(keepingCapacity: true)
     icons.removeAll()
     for app in applications {
       guard !Task.isCancelled else { return }
-      if Self.mainBundle(app.bundleURL) { candidates.append(app) }
+      guard let url = app.bundleURL else { continue }
+      if Self.mainBundle(url) { candidates.append((app, url.path)) }
+      else if url.isFileURL { nestedApps.append(app) }
     }
     needsReload = false
   }
@@ -153,25 +270,42 @@ actor MemorySampler {
     return true
   }
 
-  func snapshot() -> MemorySnapshot? {
+  func snapshot(all: Bool = false) -> MemorySnapshot? {
     var targets = [pid_t: NSRunningApplication]()
     var sizes = [pid_t: UInt64]()
     var skipped = 0
-    for app in candidates {
+    var extras = [pid_t: MemoryChildren.Usage]()
+    var independent = Set<pid_t>()
+    for app in nestedApps {
+      guard !Task.isCancelled else { return nil }
+      if !app.isTerminated, app.activationPolicy == .regular { independent.insert(app.processIdentifier) }
+    }
+    // A separate application with its own row must never also count as a helper.
+    for (app, _) in candidates {
+      guard !Task.isCancelled else { return nil }
+      if !app.isTerminated { independent.insert(app.processIdentifier) }
+    }
+    for (app, bundle) in candidates {
       guard !Task.isCancelled else { return nil }
       guard !app.isTerminated else { needsReload = true; continue }
       guard app.activationPolicy != .prohibited else { continue }
       let pid = app.processIdentifier
       guard pid > 0 else { continue }
       if let bytes = SystemMemory.footprint(of: pid) {
-        sizes[pid] = bytes
+        var usage = MemoryChildren.Usage()
+        if pid != getpid() {
+          usage = MemoryChildren.sample(pid: pid, bundle: bundle, independent: independent)
+          if usage.bytes > .max - bytes { usage = MemoryChildren.Usage() }
+        }
+        extras[pid] = usage
+        sizes[pid] = bytes + usage.bytes
         targets[pid] = app
       } else if !app.isTerminated && app.processIdentifier == pid {
         skipped += 1
       } else { needsReload = true }
     }
     var nextIcons = [pid_t: Icon]()
-    let rows: [MemorySnapshot.Application] = MemorySnapshot.top(sizes) { pid, bytes in
+    let rows: [MemorySnapshot.Application] = MemorySnapshot.top(sizes, limit: all ? sizes.count : 10) { pid, bytes in
       guard let app = targets[pid], current(app, pid: pid) else { return nil }
       let name = MemorySnapshot.displayName(app.localizedName)
       guard current(app, pid: pid) else { return nil }
@@ -187,11 +321,19 @@ actor MemorySampler {
         guard current(app, pid: pid) else { return nil }
       }
       if let icon { nextIcons[pid] = (app, icon) }
-      return .init(id: pid, name: name, bytes: bytes, icon: icon)
+      let target = MemoryAppControl.target(app, name: name)
+      guard current(app, pid: pid) else { return nil }
+      let usage = extras[pid] ?? MemoryChildren.Usage()
+      // Launch Services can report the English bundle name for our Chinese UI.
+      let own = pid == getpid()
+      return .init(id: pid, name: own ? "轻屿" : name, bytes: bytes, icon: icon, quitTarget: target,
+                   mainBytes: bytes - usage.bytes, childCount: usage.count,
+                   searchName: own ? "Islet" : usage.executable)
     }
     guard !Task.isCancelled else { return nil }
     icons = nextIcons
     return MemorySnapshot(system: SystemMemory.sample(), own: sizes[getpid()] ?? SystemMemory.footprint(),
-                          applications: rows, skipped: skipped)
+                          applications: rows, skipped: skipped,
+                          hasMore: !all && rows.count == 10 && sizes.count > rows.count)
   }
 }

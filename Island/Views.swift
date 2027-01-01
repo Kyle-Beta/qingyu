@@ -203,8 +203,11 @@ struct IslandView: View {
       Button("录屏…") { model.screenRecorder.configure(model) }.disabled(!ScreenRecorder.canImport(model))
     }
     if !model.profile.toolVisible(.camera) {
-      Button("截图上岛") { model.capture.start(model) }
-        .disabled(model.busy || model.archiveScreen != nil || model.outcome != nil)
+      Group {
+        Button(StatusAction.capture.label.0) { model.capture.start(model) }
+        CapturePinActions(model: model)
+      }
+      .disabled(model.capture.selecting || model.busy || model.archiveScreen != nil || model.outcome != nil)
     }
     if !model.profile.toolVisible(.clipboard) { Button("剪贴板历史") { model.openHistory() } }
     if !model.profile.toolVisible(.share) { Button("隔空投送") { model.airDrop() }.disabled(cannotShare) }
@@ -365,8 +368,9 @@ struct IslandView: View {
   private var shelfToolbar: some View {
     let files = !model.editing && !model.entries.isEmpty
     let selected = files && !model.selectionIDs.isEmpty
+    let compact = model.profile.size == .compact
     let clear = model.editing ? "清空草稿" : selected ? "移出所选 \(model.selectionIDs.count) 项" : "移出全部文件"
-    return HStack(spacing: 3) {
+    return HStack(spacing: compact ? 1 : 3) {
       SlidingPicker(title: "暂存内容", first: selected ? "已选 \(model.selectionIDs.count)" : "文件 \(model.entries.count)",
                     second: model.draft.isEmpty ? "文字" : "文字 •",
                     isSecond: model.editing, duration: model.profile.pageDuration,
@@ -399,15 +403,43 @@ struct IslandView: View {
         .help(clear + "，10 秒内可撤销")
       if files {
         Divider().frame(height: 16).padding(.horizontal, 2)
-        Label("拖出全部", systemImage: "arrow.up.right")
-          .font(.system(size: 12, weight: .medium)).fixedSize()
-          .foregroundStyle(ButtonTheme.current.color)
-          .padding(.horizontal, 8).frame(height: 26)
-          .background(ButtonTheme.current.color.opacity(0.10), in: RoundedRectangle(cornerRadius: 7))
-          .overlay(DragSource(urls: model.files, onClick: { model.copyShelf(all: true) }, onSuccess: model.finishDrag))
-          .help("拖出全部文件，或点按复制全部")
+        transferButton
       }
     }.frame(height: 28)
+  }
+
+  private var transferButton: some View {
+    let scope = model.activeFileScope
+    let batch = model.transferURLs
+    let all = model.shelfURLs
+    let copy = {
+      guard model.canFindFile, model.transferURLs == batch else { return }
+      model.copyShelf()
+    }
+    return ViewThatFits(in: .horizontal) {
+      Label("拖出" + scope, systemImage: "arrow.up.right").fixedSize()
+      Text("拖出" + scope).lineLimit(1).minimumScaleFactor(0.8)
+    }
+    .font(.system(size: 12, weight: .medium)).monospacedDigit()
+    .foregroundStyle(ButtonTheme.current.color)
+    .padding(.horizontal, 8).frame(height: 26)
+    .background(ButtonTheme.current.color.opacity(0.10), in: RoundedRectangle(cornerRadius: 7))
+    .overlay(DragSource(urls: batch, onClick: copy, onSuccess: model.finishDrag))
+    .help("拖出\(scope)，或点按复制")
+    .accessibilityElement(children: .ignore)
+    .accessibilityLabel("复制" + scope)
+    .accessibilityAddTraits(.isButton)
+    .accessibilityAction { copy() }
+    .contextMenu {
+      Button("复制" + scope, action: copy)
+      if batch.count < all.count {
+        Button("复制全部 \(all.count) 项") {
+          guard model.canFindFile, model.shelfURLs == all else { return }
+          model.copyShelf(all: true)
+        }
+        Button("全选     ⌘A") { model.selectAllFiles() }
+      }
+    }
   }
 
   var workspace: some View {
@@ -480,11 +512,12 @@ struct IslandView: View {
   ) -> some View {
     let disabled = !recommendation.allows(action)
     let tooLong = disabled && action == .qr && model.draft.utf8.count > Action.qrByteLimit
+    let title = action == .jpg ? "压缩 JPG · \(model.activeURLs.count) 张" : action.info.0
     let button = Button {
       if CommandPalette.smart { recommendation.record(action) }
       if action == .translate { model.translating = true } else { model.selectAction(action) }
     } label: {
-      Label(action.info.0, systemImage: action.info.1)
+      Label(title, systemImage: action.info.1)
         .frame(maxWidth: .infinity, minHeight: 22)
         .lineLimit(1).minimumScaleFactor(0.86)
     }
@@ -565,7 +598,7 @@ struct IslandView: View {
   }
   func completed(_ result: Outcome) -> some View {
     VStack(spacing: 12) {
-      Spacer()
+      Spacer(minLength: 0)
       Image(systemName: "checkmark.circle.fill").font(.system(size: 32)).foregroundStyle(.green)
       Text("已保存").font(.headline)
       Text(result.summary).foregroundStyle(soft).lineLimit(2).help(result.summary)
@@ -583,22 +616,31 @@ struct IslandView: View {
         .overlay(
           DragSource(
             urls: result.files, onClick: { model.togglePreview(0) }, onSuccess: model.finishDrag))
-      Spacer()
-      HStack {
-        Button("在访达中显示") {
-          NSWorkspace.shared.activateFileViewerSelecting(result.files)
-          if !model.pinned { model.hide() }
-        }.buttonStyle(.borderedProminent)
-        Button("复制文件") { model.copyShelf() }.buttonStyle(.bordered)
-        Button("返回") { model.outcome = nil }.buttonStyle(.bordered)
-        Button(model.editing ? "清空草稿" : model.selectionIDs.isEmpty ? "移出文件" : "移出所选") { model.clearPage() }.buttonStyle(.bordered)
+      Spacer(minLength: 0)
+      VStack(spacing: 8) {
+        HStack {
+          Button("在访达中显示") {
+            NSWorkspace.shared.activateFileViewerSelecting(result.files)
+            if !model.pinned { model.hide() }
+          }.buttonStyle(.borderedProminent)
+          Button("复制文件") { model.copyShelf() }.buttonStyle(.bordered)
+          Button("返回暂存") { model.outcome = nil }.buttonStyle(.bordered)
+        }
+        Button { model.clearPage() } label: {
+          Label(model.editing ? "清空文字草稿" : "从暂存移出\(model.activeFileScope)原文件",
+                systemImage: "minus.circle")
+        }.buttonStyle(.borderless).font(.callout).foregroundStyle(soft)
+          .help("保留磁盘原件和已保存的结果，10 秒内可撤销")
           .disabled(!model.canClearPage)
       }
     }
   }
   var footer: some View {
     HStack(spacing: 5) {
-      if !model.error.isEmpty {
+      if model.showingMemory && (!model.memoryBrowser.selected.isEmpty || model.memoryExits.running
+        || (model.memoryExits.showingResult && model.clearNotice.isEmpty)) {
+        MemoryFooter(model: model)
+      } else if !model.error.isEmpty {
         Image(systemName: "exclamationmark.circle").foregroundStyle(.orange)
         Text(model.error).foregroundStyle(ink).lineLimit(1).help(model.error)
         Spacer()
@@ -618,22 +660,8 @@ struct IslandView: View {
         .help(model.editing ? "撤销最近一次移出或清空" : "撤销最近一次移出或清空  ⌘Z")
         Button("完成") { model.finishClear() }.buttonStyle(.plain)
           .padding(.leading, 4).help("结束当前分组的所有撤销期限")
-      } else if model.showingMemory && model.memoryCleanup.running {
-        ProgressView().controlSize(.mini)
-        Text("正在清理轻屿内存…")
-        Spacer()
-      } else if model.showingMemory && model.memoryCleanup.showingResult, let report = model.memoryCleanup.last {
-        Image(systemName: "checkmark.circle").foregroundStyle(ButtonTheme.current.color)
-        Text("轻屿 " + report.comparison).monospacedDigit().lineLimit(1).minimumScaleFactor(0.85)
-        Spacer(minLength: 0)
-        Text(report.summary).foregroundStyle(soft).monospacedDigit().lineLimit(1)
-        Button { model.memoryCleanup.dismissResult() } label: {
-          Image(systemName: "xmark").frame(width: 18, height: 18)
-        }.buttonStyle(.plain).help("关闭清理结果").accessibilityLabel("关闭清理结果")
       } else if model.showingMemory {
-        Text("仅列出可读取的应用主进程，不含子进程")
-        Spacer()
-        Text("每 2 秒更新")
+        MemoryFooter(model: model)
       } else if model.showingLive {
         ActivityFooter(live: model.live)
       } else if model.fileSearch != nil {
@@ -650,6 +678,9 @@ struct IslandView: View {
         Spacer()
         if !model.shelfFeedback.isEmpty && !model.busy {
           Label(model.shelfFeedback, systemImage: "checkmark.circle.fill").foregroundStyle(ButtonTheme.current.color)
+        } else if let result = model.outcome, !result.files.isEmpty {
+          Text("空格预览  ·  ⌘C 复制 \(result.files.count) 项结果")
+            .monospacedDigit().fixedSize()
         } else if model.canFindFile && !model.selectionIDs.isEmpty {
           Text("⌘C 复制所选").fixedSize()
           Button("取消选择") { model.deselectFiles() }.isletLink()
@@ -667,8 +698,9 @@ struct IslandView: View {
               ? (model.automatic ? "左右摇一摇，或拖到屏幕顶部中央" : "拖着文件左右摇一摇") : "拖到屏幕顶部中央即可唤出")
             : model.actions.contains(.gif) && model.outcome == nil
               ? "720p MP4 · GIF 取前 6 秒"
-              : (!model.files.isEmpty && !model.editing && model.archiveScreen == nil && !model.busy
-                ? "⌘ / ⇧ 多选  ·  空格预览  ·  ⌘C 复制全部" : "保留原件"))
+              : (model.canFindFile
+                ? (model.files.count > 1 ? "⌘ / ⇧ 多选  ·  空格预览  ·  ⌘C 复制全部" : "空格预览  ·  ⌘C 复制文件")
+                : "保留原件"))
         }
       }
     }.font(.system(size: 12)).foregroundStyle(soft).frame(height: Layout.footer)

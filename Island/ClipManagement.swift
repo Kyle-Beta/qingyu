@@ -1,5 +1,15 @@
 import SwiftUI
 
+struct ClipUndoCountdown: View {
+  let deadline: Date
+  var body: some View {
+    TimelineView(.periodic(from: .now, by: 1)) { time in
+      let seconds = max(0, Int(ceil(deadline.timeIntervalSince(time.date))))
+      Text("\(seconds) 秒").monospacedDigit().foregroundStyle(.secondary)
+    }
+  }
+}
+
 extension ClipItem {
   var isColor: Bool {
     if case .color = suggestion { return true }
@@ -89,7 +99,12 @@ struct ClipManagement: View {
         pending = Set(matches.map(\.searchRevision))
         confirm = true
       }.disabled(matches.isEmpty)
-      if state.canUndoRemoval { Button("撤销最近一次删除") { state.undoRemoval() } }
+      if let deadline = state.undoDeadline {
+        HStack {
+          Button("撤销最近一次删除") { state.undoRemoval() }
+          ClipUndoCountdown(deadline: deadline)
+        }
+      }
     }
     .alert(limit == nil ? "清理匹配的记录？" : "缩小历史上限？", isPresented: $confirm) {
       Button("取消", role: .cancel) {}

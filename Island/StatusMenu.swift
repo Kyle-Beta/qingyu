@@ -3,7 +3,7 @@ import SwiftUI
 
 enum StatusAction: String, CaseIterable, Codable {
   case commands, clipboard, files, capture, pin, recording, paste, groups, visibility, restore,
-    closeAll, split, cleanMemory
+    closeAll, split, memoryOverview, cleanMemory
 
   static let standard: Set<Self> = [.commands, .clipboard]
   static let pictureActions: [Self] = [.groups, .visibility, .restore, .closeAll]
@@ -11,11 +11,12 @@ enum StatusAction: String, CaseIterable, Codable {
   var label: (String, String) {
     switch self {
     case .commands: ("统一搜索", "magnifyingglass")
-    case .cleanMemory: ("清理轻屿内存", "memorychip")
+    case .memoryOverview: ("内存概览", "chart.bar")
+    case .cleanMemory: ("清理轻屿缓存", "memorychip")
     case .split: ("窗口分屏", "rectangle.split.2x1")
     case .clipboard: ("剪贴板历史", "doc.on.clipboard")
     case .files: ("选择文件…", "folder")
-    case .capture: ("截图上岛", "camera.viewfinder")
+    case .capture: ("截图", "camera.viewfinder")
     case .pin: ("截屏贴图", "pin")
     case .recording: ("录屏…", "record.circle")
     case .paste: ("贴出剪贴板内容", "photo.on.rectangle")
@@ -66,8 +67,10 @@ extension Desktop {
       item.target = self
       item.representedObject = action.rawValue
       item.isEnabled = action.enabled(phase)
+      if action == .memoryOverview { item.isEnabled = model.canOpenMemoryOverview }
+      if action == .cleanMemory && model.memoryExits.running { item.isEnabled = false }
       if action == .cleanMemory, model.memoryCleanup.running {
-        item.title = "正在清理轻屿内存…"
+        item.title = "正在清理轻屿缓存…"
         item.isEnabled = false
       }
       if action == .groups { item.submenu = model.capture.pictures.groupMenu() }
@@ -96,8 +99,9 @@ extension Desktop {
   func runStatusAction(_ action: StatusAction) {
     switch action {
     case .commands: openCommands()
+    case .memoryOverview: model.openMemoryOverview()
     case .cleanMemory:
-      guard !model.memoryCleanup.running else { return }
+      guard model.canCleanMemory else { return }
       // Don't reveal task titles, a draft or the active clipboard by opening
       // another panel just to confirm a cleanup.
       model.notice.dismiss(.memory)
@@ -106,7 +110,7 @@ extension Desktop {
           !self.model.capture.pictures.annotating, self.model.screenRecorder.phase == .idle else { return }
         if self.model.showingMemory, self.panel?.occlusionState.contains(.visible) == true,
           self.model.error.isEmpty && self.model.clearNotice.isEmpty { return }
-        self.model.notice.show(report.summary, for: .memory, duration: 2.5)
+        self.model.notice.show(report.notice, for: .memory, duration: 3)
       }
     case .split: split.show()
     case .clipboard: openClips()
@@ -137,7 +141,7 @@ struct StatusMenuSettings: View {
     Section {
       Text("选择要在菜单栏图标的右键菜单中显示的操作。")
         .foregroundStyle(.secondary)
-      rows([.commands, .split, .clipboard, .files, .cleanMemory])
+      rows([.commands, .split, .clipboard, .files, .memoryOverview, .cleanMemory])
     } header: {
       Text("常用操作")
     }

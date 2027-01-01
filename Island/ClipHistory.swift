@@ -1128,7 +1128,11 @@ struct ClipItem: Identifiable {
   fileprivate var thumbnailIsFullSize = false
   fileprivate(set) var isImagePreview = false
   fileprivate(set) var isPreviewPending = false
-  var canPreview: Bool { (isImagePreview && thumbnail != nil) || kind == .text || kind == .link }
+  var canPreview: Bool {
+    if isImagePreview { return thumbnail != nil }
+    if kind == .files { return !isPreviewPending && !filePreviewUnavailable }
+    return kind == .text || kind == .link
+  }
   fileprivate(set) var filePreviewUnavailable = false
   var needsThumbnail: Bool { isPreviewPending }
   var hasImageCard: Bool { isImagePreview || isPreviewPending || kind == .image }
@@ -1139,6 +1143,28 @@ struct ClipItem: Identifiable {
   let payload: ClipPayload
   let byteCount: Int
   var suggestion: ClipSuggestion? = nil
+
+  // A Finder image is still a file when pasted. Links and text share the
+  // same writer, even though the strip renders them as different card types.
+  static func canMerge(_ items: [Self]) -> Bool {
+    guard let first = items.first else { return false }
+    return items.dropFirst().allSatisfy { item in
+      switch (first.payload, item.payload) {
+      case (.text, .text), (.files, .files), (.image, .image): true
+      default: false
+      }
+    }
+  }
+
+  // Undo needs the original copy identity, never an extra cache of decoded images.
+  var undoSnapshot: Self {
+    guard isImagePreview, thumbnail != nil else { return self }
+    var item = self
+    item.thumbnail = nil
+    item.thumbnailIsFullSize = false
+    item.isPreviewPending = true
+    return item
+  }
 
   var isLongImagePreview: Bool {
     guard let size = thumbnail?.size, size.width > 0 else { return false }
@@ -1564,6 +1590,43 @@ actor ClipImages {
   }
 }
 
+// Cards own their icons. Sharing weakly lets the last card (including undo)
+// release its pixels without a separate invalidation path.
+@MainActor
+final class ClipSourceIcons {
+  private let icons = NSMapTable<NSString, NSImage>.strongToWeakObjects()
+
+  func restoredIcon(for id: String) -> NSImage? {
+    // Only look up an application by bundle ID. Never use saved text as a path.
+    guard !id.isEmpty, id.utf8.count < 256, !id.contains("/"), !id.contains("\0") else { return nil }
+    return icon(for: id) {
+      guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id),
+        url.isFileURL else { return nil }
+      return NSWorkspace.shared.icon(forFile: url.path)
+    }
+  }
+
+  func icon(for bundleID: String?, load: () -> NSImage?) -> NSImage? {
+    let key = bundleID.flatMap { $0.isEmpty ? nil : $0 as NSString }
+    if let key, let cached = icons.object(forKey: key) { return cached }
+    // Retain only a 64-point, 2x bitmap, independent of the application and its full icon.
+    var frame = CGRect(x: 0, y: 0, width: 96, height: 96)
+    guard let icon = load()?.cgImage(forProposedRect: &frame, context: nil, hints: nil),
+      let context = CGContext(
+        data: nil, width: 128, height: 128, bitsPerComponent: 8, bytesPerRow: 0,
+        space: CGColorSpaceCreateDeviceRGB(),
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+          | CGBitmapInfo.byteOrder32Big.rawValue)
+    else { return nil }
+    context.interpolationQuality = .high
+    context.draw(icon, in: CGRect(x: 0, y: 0, width: 128, height: 128))
+    guard let bitmap = context.makeImage() else { return nil }
+    let image = NSImage(cgImage: bitmap, size: NSSize(width: 64, height: 64))
+    if let key { icons.setObject(image, forKey: key) }
+    return image
+  }
+}
+
 @MainActor
 final class ClipHistory: ObservableObject {
   @Published private(set) var items: [ClipItem] = []
@@ -1600,8 +1663,10 @@ final class ClipHistory: ObservableObject {
   private let sharedBoard: Bool
   nonisolated private static let propagationMilliseconds = 16
   private var previews: [UUID: Task<Void, Never>] = [:]
+  private let sourceIcons = ClipSourceIcons()
   private var deferRestoredPreviews = false
   private static let mib = 1_048_576
+  static let byteLimit = 96 * mib
   nonisolated private static let sourceType = NSPasteboard.PasteboardType("org.nspasteboard.source")
 
   // A named board may also be shared with another process. The system
@@ -1832,7 +1897,7 @@ final class ClipHistory: ObservableObject {
       let sourceTypes = next.kind == .files ? board.types ?? [] : []
       let identifier = Self.sourceIdentifier(for: first, boardTypes: sourceTypes)
       guard stillReading(revision) else { return }
-      Self.attachSource(identifier, fallback: frontmost, to: &next)
+      attachSource(identifier, fallback: frontmost, to: &next)
     }
     // Lazy providers can add an exclusion or change a generic URL to a
     // file URL while serving pixels, without changing ownership or types.
@@ -1869,7 +1934,7 @@ final class ClipHistory: ObservableObject {
     next.recency = recency
     updated.insert(next, at: next.pinned ? 0 : updated.prefix(while: \.pinned).count)
     var bytes = updated.reduce(0) { $0 + $1.byteCount }
-    while updated.count > capacity || bytes > 96 * Self.mib {
+    while updated.count > capacity || bytes > Self.byteLimit {
       guard let index = updated.lastIndex(where: { !$0.pinned }),
         updated[index].id != next.id
       else { return }
@@ -1898,6 +1963,7 @@ final class ClipHistory: ObservableObject {
   }
 
   var willRemove: ((ClipItem) -> Void)?
+  var willClear: (() -> Void)?
   func remove(_ ids: Set<UUID>) {
     guard !ids.isEmpty else { return }
     for id in ids { previews.removeValue(forKey: id)?.cancel() }
@@ -1934,12 +2000,12 @@ final class ClipHistory: ObservableObject {
       // Match restoreBackup's live-first ordering. A delayed undo can only
       // displace older, unchanged non-pins that filled its place at startup.
       if let backup { item.recency += backup.offset }
-      if updated.count >= capacity || bytes + item.byteCount > 96 * Self.mib {
+      if updated.count >= capacity || bytes + item.byteCount > Self.byteLimit {
         guard let backup else { continue }
         var candidates = [Int]()
         var remaining = bytes
         for i in updated.indices.reversed() {
-          if updated.count - candidates.count < capacity && remaining + item.byteCount <= 96 * Self.mib { break }
+          if updated.count - candidates.count < capacity && remaining + item.byteCount <= Self.byteLimit { break }
           guard !updated[i].pinned, updated[i].recency <= backup.offset,
                 backup.olderCopies.contains(updated[i].searchRevision) else { continue }
           candidates.append(i)
@@ -1947,7 +2013,7 @@ final class ClipHistory: ObservableObject {
         }
         // No partial eviction if the item still does not fit.
         guard updated.count - candidates.count < capacity,
-              remaining + item.byteCount <= 96 * Self.mib else { continue }
+              remaining + item.byteCount <= Self.byteLimit else { continue }
         for i in candidates { previews.removeValue(forKey: updated.remove(at: i).id)?.cancel() }
         bytes = remaining
       }
@@ -1970,6 +2036,7 @@ final class ClipHistory: ObservableObject {
   }
 
   func clear() {
+    willClear?()
     ignoreCurrent()
     previews.values.forEach { $0.cancel() }
     previews.removeAll()
@@ -2137,7 +2204,7 @@ final class ClipHistory: ObservableObject {
 
   // Validate the entire selection before replacing any pasteboard contents.
   private static func objects(for items: [ClipItem], plain: Bool) -> [NSPasteboardWriting]? {
-    guard let first = items.first else { return nil }
+    guard let first = items.first, ClipItem.canMerge(items) else { return nil }
     switch first.payload {
     case .files(let urls):
       if items.count == 1 { return urls as [NSURL] }
@@ -2151,9 +2218,6 @@ final class ClipHistory: ObservableObject {
       }
       return merged
     case .image:
-      // Avoid constructing potentially large pasteboard items if another
-      // selected card makes the operation unsupported.
-      guard items.allSatisfy({ $0.kind == .image }) else { return nil }
       var images: [NSPasteboardItem] = []
       images.reserveCapacity(items.count)
       for item in items {
@@ -2209,7 +2273,7 @@ final class ClipHistory: ObservableObject {
     return nil
   }
 
-  private static func attachSource(
+  private func attachSource(
     _ identifier: String?, fallback: NSRunningApplication?,
     to item: inout ClipItem
   ) {
@@ -2220,19 +2284,7 @@ final class ClipHistory: ObservableObject {
     }
     item.sourceName = app?.localizedName
     item.sourceBundleID = app?.bundleIdentifier
-    // Retain only a 64-point, 2x bitmap, independent of the application and its full icon.
-    var frame = CGRect(x: 0, y: 0, width: 96, height: 96)
-    guard let icon = app?.icon?.cgImage(forProposedRect: &frame, context: nil, hints: nil),
-      let context = CGContext(
-        data: nil, width: 128, height: 128, bitsPerComponent: 8, bytesPerRow: 0,
-        space: CGColorSpaceCreateDeviceRGB(),
-        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-          | CGBitmapInfo.byteOrder32Big.rawValue)
-    else { return }
-    context.interpolationQuality = .high
-    context.draw(icon, in: CGRect(x: 0, y: 0, width: 128, height: 128))
-    guard let bitmap = context.makeImage() else { return }
-    item.sourceIcon = NSImage(cgImage: bitmap, size: NSSize(width: 64, height: 64))
+    item.sourceIcon = sourceIcons.icon(for: item.sourceBundleID) { app?.icon }
   }
 
   private enum Snapshot {
@@ -2420,7 +2472,7 @@ final class ClipHistory: ObservableObject {
       deleted[item.id] = match.id
       return false
     }
-    var room = 96 * Self.mib - available.filter(\.pinned).reduce(0) { $0 + $1.byteCount }
+    var room = Self.byteLimit - available.filter(\.pinned).reduce(0) { $0 + $1.byteCount }
     for item in available {
       if let i = live.firstIndex(where: { $0.matches(item) }) {
         ids[item.id] = live[i].id
@@ -2448,7 +2500,7 @@ final class ClipHistory: ObservableObject {
     var bytes = merged.reduce(0) { $0 + $1.byteCount }
     for item in live + old {
       guard merged.count < 500, item.pinned || merged.count < capacity,
-            bytes + item.byteCount <= 96 * Self.mib else { continue }
+            bytes + item.byteCount <= Self.byteLimit else { continue }
       merged.append(item)
       bytes += item.byteCount
     }
@@ -2457,16 +2509,10 @@ final class ClipHistory: ObservableObject {
       previews.removeValue(forKey: id)?.cancel()
     }
     ids = ids.filter { retained.contains($0.value) }
-    var icons = [String: NSImage]()
     for i in merged.indices where !liveIDs.contains(merged[i].id) {
       var item = merged[i]
       ids[item.id] = item.id
-      if let id = item.sourceBundleID {
-        if icons[id] == nil, let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) {
-          icons[id] = NSWorkspace.shared.icon(forFile: url.path)
-        }
-        item.sourceIcon = icons[id]
-      }
+      if let id = item.sourceBundleID { item.sourceIcon = sourceIcons.restoredIcon(for: id) }
       switch item.payload {
       case .image: item.isPreviewPending = true
       case .files(let urls):
@@ -2508,9 +2554,7 @@ final class ClipHistory: ObservableObject {
     var next = items
     for i in next.indices where next[i].isImagePreview && next[i].thumbnail != nil {
       count += 1
-      next[i].thumbnail = nil
-      next[i].thumbnailIsFullSize = false
-      next[i].isPreviewPending = true
+      next[i] = next[i].undoSnapshot
     }
     if count > 0 { items = next }
     return count

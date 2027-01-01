@@ -263,7 +263,13 @@ final class Model: NSObject, ObservableObject, NSSharingServiceDelegate {
   var receivedDrop = {}
   var resultReady = {}
   var failureReady = {}
+  // Quick Look indexes the whole list. Copy and drag must instead agree on
+  // exactly the rows the user selected, or on the generated result.
   var files: [URL] { outcome?.files ?? shelfURLs }
+  var transferURLs: [URL] { outcome?.files ?? activeURLs }
+  var activeFileScope: String {
+    (selectionIDs.isEmpty ? "全部" : "所选") + " \(activeURLs.count) 项"
+  }
   // Filtering alone never changes the batch. Return selects the located file.
   private var cursorBeforeSearch: UUID?
   @Published var fileSearch: String? {
@@ -357,11 +363,11 @@ final class Model: NSObject, ObservableObject, NSSharingServiceDelegate {
   // Keep a local confirmation for a visible shelf when banners are suppressed.
   @Published private(set) var shelfFeedback = ""
   private var feedbackExpiry: Task<Void, Never>?
-  func showShelfFeedback(_ message: String) {
+  func showShelfFeedback(_ message: String, source: BriefNotice.Kind = .shelf) {
     feedbackExpiry?.cancel()
     if !shelfFeedback.isEmpty { shelfFeedback = "" }
-    if message.isEmpty { notice.dismiss(.shelf); return }
-    guard !notice.show(message, for: .shelf) else { return }
+    if message.isEmpty { notice.dismiss(source); return }
+    guard !notice.show(message, for: source) else { return }
     shelfFeedback = message
     feedbackExpiry = Task { [weak self] in
       do { try await Task.sleep(for: .seconds(2)) } catch { return }
@@ -374,7 +380,7 @@ final class Model: NSObject, ObservableObject, NSSharingServiceDelegate {
     board.clearContents()
     return board.writeObjects(files as [NSURL])
   }) {
-    let batch = outcome?.files ?? (all ? shelfURLs : activeURLs)
+    let batch = all ? files : transferURLs
     guard !busy, !batch.isEmpty else { return }
     guard write(batch) else {
       showShelfFeedback("")
@@ -451,6 +457,9 @@ final class Model: NSObject, ObservableObject, NSSharingServiceDelegate {
   }
   @Published var previews = [UUID: NSImage]()
   let memoryCleanup = MemoryCleanup()
+  let memoryBrowser = MemoryBrowser()
+  let memoryExits = MemoryExitSession()
+  var canCleanMemory: Bool { !memoryCleanup.running && !memoryExits.running }
   private(set) var thumbnailRelease: Task<Void, Never>?
   var shelfBadgeVisible: () -> Bool = { false }
   var releaseIdleSearchCache: () -> Int = { 0 }
@@ -501,9 +510,9 @@ final class Model: NSObject, ObservableObject, NSSharingServiceDelegate {
     var count = clipState?.releaseIdleThumbnails() ?? 0
     if !shelfRowsVisible {
       if previewRequest != nil { previewRequest = UUID() }
-      // A collapsed shelf can still be displaying its first three items.
+      // Keep the same thumbnails that the collapsed shelf is displaying.
       let keep = shelfBadgeVisible() && !badgeShowsLive && !busy && error.isEmpty && outcome == nil
-        ? Set(entries.prefix(3).map(\.id)) : []
+        ? Set(activeEntries.prefix(3).map(\.id)) : []
       if !previews.isEmpty {
         let retained = keep.isEmpty ? [:] : previews.filter { keep.contains($0.key) }
         count += previews.count - retained.count
@@ -525,7 +534,14 @@ final class Model: NSObject, ObservableObject, NSSharingServiceDelegate {
 
   let live = IslandLive()
   let organizer = Organizer()
-  @Published var showingMemory = false
+  @Published var showingMemory = false {
+    didSet {
+      if !showingMemory {
+        memoryBrowser.reset()
+        memoryExits.conceal()
+      }
+    }
+  }
   @Published var showingLive = false {
     didSet {
       if showingLive && fileSearch != nil { fileSearch = nil }
@@ -585,6 +601,7 @@ final class Model: NSObject, ObservableObject, NSSharingServiceDelegate {
   var active: Task<Void, Never>?
   var hide = {}
   var present = {}
+  var reopenPanel = {}
   @Published var isChoosing = false
   @Published var renaming = false
   var busy: Bool { operation != nil }
@@ -922,7 +939,7 @@ final class Model: NSObject, ObservableObject, NSSharingServiceDelegate {
     return true
   }
 
-  func start(_ action: Action, inputs: [URL]? = nil) {
+  func start(_ action: Action) {
     guard !busy else { return }
     error = ""
     if action == .read, let input = activeEntries.first?.url {
@@ -936,7 +953,7 @@ final class Model: NSObject, ObservableObject, NSSharingServiceDelegate {
       } catch { self.error = error.localizedDescription }
       return
     }
-    let urls = inputs ?? activeURLs
+    let urls = activeURLs
     var options = settings
     if options.secret != nil && (action == .browse || action == .unpack) {
       for entry in activeEntries { options.passwordSources[entry.url] = entry.archiveSource }

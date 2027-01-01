@@ -188,9 +188,172 @@ func checkTopDrop(in root: URL) throws {
 }
 
 @MainActor
+func checkShakeTransfer(in root: URL) async throws {
+  let screen = NSScreen.screens.first!
+  let desktop = Desktop()
+  let model = desktop.model
+  let profile = model.profile
+  let desktopPanel = IslandPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
+                                 backing: .buffered, defer: false)
+  desktop.panel = desktopPanel
+  desktopPanel.isReleasedWhenClosed = false
+  desktopPanel.model = model
+  desktopPanel.contentView = DropArea(model: model)
+  model.profile.motion = false
+  model.profile.sensitivity = 1
+  model.shakeEnabled = true
+  model.automatic = false
+  model.notice.desktop = desktop
+  model.notice.suspended = true
+  model.live.organizationNotice("shake fixture", failed: true)
+  var receipts = 0
+  model.receivedDrop = { receipts += 1 }
+  defer {
+    desktop.endTracking()
+    desktop.hide()
+    model.profile = profile
+  }
+  let file = root.appendingPathComponent("摇晃投送.txt")
+  try Data("shake".utf8).write(to: file)
+  defer { try? FileManager.default.removeItem(at: file) }
+  let board = NSPasteboard.withUniqueName()
+  defer { board.releaseGlobally() }
+  precondition(board.writeObjects([file as NSURL]))
+  let drag = FixtureDrag(board)
+  let from = NSPoint(x: screen.frame.midX, y: screen.frame.maxY - 188)
+  let away = NSPoint(x: screen.frame.minX, y: screen.frame.minY)
+  func startShake() -> (NSPanel, DropArea, TimeInterval) {
+    desktop.beginTracking(at: from)
+    // Exercise only the drag events, with no intervening timer sample.
+    desktop.tracking?.invalidate()
+    let now = ProcessInfo.processInfo.systemUptime
+    desktop.dragGeneration = NSPasteboard(name: .drag).changeCount
+    for (i, x) in [0, 64, -30, 32].enumerated() {
+      if i == 2 { desktop.dragGeneration -= 1 }
+      desktop.dragMoved(to: NSPoint(x: from.x + CGFloat(x), y: from.y), now: now + Double(i) * 0.03)
+    }
+    guard let window = desktop.shakePanel, window.isVisible, let area = window.contentView as? DropArea
+    else { preconditionFailure("Missing event-driven shake receiver") }
+    for x in [0.15, 0.27, 0.5, 0.74, 0.94] {
+      let point = NSPoint(x: area.bounds.width * x, y: area.bounds.midY)
+      precondition(area.hitTest(point) === area && area.registeredDraggedTypes.contains(.fileURL))
+    }
+    return (window, area, now + 0.09)
+  }
+
+  let (old, cancelled, first) = startShake()
+  precondition(cancelled.draggingEntered(drag) == .copy)
+  cancelled.draggingExited(drag)
+  desktop.releaseDrag(at: away, now: first + 0.11)
+  desktop.releaseDrag(at: away, now: first + 0.4)
+  precondition(old.ignoresMouseEvents && desktop.shakePanel == nil)
+  precondition(!cancelled.performDragOperation(drag) && cancelled.draggingEntered(drag).isEmpty)
+  precondition(model.files.isEmpty && receipts == 0)
+
+  model.automatic = true
+  drag.draggingSequenceNumber += 1
+  let (window, area, last) = startShake()
+  let overlap = NSPoint(x: from.x, y: screen.frame.maxY - 130)
+  precondition(window.frame.contains(overlap))
+  desktop.updateDrag(down: true, point: overlap)
+  precondition(desktop.shakePanel === window && !desktopPanel.isVisible)
+  desktop.releaseDrag(at: away, now: last + 0.11)
+  precondition(desktop.shakePanel === window && !window.ignoresMouseEvents && model.files.isEmpty)
+  precondition(area.draggingEntered(drag) == .copy)
+  desktop.releaseDrag(at: away, now: last + 0.44)
+  precondition(area.prepareForDragOperation(drag) && area.performDragOperation(drag))
+  precondition(!area.performDragOperation(drag) && window.ignoresMouseEvents)
+  desktop.releaseDrag(at: away, now: last + 0.48)
+  await withCheckedContinuation { continuation in
+    DispatchQueue.main.async { continuation.resume() }
+  }
+  precondition(receipts == 1 && model.files == [file] && desktop.dropCommitted)
+  precondition(desktopPanel.isVisible && !model.showingLive && !model.editing)
+  precondition(desktopPanel.screen == (model.preferredScreen ?? screen))
+  precondition(model.shelfFeedback.contains("已放入 1 项") && !model.notice.isVisible)
+  print("PASS · fast shake, live shelf, cancellation, late enter, top overlap and a single confirmed import")
+}
+
+@MainActor
+func checkShelfTransfers(in root: URL) async throws {
+  let model = Model()
+  let directory = root.appendingPathComponent(UUID().uuidString, isDirectory: true)
+  try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+  let originalOutput = UserDefaults.standard.string(forKey: "outputRoot")
+  let originalRemoval = model.removeAfterDrop
+  defer {
+    model.capture.resetOCR()
+    model.removeAfterDrop = originalRemoval
+    UserDefaults.standard.set(originalOutput, forKey: "outputRoot")
+    try? FileManager.default.removeItem(at: directory)
+  }
+  model.outputRoot = directory
+  let note = directory.appendingPathComponent("备注.txt")
+  let photo = directory.appendingPathComponent("图片.png")
+  let screenshot = directory.appendingPathComponent("截图.png")
+  try Data("text".utf8).write(to: note)
+  let image = try Worker.qrCode("shelf")
+  try image.write(to: photo)
+  try image.write(to: screenshot)
+  model.add([note, photo])
+  model.capture.receive(screenshot, model: model, systemFile: true)
+  model.capture.cancelRecognition()
+  let all = [note, photo, screenshot]
+  let entries = model.entries
+  let shot = entries[2]
+  precondition(model.transferURLs == all && model.activeFileScope == "全部 3 项")
+  model.selectFile(shot.id)
+  model.selectFile(entries[1].id, modifiers: .command)
+  let chosen = [photo, screenshot]
+  precondition(model.transferURLs == chosen && model.files == all && model.activeFileScope == "所选 2 项")
+  precondition(model.actions.contains(.jpg))
+  model.capture.compressOnly(shot, in: model)
+  precondition(!model.busy && model.transferURLs == chosen)
+  var copied = [URL]()
+  model.copyShelf { copied = $0; return true }
+  precondition(copied == chosen)
+  model.copyShelf(all: true) { copied = $0; return true }
+  precondition(copied == all && model.transferURLs == chosen)
+  model.shelfBadgeVisible = { true }
+  for entry in entries { model.previews[entry.id] = NSImage(size: NSSize(width: 8, height: 8)) }
+  precondition(model.releaseIdleThumbnails() == 1 && model.previews[entries[0].id] == nil)
+  model.removeAfterDrop = true
+  model.finishDrag(model.transferURLs)
+  precondition(model.shelfURLs == [note])
+  model.undoClear()
+  model.capture.cancelRecognition()
+  precondition(model.transferURLs == chosen && model.files == all)
+  print("PASS · shelf and capsule export the same selection, preserve explicit copy-all and undo only dragged files")
+
+  // A click on an obsolete screenshot command must never change the current batch.
+  model.selectFile(entries[0].id)
+  model.capture.compressOnly(shot, in: model)
+  precondition(!model.busy && model.transferURLs == [note])
+  model.selectFile(shot.id)
+  model.selectFile(entries[0].id, modifiers: .command)
+  precondition(!model.actions.contains(.jpg) && model.capture.activeEntry(in: model) === shot)
+  model.capture.compressOnly(shot, in: model)
+  await model.active?.value
+  guard let output = model.outcome?.files, output.count == 1, output[0].pathExtension == "jpg"
+  else { preconditionFailure("Missing screenshot JPG: \(model.error)") }
+  precondition(model.transferURLs == output && model.activeFileScope == "所选 1 项")
+  model.clearPage()
+  precondition(model.shelfURLs == [note, photo] && model.outcome == nil)
+  precondition((all + output).allSatisfy { FileManager.default.fileExists(atPath: $0.path) })
+  model.undoClear()
+  precondition(model.transferURLs == [screenshot] && model.shelfURLs == all)
+  model.deselectFiles()
+  precondition(model.transferURLs == all)
+  print("PASS · mixed screenshot compression and result removal target one source, leaving all originals and output on disk")
+}
+
+@MainActor
 func checkTopReceiver(_ desktop: Desktop, on screen: NSScreen, in root: URL) async throws {
   let panel = desktop.panel!
   let model = desktop.model
+  func windowFrame(_ target: NSRect) -> NSRect {
+    TopDropTarget.windowFrame(for: target, in: screen.frame, displays: NSScreen.screens.map(\.frame))
+  }
   let top = NSPoint(x: screen.frame.midX, y: screen.frame.maxY - 3)
   desktop.endTracking()
   desktop.armSensors()
@@ -199,12 +362,12 @@ func checkTopReceiver(_ desktop: Desktop, on screen: NSScreen, in root: URL) asy
   }
   desktop.updateDrag(down: true, point: top)
   precondition(desktop.temporary && panel.frame.contains(top))
-  precondition(topSensor.frame == panel.frame && topSensor.level.rawValue > panel.level.rawValue)
-  precondition(topSensor.contentView?.bounds.size == panel.frame.size)
+  precondition(topSensor.frame == windowFrame(panel.frame) && topSensor.level.rawValue > panel.level.rawValue)
+  precondition(topSensor.contentView?.bounds.size == topSensor.frame.size)
   desktop.mostRecentTrigger = .distantPast
   desktop.updateDrag(down: false, point: top)
   precondition(!panel.isVisible)
-  precondition(topSensor.frame == TopDropTarget.strip(in: screen.frame, size: model.cardSize))
+  precondition(topSensor.frame == windowFrame(TopDropTarget.strip(in: screen.frame, size: model.cardSize)))
   desktop.endTracking()
   desktop.show(on: screen)
   desktop.armSensors()
@@ -256,9 +419,40 @@ func checkTopReceiver(_ desktop: Desktop, on screen: NSScreen, in root: URL) asy
   let edge = NSPoint(x: screen.frame.midX, y: screen.frame.maxY)
   let away = NSPoint(x: screen.frame.minX, y: screen.frame.minY)
   desktop.dragGeneration = NSPasteboard(name: .drag).changeCount
-  desktop.dragMoved(to: edge)
-  precondition(!desktop.dragActive && desktop.sensors.isEmpty && !panel.isVisible)
+  desktop.dragMoved(to: edge, now: 12)
+  guard let primed = desktop.sensors.first(where: { $0.frame.contains(top) }),
+        let preflight = primed.contentView as? DropArea else { preconditionFailure("Missing preflight receiver") }
+  precondition(!desktop.dragActive && !panel.isVisible && !model.hover)
+  desktop.releaseDrag(at: away, now: 12.03)
+  precondition(desktop.tracking != nil && primed.isVisible)
+  drag.draggingSequenceNumber += 1
+  drag.draggingSourceOperationMask = .move
+  precondition(preflight.draggingEntered(drag).isEmpty && !panel.isVisible)
+  drag.draggingSourceOperationMask = .copy
+  precondition(preflight.draggingUpdated(drag) == .copy && desktop.dragActive)
+  precondition(panel.isVisible && desktop.temporary && model.hover && primed.frame == windowFrame(panel.frame))
+  desktop.releaseDrag(at: edge, now: 12.2)
+  desktop.resumeDrag(generation: desktop.dragGeneration)
+  precondition(desktop.tracking != nil && primed.isVisible && preflight.prepareForDragOperation(drag))
+  desktop.releaseDrag(at: edge, now: 12.4)
+  desktop.resumeDrag(generation: desktop.dragGeneration + 1)
+  precondition(desktop.tracking == nil && !primed.isVisible && !model.hover)
+  desktop.hide()
+  precondition(model.files.isEmpty)
+  print("PASS · copy callback reveals a pre-armed receiver without a generation bump and survives button bounce")
+
+  desktop.lastScreen = screen
+  desktop.menuAnchor = NSRect(x: screen.frame.maxX - 55, y: screen.frame.maxY - 26, width: 24, height: 26)
+  desktop.show(on: screen)
+  precondition(desktop.menuAnchor != nil && !desktop.temporary)
+  desktop.armSensors()
+  desktop.updateDrag(down: true, point: edge)
+  precondition(desktop.menuAnchor == nil && desktop.temporary && panel.frame.contains(top))
+  precondition(desktop.sensors.filter { $0.frame == windowFrame(panel.frame) }.count == 1)
   desktop.endTracking()
+  desktop.hide()
+  print("PASS · menu popover relocates to the central drop target")
+  desktop.dragGeneration = NSPasteboard(name: .drag).changeCount
   desktop.dragGeneration -= 1
   desktop.dragMoved(to: edge, now: 15)
   precondition(desktop.dragActive && desktop.temporary && !desktop.sensors.isEmpty)
@@ -266,6 +460,21 @@ func checkTopReceiver(_ desktop: Desktop, on screen: NSScreen, in root: URL) asy
   precondition(desktop.tracking != nil && model.files.isEmpty)
   desktop.endTracking()
   desktop.hide()
+
+  // The first observable generation change may coincide with mouse-up.
+  desktop.beginTracking(at: away)
+  desktop.dragGeneration = NSPasteboard(name: .drag).changeCount - 1
+  desktop.releaseDrag(at: edge, now: 18)
+  guard let late = desktop.sensors.first(where: { $0.frame.contains(top) }),
+        let lateArea = late.contentView as? DropArea else { preconditionFailure("Missing late receiver") }
+  precondition(!panel.isVisible && !model.hover && desktop.tracking != nil)
+  drag.draggingSequenceNumber += 1
+  precondition(lateArea.draggingEntered(drag) == .copy && panel.isVisible && model.hover)
+  lateArea.draggingExited(drag)
+  desktop.releaseDrag(at: away, now: 18.3)
+  precondition(desktop.tracking == nil && !late.isVisible && model.files.isEmpty && !model.hover)
+  desktop.hide()
+  print("PASS · a generation first seen on release arms a receiver without importing a cancelled drag")
 
   // On the very top pixel the mouse can be released before AppKit's first
   // enter. The user can move the pointer elsewhere before the next poll.
@@ -277,7 +486,8 @@ func checkTopReceiver(_ desktop: Desktop, on screen: NSScreen, in root: URL) asy
   desktop.updateDrag(down: true, point: edge)
   guard let target = desktop.sensors.first(where: { $0.frame.contains(top) }),
         let area = target.contentView as? DropArea else { preconditionFailure() }
-  precondition(target.frame.maxY == edge.y && panel.isVisible && desktop.temporary)
+  precondition(target.frame == windowFrame(panel.frame) && panel.frame.maxY == edge.y && desktop.temporary)
+  precondition(panel.isVisible)
   desktop.tracking = Timer(timeInterval: 1, repeats: false) { _ in }
   desktop.releaseDrag(at: edge, now: 20)
   desktop.releaseDrag(at: away, now: 20.05)

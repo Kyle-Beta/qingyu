@@ -30,11 +30,11 @@ struct LiveBoard: View {
           Button {
             model.showingMemory = true
           } label: {
-            stat("内存", metrics.memory, "memorychip", action: "详情")
+            stat("内存", metrics.memory, "memorychip", action: "管理")
               .frame(height: 54).contentShape(Rectangle())
           }
           .buttonStyle(.plain).disabled(!model.canOpenMemoryOverview)
-          .help("查看全机内存、高占用应用和清理轻屿内存")
+          .help("查看全机内存、退出高占用应用或清理轻屿缓存")
           .accessibilityLabel("查看内存概览")
           .accessibilityValue("全机内存估算 " + metrics.memory)
           Divider().frame(height: 30)

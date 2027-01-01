@@ -142,7 +142,10 @@ struct ClipStrip: View {
           Button { state.island() } label: {
             Label("送到暂存区 \(state.marked.count) 项", systemImage: "tray.and.arrow.down")
           }.buttonStyle(.borderedProminent).help("按选择顺序送到暂存区  ⌘↩")
+          let canMerge = state.canMergeSelection
           Button(state.canPaste ? "合并粘贴" : "合并复制") { state.useSelection() }
+            .disabled(!canMerge)
+            .help(canMerge ? "按选择顺序合并  ↩" : ClipState.mixedSelectionHint)
           Divider().frame(height: 18)
         } else if width >= 880 {
           Label("剪贴板历史", systemImage: "clock.arrow.circlepath")
@@ -358,8 +361,10 @@ struct ClipStrip: View {
 
   private var undoButton: some View {
     HStack(spacing: 8) {
-      Text(state.feedback.isEmpty ? "已删除 \(state.deletedCount) 条记录" : state.feedback)
+      Text("已删除 \(state.deletedCount) 条记录")
+      if let deadline = state.undoDeadline { ClipUndoCountdown(deadline: deadline) }
       Button(state.searchEditing ? "撤销删除" : "撤销  ⌘Z") { state.undoRemoval() }.isletLink()
+        .help("撤销最近一次删除，可连续撤销")
     }
   }
 
@@ -371,6 +376,7 @@ struct ClipStrip: View {
         ProgressView("正在搜索…").controlSize(.small)
       } else if state.canUndoRemoval {
         undoButton
+        if !state.feedback.isEmpty { Text(state.feedback).foregroundStyle(.secondary) }
       } else if !state.feedback.isEmpty {
         Text(state.feedback)
         HStack {
@@ -445,11 +451,18 @@ struct ClipStrip: View {
       if state.creating || state.confirmingClear {
         // While the header owns the keyboard, Return acts on the dialog.
         EmptyView()
+      } else if !state.canMergeSelection {
+        HStack(spacing: 18) {
+          if state.canUndoRemoval { undoButton }
+          if !state.feedback.isEmpty { Text(state.feedback).help(state.feedback).layoutPriority(1) }
+          Text(ClipState.mixedSelectionHint).help(ClipState.mixedSelectionHint)
+        }
+        .font(.caption).lineLimit(1).padding(.horizontal, 22).padding(.bottom, 6)
       } else if state.canUndoRemoval || !state.feedback.isEmpty {
         HStack(spacing: 18) {
           if state.canUndoRemoval { undoButton }
-          else { Text(state.feedback).help(state.feedback) }
-          if let hint = state.spaceHint(smart: smart) {
+          if !state.feedback.isEmpty { Text(state.feedback).help(state.feedback) }
+          if let hint = state.spaceHint {
             Text(hint).foregroundStyle(.secondary).layoutPriority(1)
           }
         }
@@ -461,7 +474,7 @@ struct ClipStrip: View {
             Text("Esc  结束输入")
           } else {
             Text("← →  选择")
-            if let hint = state.spaceHint(smart: smart) { Text(hint) }
+            if let hint = state.spaceHint { Text(hint) }
           }
           Text(state.canPaste ? "↩  粘贴" : "↩  复制")
           Text("⌘↩  送到暂存区")
@@ -533,7 +546,6 @@ private struct ClipCard: View {
   let item: ClipItem
   let number: Int
   let smart: Bool
-  private var spaceAction: ClipItem.SpaceAction { item.spaceAction(smart: smart) }
   @ViewState private var hovered = false
   private let shape = RoundedRectangle(cornerRadius: 13, style: .continuous)
   private let surface = Color(nsColor: .controlBackgroundColor).opacity(0.60)
@@ -541,7 +553,8 @@ private struct ClipCard: View {
   var body: some View {
     let image = item.isImagePreview ? item.thumbnail : nil
     let rank = state.marked.firstIndex(of: item.id).map { $0 + 1 }
-    let selected = state.marked.isEmpty ? state.selectedID == item.id : rank != nil
+    let focused = state.selectedID == item.id
+    let selected = state.marked.isEmpty ? focused : rank != nil
     let showNumber = state.showNumbers && number <= 9
     let pinTitle = item.pinned ? "取消固定" : "固定到最前"
     let source = item.sourceName.map { "来源应用，\($0)" }
@@ -577,12 +590,12 @@ private struct ClipCard: View {
           } label: {
             Image(systemName: "tray.and.arrow.down").frame(width: 24, height: 24)
           }.help("送到暂存区  ⌘↩").accessibilityLabel("送到暂存区")
-          if spaceAction == .preview {
+          if let title = item.previewTitle {
             Button {
               state.requestPreview(item)
             } label: {
               Image(systemName: "eye").frame(width: 24, height: 24)
-            }.help("快速查看  空格").accessibilityLabel("快速查看")
+            }.help(focused ? title + "  空格" : title).accessibilityLabel(title)
           }
         }
         if hovered || item.pinned {
@@ -642,19 +655,12 @@ private struct ClipCard: View {
     .background(surface)
     .clipShape(shape)
     .overlay {
-      shape.strokeBorder(selected ? ButtonTheme.current.color : Color(nsColor: .separatorColor),
-                         lineWidth: selected ? 2 : 0.5)
+      shape.strokeBorder(focused || selected ? ButtonTheme.current.color : Color(nsColor: .separatorColor),
+                         lineWidth: focused ? 2 : selected ? 1 : 0.5)
         .allowsHitTesting(false)
     }
     .shadow(color: .black.opacity(hovered ? 0.10 : 0.045), radius: 3, y: 1)
-    .onHover { inside in
-      hovered = inside
-      if inside { state.hoveredID = item.id }
-      else if state.hoveredID == item.id { state.hoveredID = nil }
-    }
-    .onDisappear {
-      if state.hoveredID == item.id { state.hoveredID = nil }
-    }
+    .onHover { hovered = $0 }
     .dropDestination(for: String.self) { payloads, _ in
       guard let id = payloads.first.flatMap(UUID.init(uuidString:)) else { return false }
       return state.history.reorderPinned(id, before: item.id)
@@ -663,14 +669,12 @@ private struct ClipCard: View {
   }
 
   @ViewBuilder private func cardActions(_ pinTitle: String, shortcuts: Bool) -> some View {
-    let space = shortcuts ? "    空格" : ""
-    if spaceAction == .preview {
-      Button("快速查看" + space) { state.requestPreview(item) }
-    } else if item.canPreview {
-      Button("查看全文") { state.requestPreview(item) }
+    if let title = item.previewTitle {
+      let space = shortcuts && state.selectedID == item.id ? "    空格" : ""
+      Button(title + space) { state.requestPreview(item) }
     }
     if let tip = item.suggestion {
-      Button(tip.title + (spaceAction == .suggestion(tip) ? space : "")) { state.useSuggestion(item) }
+      Button(tip.title) { state.useSuggestion(item) }
     }
     if case .text = item.payload, CommandAI.saved != nil {
       // Only inspect the full text on invocation, never on a menu redraw.
@@ -682,7 +686,7 @@ private struct ClipCard: View {
         state.requestQuickAI(item, task: "润色")
       }
     }
-    Button("用统一搜索处理…" + (spaceAction == .commands ? space : "")) { state.commands(item) }
+    Button("用统一搜索处理…") { state.commands(item) }
     Button(shortcuts ? "送到暂存区    ⌘↩" : "送到暂存区") { state.island(item) }
     Button(pinTitle) { state.pin(item) }
     ForEach(state.groups) { group in
@@ -756,7 +760,7 @@ private struct ClipCard: View {
             }.font(.system(size: 11)).foregroundStyle(.secondary)
           }.lineLimit(1)
         }
-        Spacer(minLength: hovered ? (spaceAction == .preview ? 98 : 72) : 26)
+        Spacer(minLength: hovered ? (item.previewTitle != nil ? 98 : 72) : 26)
       }
       .padding(.horizontal, 12).frame(height: 50)
       Divider().padding(.horizontal, 12)

@@ -39,27 +39,78 @@ enum ClipboardRegressionTests {
     precondition(ClipRecord(legacy).item().kind == .link)
     state.history.clear()
     let link = copyText(address), color = copyText("#33aaff")
-    state.hoveredID = color.id
-    state.useSuggestion = { [weak state] _ in state?.feedback = "已复制转换结果" }
-    state.performSpace(on: color, smart: true)
-    state.hoveredID = link.id
-    precondition(!state.feedback.isEmpty && state.spaceHint(smart: true) == "空格  打开网页")
+    state.selectedID = color.id
+    var previewed = [UUID]()
+    let generation = board.changeCount
+    state.showPreview = { previewed.append($0.id) }
+    state.useSuggestion = { _ in preconditionFailure("Space must not apply a suggestion") }
+    state.commands = { _ in preconditionFailure("Space must not open a command panel") }
+    precondition(state.spaceTarget?.id == color.id && state.spaceHint == "空格  查看全文")
+    state.performSpace(on: state.spaceTarget!)
     state.markAllVisible()
-    state.hoveredID = color.id
-    state.performSpace(on: color, smart: true)
-    state.hoveredID = link.id
-    precondition(state.marked.count == 2 && state.spaceHint(smart: true) == "空格  打开网页")
-    precondition(state.spaceHint(smart: false) == "空格  可用操作")
+    state.selectedID = link.id
+    precondition(state.marked.count == 2 && state.canMergeSelection)
+    precondition(state.spaceTarget?.id == link.id && state.spaceHint == "空格  查看全文")
+    state.performSpace(on: state.spaceTarget!)
+    precondition(previewed == [color.id, link.id] && board.changeCount == generation)
+    var committed = [UUID]()
+    state.commit = { items, _, _ in committed = items.map(\.id) }
+    state.useSelection()
+    precondition(committed == state.marked)
     state.searchEditing = true
-    precondition(state.spaceHint(smart: true) == nil)
+    precondition(state.spaceHint == nil)
     board.clearContents()
-    print("PASS · hidden URL prefixes require confirmation and conversion feedback keeps the current space hint")
+    print("PASS · hidden links require confirmation, Space only previews and links merge with text")
+  }
+
+  private static func checkUndoStack(_ board: NSPasteboard) {
+    let state = ClipState(ClipHistory(board: board))
+    func copy(_ value: String) -> ClipItem {
+      board.clearContents()
+      precondition(board.setString(value, forType: .string))
+      state.history.poll()
+      return state.history.items[0]
+    }
+    let first = copy("First"), second = copy("Second")
+    let group = ClipGroup(name: "Undo", members: [first.id, second.id])
+    state.groups = [group]
+    _ = state.mountStrip()
+    state.remove(first)
+    let original = state.undoDeadline!
+    state.remove(second)
+    precondition(state.history.items.isEmpty && state.deletedCount == 1)
+    state.unmountStrip()
+    _ = state.mountStrip()
+    state.undoRemoval()
+    precondition(state.history.items.map(\.id) == [second.id] && state.undoDeadline == original)
+    precondition(state.groups[0].members == [second.id])
+    state.undoRemoval()
+    precondition(state.history.items.map(\.id) == [second.id, first.id] && !state.canUndoRemoval)
+    precondition(state.groups == [group])
+    state.remove(first)
+    state.refreshUndo(after: 0, now: state.undoDeadline!)
+    state.undoRemoval()
+    precondition(state.history.items.map(\.id) == [second.id] && !state.canUndoRemoval)
+    state.remove(second)
+    state.refreshUndo(after: 1, now: second.date.addingTimeInterval(1))
+    precondition(!state.canUndoRemoval)
+    state.remove(copy("Paused"))
+    precondition(state.canUndoRemoval)
+    state.enabled = false
+    precondition(!state.canUndoRemoval)
+    state.enabled = true
+    state.remove(copy("Cleared"))
+    state.history.clear()
+    precondition(!state.canUndoRemoval)
+    state.unmountStrip()
+    print("PASS · sequential undo restores group membership, obeys the original deadline and clears on pause or erase")
   }
 
   static func run() async throws {
     let board = NSPasteboard.withUniqueName()
     defer { board.releaseGlobally() }
     checkLinkAndSpaceHint(board)
+    checkUndoStack(board)
     let history = ClipHistory(board: board)
     let state = ClipState(history)
     func copy(_ value: String?, url: String? = nil, html: String? = nil, rtf: String? = nil) {

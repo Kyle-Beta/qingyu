@@ -145,6 +145,7 @@ final class PreferencesState: ObservableObject {
 struct PreferencesView: View {
   @ObservedObject var model: Model
   @ObservedObject var state: PreferencesState
+  @AppStorage(PinnedPictures.disableResumeKey) private var disablePictureResume = false
   @FocusState private var searching: Bool
   @FocusState private var navigating: Bool
   @State private var hoveredPane: SettingsPane?
@@ -285,6 +286,7 @@ struct PreferencesView: View {
     case .toolbar: ToolbarSettings(model: model)
     case .drag: dragging
     case .clipboard: clipboard
+    case .capture: captureSettings
     case .web: WebAlertSettings(alerts: model.live.webAlerts)
     case .organizer: OrganizerSettings(organizer: model.organizer)
     case .permissions: PermissionChecks()
@@ -524,7 +526,7 @@ struct PreferencesView: View {
         Text(state.message).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
       }
     }
-    Section("暂存与截图") {
+    Section("暂存") {
       Toggle("重新启动时恢复暂存文件和草稿", isOn: Binding(
         get: { model.restoreShelf }, set: { if $0 { model.restoreShelf = true } else { confirmShelf = true } }))
         .alert("删除本机暂存恢复副本？", isPresented: $confirmShelf) {
@@ -532,19 +534,60 @@ struct PreferencesView: View {
           Button("关闭并删除副本", role: .destructive) { model.restoreShelf = false }
         } message: { Text("当前暂存、原件和导出文件将保留。退出后无法恢复当前暂存和草稿。") }
         .help("本机保存文件路径、草稿和暂存图片。关闭后会删除恢复副本，当前暂存内容仍可使用。")
-      Toggle("自动接收系统截图（⌘⇧4）", isOn: $model.systemScreenshots)
-        .help("通过 Spotlight 接收新保存的系统截图，保留原文件，最近一张在本机识别文字。")
+      navigationRow(.capture)
     }
   }
 
   private func shortcutRow(_ action: ShortcutAction, _ enabled: Binding<Bool>, _ failed: Bool) -> some View {
     HStack {
-      Toggle(action.rawValue, isOn: enabled)
+      // Keep the persisted shortcut identifier separate from its display name.
+      Toggle(action == .capture ? StatusAction.capture.label.0 : action.rawValue, isOn: enabled)
       Button(model.recording == action ? "请按组合键…" : model.profile.shortcuts[action].title) {
         model.shortcutMessage = ""
         model.recording = model.recording == action ? nil : action
       }.monospaced().frame(minWidth: 94)
       if failed { Text("已被占用").foregroundStyle(.orange) }
+    }
+  }
+
+  private func optionalShortcutRow(_ action: ShortcutAction) -> some View {
+    HStack {
+      Text(action == .commands ? SettingsPane.commands.title : action.rawValue)
+      Spacer()
+      if model.failedExtras.contains(action) { Text("已被占用").foregroundStyle(.orange) }
+      Button(model.recording == action ? "请按组合键…" : model.profile.shortcuts.extra[action]?.title ?? "录制…") {
+        model.shortcutMessage = ""
+        model.recording = model.recording == action ? nil : action
+      }.monospaced()
+      Button("移除") { model.recording = nil; model.profile.shortcuts.extra[action] = nil }
+        .disabled(model.profile.shortcuts.extra[action] == nil)
+        .accessibilityLabel("移除" + action.rawValue + "快捷键")
+    }
+  }
+
+  @ViewBuilder private var captureSettings: some View {
+    Section("全局快捷键") {
+      shortcutRow(.capture, $model.captureKey, model.captureKeyFailed)
+      optionalShortcutRow(.pinCapture)
+      if !model.shortcutMessage.isEmpty { Text(model.shortcutMessage).foregroundStyle(.orange) }
+      Text("选区确认后，回车复制或贴图，⌘↩ 放入暂存并识别文字。按 L 截长屏。")
+        .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+    }
+    Section("接收与恢复") {
+      Toggle("自动接收系统截图（⇧⌘4）", isOn: $model.systemScreenshots)
+        .help("新保存的系统截图会加入暂存，原文件保留，最近一张会在本机识别文字。")
+      Toggle("重启后恢复打开的贴图", isOn: Binding(
+        get: { !disablePictureResume }, set: { model.capture.pictures.setResumePins($0) }))
+        .help("正常退出时在本机保存打开的贴图，包括隐藏分组。")
+      LabeledContent("贴图分组") {
+        Button("管理贴图组…") { model.capture.pictures.showGroupManager() }
+      }
+    }
+    Section("相关设置") {
+      navigationRow(.permissions, title: "检查屏幕录制与辅助功能权限")
+      navigationRow(.toolbar, title: "在顶部工具栏显示相机")
+      navigationRow(.statusMenu, title: "设置菜单栏右键操作")
+      navigationRow(.aiService, title: "配置截图翻译的 AI 服务")
     }
   }
 
@@ -559,16 +602,7 @@ struct PreferencesView: View {
     }
     Section("可选全局快捷键") {
       ForEach([ShortcutAction.commands, .split, .pinCapture, .live, .draft, .pause, .clear], id: \.self) { action in
-        HStack {
-          Text(action == .commands ? SettingsPane.commands.title : action.rawValue)
-          Spacer()
-          if model.failedExtras.contains(action) { Text("已被占用").foregroundStyle(.orange) }
-          Button(model.recording == action ? "请按组合键…" : model.profile.shortcuts.extra[action]?.title ?? "录制…") {
-            model.recording = model.recording == action ? nil : action
-          }
-          Button("移除") { model.recording = nil; model.profile.shortcuts.extra[action] = nil }
-            .disabled(model.profile.shortcuts.extra[action] == nil)
-        }
+        optionalShortcutRow(action)
       }
       Text("新建文字会保留已有草稿。清空仅影响当前暂存页，10 秒内可撤销。").foregroundStyle(.secondary)
     }

@@ -1,5 +1,23 @@
 import AppKit
 
+/// One state per shortcut invocation, shared by all displays. Holding the
+/// shortcut must not be interpreted as a fresh request for control inspection.
+@MainActor
+final class CaptureShortcut {
+  let needsDismissal: Bool
+  private var held: NSEvent.ModifierFlags
+
+  init(_ shortcut: NSEvent.ModifierFlags, pressed: NSEvent.ModifierFlags, needsDismissal: Bool) {
+    self.needsDismissal = needsDismissal
+    held = shortcut.intersection(pressed).intersection([.control, .option])
+  }
+
+  func activeModifiers(_ flags: NSEvent.ModifierFlags) -> NSEvent.ModifierFlags {
+    held.formIntersection(flags)
+    return flags.subtracting(held)
+  }
+}
+
 /// All eligible displays can have a frozen snapshot ready, but only the
 /// current display may have an ordered screenshot overlay. Non-target
 /// displays remain live and receive their ordinary input.
@@ -21,25 +39,34 @@ final class CaptureDisplayRouter {
 
   func show(_ panel: NSPanel, among panels: [NSPanel]) {
     guard panels.contains(where: { $0 === panel }) else { return }
-    for other in panels where other !== panel { other.orderOut(nil) }
+    for other in panels where other !== panel && other.isVisible { other.orderOut(nil) }
+    // Selecting a region on the current screen doesn't need another focus change.
+    if active === panel, panel.isVisible, panel.isKeyWindow { return }
     active = panel
-    // A nonactivating panel may remain visually frontmost while another
-    // app owns keyboard focus. A user-initiated screenshot needs a key
-    // window immediately, including before its first click.
+    panel.animationBehavior = .none
     panel.becomesKeyOnlyIfNeeded = false
-    if !NSApp.isActive { NSApp.activate(ignoringOtherApps: true) }
+    panel.contentView?.layoutSubtreeIfNeeded()
+    panel.displayIfNeeded()
     panel.makeKeyAndOrderFront(nil)
+    // A nonactivating panel can take keyboard focus without switching apps.
+    // Fall back synchronously if the window server didn't give it the keyboard:
+    // Escape must still work before the first click.
+    if !NSApp.isActive && (!panel.isKeyWindow || NSApp.keyWindow !== panel) {
+      NSApp.activate(ignoringOtherApps: true)
+      panel.makeKeyAndOrderFront(nil)
+    }
     panel.makeFirstResponder(panel.contentView)
   }
 
   func start(panels: @escaping () -> [NSPanel], canSwitch: @escaping (NSPanel) -> Bool,
-             onShow: @escaping (NSPanel) -> Void = { _ in }) {
+             prepare: @escaping (NSPanel, CGPoint) -> Void) {
     stop()
     let available = panels()
-    guard let initial = Self.choose(available, current: nil, at: NSEvent.mouseLocation,
+    let point = NSEvent.mouseLocation
+    guard let initial = Self.choose(available, current: nil, at: point,
                                     canSwitch: true, pressed: 0) else { return }
+    prepare(initial, point)
     show(initial, among: available)
-    onShow(initial)
     guard available.count > 1 else { return }
     // Poll only pointer position while the capture is awaiting a region.
     // Do not install a global click/keyboard monitor or intercept other screens.
@@ -49,11 +76,12 @@ final class CaptureDisplayRouter {
         guard !Task.isCancelled, let self else { return }
         guard let current = self.active, canSwitch(current) else { continue }
         let available = panels()
-        if let next = Self.choose(available, current: current, at: NSEvent.mouseLocation,
+        let point = NSEvent.mouseLocation
+        if let next = Self.choose(available, current: current, at: point,
                                   canSwitch: true, pressed: NSEvent.pressedMouseButtons),
            next !== current {
+          prepare(next, point)
           self.show(next, among: available)
-          onShow(next)
         }
       }
     }

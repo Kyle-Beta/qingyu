@@ -8,7 +8,7 @@ struct SettingsReset: View {
   private var detail: String? {
     switch pane {
     case .statusMenu: "仅在右键菜单保留打开轻屿、统一搜索、剪贴板历史、设置和退出。保留快捷键和现有贴图。"
-    case .general: "开启自动接收系统截图。保留登录项与暂存恢复设置。"
+    case .capture: "开启自动接收系统截图。保留快捷键、贴图恢复设置和分组。"
     case .appearance: "恢复面板、按钮主题色、显示器、胶囊和动画的默认设置。保留工具栏配置。"
     case .toolbar: "恢复顶部工具栏的显示、按钮和顺序。保留右键菜单和外观设置。"
     case .shortcuts: "恢复默认快捷键（含统一搜索、窗口分屏与截屏贴图）并移除额外组合。保留快捷键开关。"
@@ -41,7 +41,7 @@ struct SettingsReset: View {
     let defaults = SettingsStore()
     switch pane {
     case .statusMenu: options.statusActions = nil
-    case .general:
+    case .capture:
       model.systemScreenshots = true
     case .toolbar: options.resetToolbar()
     case .appearance:

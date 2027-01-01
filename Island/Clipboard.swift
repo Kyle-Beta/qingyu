@@ -31,16 +31,11 @@ struct ClipGroup: Identifiable, Codable, Equatable {
 }
 
 extension ClipItem {
-  enum SpaceAction: Equatable {
-    case preview, suggestion(ClipSuggestion), commands, unavailable
-  }
-
-  func spaceAction(smart: Bool) -> SpaceAction {
-    // Finder image cards can still be waiting for their first thumbnail.
-    if isPreviewPending || (isImagePreview && canPreview) { return .preview }
-    if filePreviewUnavailable { return .unavailable }
-    if smart, let suggestion { return .suggestion(suggestion) }
-    return .commands
+  var previewTitle: String? {
+    if isPreviewPending { return "预览图片" }
+    guard canPreview else { return nil }
+    if isImagePreview { return "预览图片" }
+    return kind == .files ? "查看文件路径" : "查看全文"
   }
 }
 
@@ -106,10 +101,10 @@ final class ClipState: ObservableObject {
   // Only a separate request to clear all has no snapshot.
   private var pendingRemoval: [UUID: UUID]?
   let wheelScroll = PassthroughSubject<CGFloat, Never>()
-  @Published var hoveredID: UUID?
+  // A stationary pointer may overlap a different card after scrolling or
+  // reopening. Only the keyboard focus determines what Space will reveal.
   var spaceTarget: ClipItem? {
     guard !waitingForOpeningCopy else { return nil }
-    if let hoveredID, let item = filtered.first(where: { $0.id == hoveredID }) { return item }
     return filtered.first { $0.id == selectedID }
   }
   @Published var focusToken = 0
@@ -119,7 +114,9 @@ final class ClipState: ObservableObject {
       if selectedID != pendingPreview?.id { pendingPreview = nil }
     }
   }
-  @Published var enabled = true
+  @Published var enabled = true {
+    didSet { if !enabled && oldValue { discardUndo() } }
+  }
   @Published var canPaste = false
   @Published var feedback = ""
   // Preserve selection order and the chosen copies without retaining pixels
@@ -128,6 +125,7 @@ final class ClipState: ObservableObject {
   private var markedCopies = [ClipPosition]() {
     didSet {
       cancelTransfer()
+      if feedback == Self.mergeSkipped { feedback = "" }
       marked = markedCopies.map(\.id)
     }
   }
@@ -164,7 +162,6 @@ final class ClipState: ObservableObject {
   func mountStrip() -> ClipStrip {
     let session = UUID()
     historySession = session
-    hoveredID = nil
     openingCopy = nil
     if history.pendingChange != nil {
       openingCopy = history.$pendingChange.first { $0 == nil }.sink { [weak self] _ in
@@ -186,30 +183,18 @@ final class ClipState: ObservableObject {
     return history.releaseThumbnails()
   }
 
-  func spaceHint(smart: Bool) -> String? {
+  var spaceHint: String? {
     guard !searchEditing, let target = spaceTarget else { return nil }
-    switch target.spaceAction(smart: smart) {
-    case .preview: return "空格  预览图片"
-    case .unavailable: return nil
-    case .suggestion(let tip): return "空格  " + tip.title
-    case .commands: return smart ? "空格  推荐操作" : "空格  可用操作"
-    }
+    return target.previewTitle.map { "空格  " + $0 }
   }
 
-  func performSpace(on item: ClipItem, smart: Bool) {
-    switch item.spaceAction(smart: smart) {
-    case .preview:
-      requestPreview(item)
-    case .unavailable:
+  func performSpace(on item: ClipItem) {
+    guard item.previewTitle != nil else {
       _ = cancelPreview()
-      feedback = item.detail
-    case .suggestion:
-      _ = cancelPreview()
-      useSuggestion(item)
-    case .commands:
-      _ = cancelPreview()
-      commands(item)
+      feedback = item.filePreviewUnavailable ? item.detail : "图片预览不可用，请重新复制。"
+      return
     }
+    requestPreview(item)
   }
 
   // A short press during the first decode should never type into the search field.
@@ -317,6 +302,7 @@ final class ClipState: ObservableObject {
 
   init(_ history: ClipHistory) {
     self.history = history
+    history.willClear = { [weak self] in self?.discardUndo() }
     updates = history.$items.sink { [weak self] items in
       guard let self else { return }
       self.entries = items
@@ -339,10 +325,10 @@ final class ClipState: ObservableObject {
         else { self.pendingPreview = nil; return }
         guard !item.isPreviewPending else { return }
         self.pendingPreview = nil
-        if item.isImagePreview && item.canPreview && self.allowsPreview(item)
-          && self.selectedID == item.id && !self.creating && !self.confirmingClear {
-          self.showPreview(item)
-        }
+        guard self.allowsPreview(item), self.selectedID == item.id,
+          !self.creating, !self.confirmingClear else { return }
+        if item.isImagePreview && item.canPreview { self.showPreview(item) }
+        else { self.feedback = "图片预览不可用，请重新复制。" }
       }
     }
   }
@@ -465,7 +451,6 @@ final class ClipState: ObservableObject {
   }
 
   func shift(_ delta: Int, extending: Bool = false) {
-    hoveredID = nil
     let list = filtered
     guard !list.isEmpty else { return }
     let index = list.firstIndex { $0.id == selectedID } ?? 0
@@ -495,13 +480,26 @@ final class ClipState: ObservableObject {
     return items
   }
 
+  static let mixedSelectionHint = "文件、图片、文本（含链接）需分别合并，按 ⌘↩ 可一起送到暂存区"
+  private static let mergeSkipped = "未合并，剪贴板未更改"
+  var canMergeSelection: Bool {
+    guard marked.count > 1 else { return true }
+    guard let items = ClipItem.ordered(marked, in: filtered) else { return false }
+    return ClipItem.canMerge(items)
+  }
+
   func select(_ index: Int? = nil, plain: Bool = false, copyOnly: Bool = false) {
     // A fast Return must not paste the previous default while the new
     // pasteboard owner is still adding its privacy markers.
     if index == nil && waitingForOpeningCopy { return }
     let list = filtered
     if index == nil && !marked.isEmpty {
-      if let selected = currentSelection() { commit(selected, plain, copyOnly) }
+      guard let selected = currentSelection() else { return }
+      guard ClipItem.canMerge(selected) else {
+        feedback = Self.mergeSkipped
+        return
+      }
+      commit(selected, plain, copyOnly)
     } else {
       let position = index ?? list.firstIndex { $0.id == selectedID } ?? 0
       guard list.indices.contains(position) else { return }
@@ -531,6 +529,8 @@ final class ClipState: ObservableObject {
       rangeAnchor = nil
       if let index = marked.firstIndex(of: item.id) {
         markedCopies.remove(at: index)
+        selectedID = marked.last ?? item.id
+        return
       } else {
         markedCopies.append(ClipPosition(item))
       }
@@ -603,40 +603,92 @@ final class ClipState: ObservableObject {
 
   var lifetime: () -> Int = { 0 }
   var pageDuration: () -> TimeInterval = { 0 }
-  private typealias UndoBatch = (
-    cards: [(Int, ClipItem)], groups: [ClipGroup], deadline: Date, inheritedPins: Set<UUID>,
-    backup: ClipHistory.BackupBoundary?
-  )
-  @Published private var undoBatch: UndoBatch?
+  private struct UndoBatch {
+    var cards: [(Int, ClipItem)]
+    var groups: [ClipGroup]
+    let deadline: Date
+    var inheritedPins = Set<UUID>()
+    var backup: ClipHistory.BackupBoundary?
+  }
+  @Published private var undoBatches = [UndoBatch]()
   private var undoTimeout: Task<Void, Never>?
-  var canUndoRemoval: Bool { undoBatch != nil }
-  var deletedCount: Int { undoBatch?.cards.count ?? 0 }
+  var undoDeadline: Date? { undoBatches.last?.deadline }
+  var canUndoRemoval: Bool { undoDeadline != nil }
+  var deletedCount: Int { undoBatches.last?.cards.count ?? 0 }
 
-  // Restore may finish between deleting a just-copied card and undoing it.
-  // Retain only its metadata, without extending the batch or card deadline.
+  // A delayed startup restore may contain pins and groups for any still
+  // undoable copy. Only keep the IDs belonging to that deletion.
   func mergeUndoMetadata(pins: Set<UUID>, groups: [ClipGroup], saved: [ClipItem]) {
-    guard var batch = undoBatch, batch.deadline > Date() else { return }
-    let pending = Set(batch.cards.map { $0.1.id })
-    batch.inheritedPins = pins.intersection(pending)
-    batch.backup = ClipHistory.BackupBoundary(saved)
-    for var group in groups where !group.members.isDisjoint(with: pending) {
-      group.members.formIntersection(pending)
-      batch.groups.append(group)
+    guard !undoBatches.isEmpty else { return }
+    let boundary = ClipHistory.BackupBoundary(saved)
+    var batches = undoBatches
+    for i in batches.indices {
+      let pending = Set(batches[i].cards.map { $0.1.id })
+      batches[i].inheritedPins = pins.intersection(pending)
+      batches[i].backup = boundary
+      batches[i].groups += Self.memberships(groups, for: pending)
     }
-    undoBatch = batch
+    undoBatches = batches
+  }
+
+  private static func memberships(_ groups: [ClipGroup], for ids: Set<UUID>) -> [ClipGroup] {
+    groups.compactMap { group in
+      let members = group.members.intersection(ids)
+      return members.isEmpty ? nil : ClipGroup(id: group.id, name: group.name, members: members)
+    }
   }
 
   func discardUndo() {
-    guard undoBatch != nil else { return }
     undoTimeout?.cancel()
     undoTimeout = nil
-    undoBatch = nil
+    if !undoBatches.isEmpty { undoBatches.removeAll() }
+  }
+
+  // A single timer observes both independent ten-second undo windows and
+  // the original retention limits. Neither reopening nor undo renews either.
+  func refreshUndo(after seconds: Int, now: Date = Date()) {
+    undoTimeout?.cancel()
+    undoTimeout = nil
+    guard !undoBatches.isEmpty else { return }
+    let cutoff = now.addingTimeInterval(-Double(seconds))
+    var batches = undoBatches.filter { $0.deadline > now }
+    if seconds > 0 {
+      for i in batches.indices {
+        batches[i].cards.removeAll { !$0.1.pinned && $0.1.date <= cutoff }
+      }
+      batches.removeAll { $0.cards.isEmpty }
+    }
+    // Rapid deletion interleaved with new copies must still fit one history.
+    var bytes = 0, count = 0
+    for i in batches.indices.reversed() {
+      count += batches[i].cards.count
+      bytes += batches[i].cards.reduce(0) { $0 + $1.1.byteCount }
+      if count > history.capacity || bytes > ClipHistory.byteLimit {
+        batches.removeFirst(i + 1)
+        break
+      }
+    }
+    undoBatches = batches
+    guard var wake = batches.map(\.deadline).min() else { return }
+    if seconds > 0 {
+      for batch in batches {
+        for (_, item) in batch.cards where !item.pinned {
+          wake = min(wake, item.date.addingTimeInterval(Double(seconds)))
+        }
+      }
+    }
+    let delay = max(0, wake.timeIntervalSince(now))
+    undoTimeout = Task { [weak self] in
+      do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+      guard !Task.isCancelled, let self else { return }
+      self.refreshUndo(after: self.lifetime())
+    }
   }
 
   func undoRemoval() {
-    guard let batch = undoBatch else { return }
+    guard let batch = undoBatches.popLast() else { return }
     cancelTransfer()
-    discardUndo()
+    refreshUndo(after: lifetime())
     guard batch.deadline > Date() else { return }
     let restored = history.restore(batch.cards, lifetime: lifetime(), inheritedPins: batch.inheritedPins,
                                    backup: batch.backup)
@@ -666,22 +718,18 @@ final class ClipState: ObservableObject {
     let index = visible.firstIndex { actual.contains($0.id) } ?? 0
     let remaining = visible.filter { !actual.contains($0.id) }
     let next = survivor ?? (remaining.isEmpty ? nil : remaining[min(index, remaining.count - 1)].id)
-    discardUndo()
     let removed = entries.enumerated().compactMap { index, item in
-      actual.contains(item.id) ? (index, item) : nil
+      actual.contains(item.id) ? (index, item.undoSnapshot) : nil
     }
-    undoBatch = (removed, groups, Date().addingTimeInterval(10), [], nil)
-    undoTimeout = Task { [weak self] in
-      do { try await Task.sleep(for: .seconds(10)) } catch { return }
-      self?.discardUndo()
-    }
+    undoBatches.append(UndoBatch(cards: removed, groups: Self.memberships(groups, for: actual),
+                                 deadline: Date().addingTimeInterval(10)))
+    refreshUndo(after: lifetime())
     history.remove(actual)
     selectedID = next
     feedback = ""
   }
 
   func clear() {
-    discardUndo()
     cancelRemoval()
     history.clear()
     groups.removeAll()
@@ -762,7 +810,7 @@ private final class ClipWindow: NSPanel {
         return true
       case 49 where mods.isEmpty && !editingSearch:
         guard let item = state.spaceTarget else { return state.waitingForOpeningCopy }
-        if !event.isARepeat { state.performSpace(on: item, smart: CommandPalette.smart) }
+        if !event.isARepeat { state.performSpace(on: item) }
         return true
       case 51, 117:
         guard mods.isEmpty, !editingSearch else { return false }
@@ -976,6 +1024,7 @@ final class ClipboardController: NSObject, NSWindowDelegate {
     }.store(in: &subscriptions)
     model.$clipLifetime.sink { [weak self] seconds in
       guard let self else { return }
+      self.state.refreshUndo(after: seconds)
       self.expiryTimer?.invalidate()
       self.expiryTimer = nil
       // @Published sends the new value before model.clipLifetime changes.
@@ -1012,6 +1061,7 @@ final class ClipboardController: NSObject, NSWindowDelegate {
       // owner that appeared after the last poll but before the lock.
       self.state.history.ignoreCurrent()
       if !active {
+        self.state.discardUndo()
         self.state.cancelTransfer()
         self.relay.reset()
         self.dismiss()
@@ -1035,6 +1085,7 @@ final class ClipboardController: NSObject, NSWindowDelegate {
 
   @objc private func sleep() {
     state.history.cancelPendingRead()
+    state.discardUndo()
     dismiss()
     _ = flushBackup()
   }
@@ -1102,6 +1153,7 @@ final class ClipboardController: NSObject, NSWindowDelegate {
     }
     state.showNumbers = false
     state.enabled = model.recordClips && (model.pausedUntil ?? .distantPast) <= Date()
+    state.refreshUndo(after: model.clipLifetime)
     state.history.prepareForDisplay(recording: state.enabled, lifetime: model.clipLifetime)
     state.feedback = model.clipBackupError
     if #available(macOS 15.4, *), board.accessBehavior == .alwaysDeny {
@@ -1166,8 +1218,7 @@ final class ClipboardController: NSObject, NSWindowDelegate {
     _ = state.cancelPreview()
     guard state.historySession != nil || isVisible else { return }
     state.unmountStrip()
-    state.discardUndo()
-    state.hoveredID = nil
+    if !state.enabled { state.discardUndo() }
     window?.orderOut(nil)
     // Keep recording copies, but detach the card views and their timelines while hidden.
     window?.host?.rootView = nil

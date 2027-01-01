@@ -118,6 +118,7 @@ struct PaletteItem: Identifiable {
   let phonetic: String
   var id: String {
     if case .settings(let pane) = route { return "设置 · " + pane.rawValue }
+    if route == .cleanMemory { return "清理内存" } // Preserve saved favorites and recent commands.
     if case .local(let scope, let key) = route { return scope.rawValue + "|" + key }
     return title
   }
@@ -145,6 +146,7 @@ struct PaletteItem: Identifiable {
   func score(_ query: String, pinyin: Bool) -> Int {
     let name = title.lowercased()
     if name == query { return 5 }
+    if route == .memoryOverview, ["内存清理", "清理内存", "释放内存", "内存管理"].contains(query) { return 5 }
     if name.hasPrefix(query) { return 4 }
     if name.contains(query) { return 3 }
     if aliases.contains(query) || (pinyin && phonetic.contains(query)) { return 2 }
@@ -160,8 +162,8 @@ struct PaletteItem: Identifiable {
       .init(.rename, "批量重命名", "pencil.line", "改名字 批量改名 rename"),
       .init(.shelf, "打开暂存区", "tray", "shelf"),
       .init(.live, "实时任务", "waveform.path.ecg", "live 进度"),
-      .init(.memoryOverview, "内存概览", "chart.bar", "全机内存 系统内存 高占用应用 应用列表 内存排行 memory ram"),
-      .init(.cleanMemory, "清理内存", "memorychip", "内存清理 释放内存 轻屿 缓存 memory ram"),
+      .init(.memoryOverview, "内存概览", "chart.bar", "全机内存 系统内存 高占用应用 应用列表 内存排行 退出应用 批量退出 一键退出 退出所选 强制退出 结束进程 杀死应用 memory ram"),
+      .init(.cleanMemory, "清理轻屿缓存", "memorychip", "内存清理 清理内存 释放内存 清理轻屿内存 清理缓存 memory ram"),
       .init(.pin, "截屏贴图", "pin", "截图贴图 pin"),
       .init(.pinClipboard, "贴出剪贴板内容", "rectangle.on.rectangle"),
       .init(.pictures, "隐藏或显示当前组贴图", "eye"),

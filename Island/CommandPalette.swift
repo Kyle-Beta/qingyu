@@ -621,7 +621,7 @@ final class CommandPalette: NSObject, ObservableObject, NSWindowDelegate {
     let content = input
     // Keyboard shortcuts can invoke an action even while its button is disabled.
     if item.route == .record, !StatusAction.recording.enabled(model.screenRecorder.phase) { return }
-    if item.route == .cleanMemory, model.memoryCleanup.running { return }
+    if item.route == .cleanMemory, !model.canCleanMemory { return }
     if item.route == .memoryOverview, !model.canOpenMemoryOverview {
       feedback = "请先结束当前操作"
       return

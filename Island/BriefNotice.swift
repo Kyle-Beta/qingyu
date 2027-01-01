@@ -30,7 +30,7 @@ struct NoticeBanner: View {
 @MainActor
 final class BriefNotice {
   enum Kind: String {
-    case paste = "剪贴板", memory = "内存清理", split = "窗口分屏", shelf = "暂存", drop = "摇晃投送"
+    case paste = "剪贴板", memory = "轻屿缓存", split = "窗口分屏", shelf = "暂存", drop = "摇晃投送"
   }
 
   weak var desktop: Desktop?

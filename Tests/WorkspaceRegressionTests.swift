@@ -51,7 +51,7 @@ enum WorkspaceRegressionTests {
 
     let panes = SettingsPane.sidebarItems(matching: "")
     precondition(panes == [.general, .appearance, .statusMenu, .shortcuts, .commands,
-                           .clipboard, .drag, .modes, .permissions, .about])
+                           .clipboard, .capture, .drag, .modes, .permissions, .about])
     precondition(SettingsPane.split.root == .shortcuts)
     for display in [CGRect(x: 0, y: 0, width: 1440, height: 900),
                     CGRect(x: -1280, y: -50, width: 1280, height: 720)] {

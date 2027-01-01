@@ -337,7 +337,42 @@ struct ClipTests {
     print("PASS · fresh copies still try up to sixteen image candidates")
   }
 
+  private static func checkSourceIcons() {
+    let icons = ClipSourceIcons()
+    let context = CGContext(data: nil, width: 512, height: 512, bitsPerComponent: 8, bytesPerRow: 0,
+                            space: CGColorSpaceCreateDeviceRGB(),
+                            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+    let original = NSImage(cgImage: context.makeImage()!, size: NSSize(width: 512, height: 512))
+    let id = "test.clip.source"
+    weak var released: NSImage?
+    autoreleasepool {
+      let first = icons.icon(for: id) { original }!
+      released = first
+      precondition(first !== original && first.size == NSSize(width: 64, height: 64))
+      var rect = CGRect(x: 0, y: 0, width: 128, height: 128)
+      let bitmap = first.cgImage(forProposedRect: &rect, context: nil, hints: nil)
+      precondition(bitmap?.width == 128 && bitmap?.height == 128)
+      for _ in 0..<100 {
+        precondition(icons.icon(for: id) { preconditionFailure("Reloaded a live icon") } === first)
+      }
+      precondition(icons.restoredIcon(for: id) === first)
+      let other = icons.icon(for: "test.other") { original }!
+      precondition(other !== first)
+      for unknown: String? in [nil, ""] {
+        let a = icons.icon(for: unknown) { original }!
+        let b = icons.icon(for: unknown) { original }!
+        precondition(a !== b)
+      }
+      precondition(icons.restoredIcon(for: "/tmp/not-an-app") == nil)
+    }
+    precondition(released == nil)
+    precondition(icons.icon(for: id) { nil } == nil)
+    precondition(icons.icon(for: id) { original } != nil)
+    print("PASS · live and restored source icons share bounded pixels only while in use")
+  }
+
   static func main() async throws {
+    checkSourceIcons()
     // Match the old raw-byte behavior, including canonical equivalents, NUL,
     // UTF-16 bridged strings, differing URLs and rich text representations.
     let fixtures = ["", "a", "a\0b", "ab", "café", "cafe\u{301}", "中文🚀", "中文😃",
@@ -1227,6 +1262,7 @@ struct ClipTests {
     precondition(board.changeCount == originalChange)
     precondition(history.write([first]) && board.data(forType: .rtf) == rtf)
     precondition(history.write([first], plain: true) && board.data(forType: .rtf) == nil)
+    precondition(ClipItem.canMerge([savedLink, first, second]))
     precondition(history.write([savedLink, first, second]))
     precondition(
       board.string(forType: .string) == [website, sample, second.title].joined(separator: "\n"))
@@ -1285,6 +1321,7 @@ struct ClipTests {
     let extra = scratch.appendingPathComponent("B.pdf")
     put([urls[1], extra] as [NSURL])
     let moreFiles = history.items[0]
+    precondition(moreFiles.canPreview && ClipItem.canMerge([moreFiles, files]))
     precondition(history.write([moreFiles, files]))
     precondition(
       board.readObjects(forClasses: [NSURL.self]) as? [URL] == [urls[1], extra, urls[0]])
@@ -1368,12 +1405,14 @@ struct ClipTests {
       precondition(history.write(card) && board.data(forType: .png) == original)
       print("PASS · long clipboard preview at original pixels, original PNG unchanged")
     }
-    precondition(history.write(images))
+    precondition(ClipItem.canMerge(images) && history.write(images))
     let written = board.pasteboardItems!
     precondition(written.count == 2 && written[0].data(forType: .png) == pixels[0])
     precondition(written[1].data(forType: .tiff) == pixels[1])
     let unchanged = board.changeCount
     let priorOrder = history.items.map(\.id)
+    precondition(!ClipItem.canMerge([]) && !ClipItem.canMerge([first, files]))
+    precondition(!ClipItem.canMerge([files, images[0]]) && !ClipItem.canMerge([images[0], first]))
     precondition(!history.write([]))
     precondition(!history.write([first, files]))
     precondition(!history.write([files, images[0]]))
@@ -1541,6 +1580,7 @@ struct ClipTests {
     let mixed = try await awaitImage()
     precondition(mixed.title == urls[0].lastPathComponent)
     precondition(mixed.kind == .files && mixed.detail == "3 个项目 · 2000 × 1000")
+    precondition(ClipItem.canMerge([savedJPEG, mixed]) && !ClipItem.canMerge([savedJPEG, images[0]]))
     precondition(history.write([savedJPEG, mixed]))
     precondition(board.readObjects(forClasses: [NSURL.self]) as? [URL] == [jpeg, urls[1], urls[0]])
     put(urls as [NSURL])

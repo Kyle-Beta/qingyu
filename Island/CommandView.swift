@@ -203,7 +203,7 @@ struct CommandView: View {
 
   private func canExecute(_ item: PaletteItem) -> Bool {
     if state.fileAction != nil { return false }
-    if item.route == .cleanMemory { return !state.model.memoryCleanup.running }
+    if item.route == .cleanMemory { return state.model.canCleanMemory }
     if item.route == .memoryOverview { return state.model.canOpenMemoryOverview }
     return item.route != .record || StatusAction.recording.enabled(recorder.phase)
   }
@@ -280,7 +280,7 @@ struct CommandView: View {
       return scope.rawValue + " · " + action
     case .record: return recorder.phase == .idle ? "录屏设置" : StatusAction.recording.title(recorder.phase)
     case .cleanMemory: return state.model.memoryCleanup.running ? "正在清理…" : "仅清理轻屿缓存和空闲内存"
-    case .memoryOverview: return "全机用量与高占用应用"
+    case .memoryOverview: return "查看占用，退出高占用应用"
     case .split(nil): return state.model.profile.splitWithOption ? "按住 Option（⌥）" : "打开轮盘"
     case .ai: return state.scope == .assistant ? "" : "直接发送"
     case .process(.jpg):

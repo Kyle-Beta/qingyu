@@ -31,12 +31,12 @@ func checkMemoryCleanup(in scratch: URL) async throws {
   sampling.cancel()
   let cancelled = await sampling.value
   precondition(cancelled == nil)
-  for term in ["内存清理", "清理内存", "释放内存"] {
+  for term in ["清理轻屿缓存", "清理缓存", "清理轻屿内存"] {
     let command = PaletteItem.search(PaletteItem.catalog, query: term, pinyin: true, preferred: []).first
-    precondition(command?.route == .cleanMemory)
+    precondition(command?.route == .cleanMemory && command?.id == "清理内存")
   }
-  for term in ["内存概览", "高占用应用"] {
-    let command = PaletteItem.search(PaletteItem.catalog, query: term, pinyin: true, preferred: []).first
+  for term in ["内存概览", "高占用应用", "退出应用", "强制退出", "批量退出", "一键退出", "退出所选", "内存管理", "清理内存", "内存清理", "释放内存"] {
+    let command = PaletteItem.search(PaletteItem.catalog, query: term, pinyin: true, preferred: ["清理内存"]).first
     precondition(command?.route == .memoryOverview)
   }
   print("PASS · system memory accounting, bounds, process ranking and memory search commands")
@@ -77,8 +77,23 @@ func checkMemoryCleanup(in scratch: URL) async throws {
     model.isChoosing = false
     model.openMemoryOverview()
     precondition(model.showingLive && model.showingMemory && opened == 1)
+    let find = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command, timestamp: 0,
+      windowNumber: panel.windowNumber, context: nil, characters: "f", charactersIgnoringModifiers: "f",
+      isARepeat: false, keyCode: 3)!
+    precondition(panel.performKeyEquivalent(with: find) && model.memoryBrowser.focusRequest == 1)
+    model.memoryBrowser.query = "Fixture"
+    model.memoryBrowser.onlyQuittable = true
+    let choice = MemoryAppControl.Target(app: .current, pid: .max, bundleID: "test.memory.choice",
+      bundlePath: "/Applications/Fixture.app", launchedAt: Date(), name: "Fixture")
+    model.memoryBrowser.reconcile([.init(id: choice.pid, name: choice.name, bytes: mib, icon: nil, quitTarget: choice)])
+    model.memoryBrowser.toggle(choice)
+    precondition(model.memoryBrowser.selected == [choice])
     panel.cancelOperation(nil)
-    precondition(model.showingLive && !model.showingMemory && hidden == 0)
+    precondition(model.memoryBrowser.selected.isEmpty && model.memoryBrowser.query == "Fixture")
+    panel.cancelOperation(nil)
+    precondition(model.showingMemory && model.memoryBrowser.query.isEmpty && model.memoryBrowser.onlyQuittable)
+    panel.cancelOperation(nil)
+    precondition(model.showingLive && !model.showingMemory && hidden == 0 && !model.memoryBrowser.requiresAll)
     panel.cancelOperation(nil)
     precondition(hidden == 1)
     model.openMemoryOverview()
@@ -90,12 +105,21 @@ func checkMemoryCleanup(in scratch: URL) async throws {
   typealias Report = MemoryCleanup.Report
   let smaller = Report(before: 128 * mib, after: 96 * mib, thumbnails: 1, recognitions: 0)
   precondition(smaller.summary.contains("32.0 MB") && smaller.comparison == "128.0 MB → 96.0 MB")
-  for end in [mib - 1, mib, mib * 2, UInt64.max] {
+  precondition(smaller.notice == "已清 1 项 · 净减 32.0 MB")
+  for end in [mib - 1, mib, mib + 1] {
     let result = Report(before: mib, after: end, thumbnails: 0, recognitions: 0)
-    precondition(!result.summary.contains("减少"))
+    precondition(result.notice == "无闲置缓存 · 占用基本不变")
+    precondition(result.cacheSummary.contains("没有闲置") && result.cacheSummary.contains("未回收"))
   }
+  let grew = Report(before: mib, after: 3 * mib, thumbnails: 2, recognitions: 1, allocatorBytes: 8 * mib)
+  precondition(grew.notice == "已清 3 项 · 净增 2.0 MB" && grew.cacheSummary.contains("8.0 MB"))
+  let maximum = Report(before: mib, after: UInt64.max, thumbnails: 0, recognitions: 0, allocatorBytes: 4096)
+  precondition(maximum.summary.hasPrefix("净增") && maximum.cacheSummary.contains("不足 0.1 MB"))
   let missing = Report(before: nil, after: 96 * mib, thumbnails: 1, recognitions: 0)
-  precondition(!missing.summary.contains("减少") && missing.comparison.contains("无法读取"))
+  precondition(missing.notice == "已清 1 项 · 净变化未知" && missing.comparison == "无法读取 → 96.0 MB")
+  let unknown = Report(before: nil, after: nil, thumbnails: 0, recognitions: 0)
+  precondition(unknown.notice == "无闲置缓存 · 净变化未知" && unknown.comparison.contains("无法读取"))
+  print("PASS · idle cache counts, allocator returns and net process changes are independent")
 
   let board = NSPasteboard.withUniqueName()
   defer { board.releaseGlobally() }
@@ -374,14 +398,21 @@ func checkMemoryMenu(_ desktop: Desktop) async throws {
     model.profile.statusActions = actions
   }
   desktop.hide()
-  model.profile.statusActions = [.cleanMemory]
+  model.profile.statusActions = [.memoryOverview, .cleanMemory]
+  let overview = desktop.statusMenu().item(withTitle: StatusAction.memoryOverview.label.0)!
+  precondition(overview.isEnabled && overview.representedObject as? String == StatusAction.memoryOverview.rawValue)
+  model.isChoosing = true
+  precondition(desktop.statusMenu().item(withTitle: StatusAction.memoryOverview.label.0)?.isEnabled == false)
+  desktop.runStatusAction(.memoryOverview)
+  precondition(!desktop.panel.isVisible && !model.showingMemory)
+  model.isChoosing = false
   let item = desktop.statusMenu().item(withTitle: StatusAction.cleanMemory.label.0)!
   precondition(item.isEnabled && item.representedObject as? String == StatusAction.cleanMemory.rawValue)
   let files = model.files, draft = model.draft
   let keyWindow = NSApp.keyWindow
   desktop.runStatusAction(.cleanMemory)
   precondition(model.memoryCleanup.running && !desktop.panel.isVisible && !model.showingLive)
-  precondition(desktop.statusMenu().item(withTitle: "正在清理轻屿内存…")?.isEnabled == false)
+  precondition(desktop.statusMenu().item(withTitle: "正在清理轻屿缓存…")?.isEnabled == false)
   let end = ContinuousClock.now + .seconds(5)
   while model.memoryCleanup.running && ContinuousClock.now < end {
     try await Task.sleep(for: .milliseconds(10))
