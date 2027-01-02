@@ -81,11 +81,11 @@ final class BriefNotice {
   }
 
   @discardableResult
-  func show(_ message: String, for source: Kind, duration: TimeInterval = 2) -> Bool {
+  func show(_ message: String, for source: Kind, duration: TimeInterval = 2, on display: NSScreen? = nil) -> Bool {
     guard let desktop, !message.isEmpty, !suspended, !NSApp.isHidden else { return false }
     let model = desktop.model
     guard !model.quiet, !model.sharing,
-      let screen = (source == .shelf ? model.preferredScreen : nil)
+      let screen = display ?? (source == .shelf ? model.preferredScreen : nil)
         ?? WindowLayout.display(at: NSEvent.mouseLocation, in: NSScreen.screens, frame: \.frame)
         ?? NSScreen.main,
       source != .shelf || !desktop.obscured(screen)

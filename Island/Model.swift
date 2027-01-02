@@ -363,11 +363,11 @@ final class Model: NSObject, ObservableObject, NSSharingServiceDelegate {
   // Keep a local confirmation for a visible shelf when banners are suppressed.
   @Published private(set) var shelfFeedback = ""
   private var feedbackExpiry: Task<Void, Never>?
-  func showShelfFeedback(_ message: String, source: BriefNotice.Kind = .shelf) {
+  func showShelfFeedback(_ message: String, source: BriefNotice.Kind = .shelf, on screen: NSScreen? = nil) {
     feedbackExpiry?.cancel()
     if !shelfFeedback.isEmpty { shelfFeedback = "" }
     if message.isEmpty { notice.dismiss(source); return }
-    guard !notice.show(message, for: source) else { return }
+    guard !notice.show(message, for: source, on: screen) else { return }
     shelfFeedback = message
     feedbackExpiry = Task { [weak self] in
       do { try await Task.sleep(for: .seconds(2)) } catch { return }

@@ -166,6 +166,18 @@ func checkTopDrop(in root: URL) throws {
   desktop.releaseDrag(at: point, now: 21.1)
   precondition(desktop.tracking == nil && !model.hover && !card.performDragOperation(drag))
 
+  // The final operation can change without a draggingUpdated callback.
+  for operation in [NSDragOperation.move, .link] {
+    drag.draggingSequenceNumber += 1
+    drag.draggingSourceOperationMask = .copy
+    precondition(card.draggingEntered(drag) == .copy)
+    drag.draggingSourceOperationMask = operation
+    precondition(!card.prepareForDragOperation(drag) && !card.performDragOperation(drag))
+    card.draggingExited(drag)
+    precondition(!model.hover && commits == 1 && !desktop.dropCommitted)
+  }
+  drag.draggingSourceOperationMask = .copy
+
   // Reading a rejected batch must not report a successful drop.
   board.clearContents()
   drag.draggingSequenceNumber += 1
@@ -184,6 +196,17 @@ func checkTopDrop(in root: URL) throws {
   precondition(card.prepareForDragOperation(drag) && card.performDragOperation(drag))
   precondition(model.files == [file, second] && model.draft == "备注" && model.error.isEmpty)
   precondition(model.shelfFeedback == "已放入 1 项 · 另 1 项已在组内" && commits == 2)
+  model.removeWithUndo([model.entries[0].id])
+  let removal = model.clearNotice
+  precondition(!removal.isEmpty && model.files == [second])
+  board.clearContents()
+  precondition(board.writeObjects([second as NSURL]))
+  drag.draggingSequenceNumber += 1
+  precondition(card.draggingEntered(drag) == .copy && card.performDragOperation(drag))
+  precondition(model.shelfFeedback.contains("1 项已在组内") && model.clearNotice == removal)
+  model.undoClear()
+  precondition(model.files == [file, second] && commits == 3)
+  print("PASS · inline duplicate receipt preserves undo of the preceding removal")
   print("PASS · top drop survives delayed release, commits once and skips cancelled or failed imports")
 }
 
@@ -207,7 +230,10 @@ func checkShakeTransfer(in root: URL) async throws {
   model.notice.suspended = true
   model.live.organizationNotice("shake fixture", failed: true)
   var receipts = 0
-  model.receivedDrop = { receipts += 1 }
+  model.receivedDrop = { [weak desktop] in
+    receipts += 1
+    desktop?.receivedDrop(now: 100)
+  }
   defer {
     desktop.endTracking()
     desktop.hide()
@@ -251,6 +277,23 @@ func checkShakeTransfer(in root: URL) async throws {
   precondition(model.files.isEmpty && receipts == 0)
 
   model.automatic = true
+  model.avoidFullScreen = false
+  desktop.reveal(on: screen)
+  precondition(desktop.temporary && desktopPanel.isVisible)
+  // A brush against the top edge should not swallow a subsequent shake
+  // outside the card during the temporary panel's dismissal delay.
+  let lower = NSPoint(x: screen.frame.midX, y: screen.frame.minY + 80)
+  let generation = desktop.dragGeneration + 1
+  for (i, x) in [0, 64, -30, 32].enumerated() {
+    let point = NSPoint(x: lower.x + CGFloat(x), y: lower.y)
+    desktop.sampleDrag(at: point, generation: generation, now: Double(i) * 0.03)
+  }
+  precondition(!desktop.temporary && !desktopPanel.isVisible && desktop.shakePanel?.isVisible == true)
+  desktop.endTracking()
+  precondition(model.files.isEmpty && receipts == 0)
+
+  model.profile.scene = .work
+  model.quietApps = [:]
   drag.draggingSequenceNumber += 1
   let (window, area, last) = startShake()
   let overlap = NSPoint(x: from.x, y: screen.frame.maxY - 130)
@@ -271,6 +314,19 @@ func checkShakeTransfer(in root: URL) async throws {
   precondition(desktopPanel.isVisible && !model.showingLive && !model.editing)
   precondition(desktopPanel.screen == (model.preferredScreen ?? screen))
   precondition(model.shelfFeedback.contains("已放入 1 项") && !model.notice.isVisible)
+  precondition(!desktopPanel.isKeyWindow)
+  precondition(desktop.protectsDrop(at: 101.9) && !desktop.protectsDrop(at: 102))
+  model.profile.scene = .present
+  desktop.receivedDrop(now: 103)
+  precondition(desktop.protectsDrop(at: 105.9) && !desktop.protectsDrop(at: 106))
+  model.profile.scene = .work
+  model.avoidFullScreen = true
+  desktop.fullScreenFixture = desktopPanel.screen
+  desktop.receivedDrop(now: 107)
+  precondition(desktop.protectsDrop(at: 109.9) && !desktop.protectsDrop(at: 110))
+  desktop.hide()
+  precondition(!desktop.protectsDrop(at: 108))
+  print("PASS · shake after top reveal, non-key shelf and quiet/full-screen receipt timing")
   print("PASS · fast shake, live shelf, cancellation, late enter, top overlap and a single confirmed import")
 }
 

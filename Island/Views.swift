@@ -89,7 +89,14 @@ struct IslandView: View {
           Image(systemName: "arrow.down.to.line").font(.system(size: 38, weight: .medium))
             .foregroundStyle(ButtonTheme.current.color)
           Text("松手放入轻屿").font(.title3.bold())
-        }.frame(maxWidth: .infinity, maxHeight: .infinity).background(.regularMaterial)
+          Text(verbatim: "「\(model.groupName)」").font(.headline).foregroundStyle(soft)
+            .lineLimit(1).truncationMode(.middle)
+        }
+        .padding(.horizontal, 21)
+        .frame(maxWidth: .infinity, maxHeight: .infinity).background(.regularMaterial)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("松手放入轻屿的「\(model.groupName)」分组")
+        .allowsHitTesting(false)
       }
     }
     .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
@@ -635,6 +642,13 @@ struct IslandView: View {
       }
     }
   }
+
+  private var shelfReceipt: some View {
+    Label(model.shelfFeedback, systemImage: "checkmark.circle.fill")
+      .foregroundStyle(ButtonTheme.current.color)
+      .lineLimit(1).truncationMode(.middle).help(model.shelfFeedback)
+  }
+
   var footer: some View {
     HStack(spacing: 5) {
       if model.showingMemory && (!model.memoryBrowser.selected.isEmpty || model.memoryExits.running
@@ -646,8 +660,15 @@ struct IslandView: View {
         Spacer()
         Button("关闭") { model.error = "" }.buttonStyle(.plain)
       } else if !model.clearNotice.isEmpty && !model.busy && model.outcome == nil && model.archiveScreen == nil {
+        // Keep the undo action beside the removal it reverses, even during a new drop.
+        let showReceipt = !model.shelfFeedback.isEmpty && !model.showingLive
+        if showReceipt {
+          shelfReceipt.layoutPriority(-1)
+          Spacer(minLength: 4)
+        }
         Text(model.clearNotice).foregroundStyle(ink).lineLimit(1).minimumScaleFactor(0.85)
-        Spacer()
+          .help(model.clearNotice)
+        if !showReceipt { Spacer() }
         TimelineView(.periodic(from: .now, by: 1)) { context in
           let seconds = max(0, Int(ceil(model.clearDeadline.timeIntervalSince(context.date))))
           Text("\(seconds) 秒").monospacedDigit()
@@ -657,6 +678,7 @@ struct IslandView: View {
             .fontWeight(.medium).foregroundStyle(ButtonTheme.current.color)
             .padding(.horizontal, 6).frame(height: 22)
         }.buttonStyle(.plain)
+        .accessibilityLabel("撤销最近一次移出或清空")
         .help(model.editing ? "撤销最近一次移出或清空" : "撤销最近一次移出或清空  ⌘Z")
         Button("完成") { model.finishClear() }.buttonStyle(.plain)
           .padding(.leading, 4).help("结束当前分组的所有撤销期限")
@@ -677,7 +699,7 @@ struct IslandView: View {
         }.buttonStyle(.plain).disabled(model.busy).help(model.outputRoot.path)
         Spacer()
         if !model.shelfFeedback.isEmpty && !model.busy {
-          Label(model.shelfFeedback, systemImage: "checkmark.circle.fill").foregroundStyle(ButtonTheme.current.color)
+          shelfReceipt
         } else if let result = model.outcome, !result.files.isEmpty {
           Text("空格预览  ·  ⌘C 复制 \(result.files.count) 项结果")
             .monospacedDigit().fixedSize()

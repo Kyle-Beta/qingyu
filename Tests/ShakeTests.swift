@@ -83,6 +83,32 @@ enum ShakeTests {
     precondition(!stale.record(end, at: confirmation + 0.3, dragConfirmed: true))
     print("PASS · curved and tilted shakes, sensitivity and delayed drag confirmation")
 
+    var straight = HorizontalShake()
+    straight.begin(at: .zero, now: 0)
+    // The event at x=30 was queued before the x=100 poll.
+    for (x, time, source) in [(100, 0.020, HorizontalShake.Source.poll),
+                              (30, 0.021, .event), (150, 0.030, .poll), (150, 0.031, .event)] {
+      precondition(!straight.record(CGPoint(x: CGFloat(x), y: 0), at: time, source: source))
+    }
+    for source in [HorizontalShake.Source.event, .poll] {
+      var late = HorizontalShake()
+      late.begin(at: .zero, now: 0)
+      for (i, x) in [64, -30, 32].enumerated() {
+        precondition(!late.record(CGPoint(x: CGFloat(x), y: 0), at: Double(i + 1) * tick,
+                                  dragConfirmed: false, source: source))
+      }
+      let recoil = CGPoint(x: 16, y: 0)
+      var expired = late, far = late, otherPress = late
+      precondition(late.record(recoil, at: 4 * tick, source: source == .event ? .poll : .event))
+      precondition(!late.record(recoil, at: 5 * tick, source: source))
+      precondition(!expired.record(recoil, at: 0.19))
+      precondition(!far.record(CGPoint(x: 16, y: 100), at: 4 * tick))
+      otherPress.begin(at: recoil, now: 4 * tick)
+      precondition(!otherPress.record(recoil, at: 5 * tick))
+    }
+    precondition(detect([0, 64, -30, 32, 16], step: tick, confirmedAt: 4))
+    print("PASS · delayed events, post-shake recoil, cross-source confirmation and fresh mouse press")
+
     let name = "项目资料"
     precondition(ShakePrompt.waiting.title == "拖到这里" && ShakePrompt.waiting.detail == nil)
     let active = ShakePrompt.targeted(group: name)
