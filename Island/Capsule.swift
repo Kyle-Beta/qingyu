@@ -214,7 +214,7 @@ extension Desktop {
     let area = DropArea(model: model, sensor: true)
     area.compact = true
     area.frame = frame
-    area.didDrop = { [weak self] in self?.dropCommitted = true }
+    configureDropArea(area)
     let host = NSHostingView(rootView: ShelfBadge(model: model).isletButtonTheme())
     host.sizingOptions = []
     host.frame = area.bounds
@@ -324,7 +324,7 @@ extension Desktop {
     {
       if panel.frame.insetBy(dx: -16, dy: -16).contains(point) {
         lastInsidePanel = now
-      } else if now - lastInsidePanel > 1.4 {
+      } else if now - lastInsidePanel > 1.4 && !protectsDrop(at: now) {
         hide()
         return
       }

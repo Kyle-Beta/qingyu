@@ -29,7 +29,7 @@ final class ScreenEvents: NSObject {
       NSWorkspace.screensDidWakeNotification,
     ] {
       center.publisher(for: name).receive(on: RunLoop.main).sink { [weak self] _ in
-        self?.rescan()
+        self?.rescan(activation: name == NSWorkspace.didActivateApplicationNotification)
       }.store(in: &subscriptions)
     }
     owner.model.$avoidFullScreen.receive(on: RunLoop.main).sink { [weak self] _ in
@@ -121,12 +121,13 @@ final class ScreenEvents: NSObject {
     desktop.showIncomingBadge()
   }
 
-  private func rescan() {
+  private func rescan(activation: Bool = false) {
     spaceChange?.cancel()
     spaceChange = Task { [weak self] in
       do { try await Task.sleep(for: .milliseconds(230)) } catch { return }
       guard let desktop = self?.desktop else { return }
       if desktop.panel.isVisible && !desktop.model.pinned && !desktop.temporary,
+        !(activation && desktop.protectsDrop()),
         let screen = desktop.panel.screen, desktop.obscured(screen)
       {
         desktop.hide()

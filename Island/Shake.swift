@@ -3,29 +3,64 @@ import AppKit
 /// Inspect a rolling slice of one mouse press. A single correction, a long
 /// straight drag, slow wandering and vertical scrolling must not fire.
 struct HorizontalShake {
-  private struct Sample {
-    let point: CGPoint
-    let time: TimeInterval
+  enum Source { case event, poll }
+
+  // An older mouse event may arrive after a live pointer poll. Combining
+  // those coordinates can turn a straight drag into two apparent reversals.
+  private var events = ShakePath()
+  private var polls = ShakePath()
+  private var pending: ShakeSample?
+
+  mutating func begin(at point: CGPoint, now: TimeInterval) {
+    self = Self()
+    let start = ShakeSample(point: point, time: now)
+    events.samples.append(start)
+    polls.samples.append(start)
   }
-  private var samples: [Sample] = []
-  private var pending = false
 
   mutating func record(
-    _ point: CGPoint, at time: TimeInterval, sensitivity: Int = 1, dragConfirmed: Bool = true
+    _ point: CGPoint, at time: TimeInterval, sensitivity: Int = 1, dragConfirmed: Bool = true,
+    source: Source = .poll
   ) -> Bool {
+    let detected: Bool
+    switch source {
+    case .event: detected = events.record(point, at: time, sensitivity: sensitivity)
+    case .poll: detected = polls.record(point, at: time, sensitivity: sensitivity)
+    }
+    // Finder can publish the drag a few frames after the last turn.
+    // Allow slight recoil, but never carry the gesture to another location.
+    if detected {
+      pending = ShakeSample(point: point, time: time)
+    }
+    guard let match = pending else { return false }
+    guard (0...0.14).contains(time - match.time), abs(point.x - match.point.x) <= 32,
+      abs(point.y - match.point.y) <= 24
+    else {
+      pending = nil
+      return false
+    }
+    guard dragConfirmed else { return false }
+    self = Self()
+    return true
+  }
+}
+
+private struct ShakeSample {
+  let point: CGPoint
+  let time: TimeInterval
+}
+
+private struct ShakePath {
+  var samples: [ShakeSample] = []
+
+  mutating func record(_ point: CGPoint, at time: TimeInterval, sensitivity: Int) -> Bool {
     let factor: CGFloat = sensitivity == 0 ? 0.7 : sensitivity == 2 ? 1.45 : 1
     if let last = samples.last, time - last.time > 0.22 || time < last.time {
       samples.removeAll(keepingCapacity: true)
     }
     samples.removeAll { time - $0.time > 0.72 }
-    if samples.last?.point != point {
-      samples.append(Sample(point: point, time: time))
-      pending = true
-    }
-    // The drag pasteboard can change several frames after movement starts.
-    // Keep the initial stroke but never act on a mouse press alone.
-    guard dragConfirmed, pending else { return false }
-    pending = false
+    guard samples.last?.point != point else { return false }
+    samples.append(ShakeSample(point: point, time: time))
     guard samples.count >= 4 else { return false }
 
     // Walk backwards from the current position to the two latest turns.

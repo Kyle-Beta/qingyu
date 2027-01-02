@@ -1,20 +1,23 @@
 import AppKit
 
 enum IslandMark {
-  // Keep the landscape and sun proportional in both the menu-bar capsule
-  // and the slightly taller badge used for the application icon.
-  static func draw(_ c: CGContext, in rect: CGRect, color: CGColor, appIcon: Bool = false) {
+  static func draw(_ c: CGContext, in rect: CGRect, color: CGColor) {
     c.saveGState()
     defer { c.restoreGState() }
     c.translateBy(x: rect.minX, y: rect.minY)
     c.scaleBy(x: rect.width / 180, y: rect.height / 96)
     c.setFillColor(color)
     let background = CGRect(x: 0, y: 0, width: 180, height: 96)
-      .insetBy(dx: 0, dy: appIcon ? -13 : 0)
-    let radius: CGFloat = appIcon ? 31 : 48
-    c.addPath(CGPath(roundedRect: background, cornerWidth: radius, cornerHeight: radius, transform: nil))
+    c.addPath(CGPath(roundedRect: background, cornerWidth: 48, cornerHeight: 48, transform: nil))
     c.fillPath()
     c.setBlendMode(.clear)
+    drawLandscape(c)
+  }
+
+  // Reuse just the artwork so the app tile and menu capsule can differ in shape.
+  static let landscapeBounds = CGRect(x: 27, y: 26, width: 117, height: 47)
+
+  static func drawLandscape(_ c: CGContext) {
     c.fillEllipse(in: CGRect(x: 114, y: 52, width: 21, height: 21))
     c.move(to: CGPoint(x: 27, y: 30))
     c.addLine(to: CGPoint(x: 64, y: 67))
